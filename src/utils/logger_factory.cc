@@ -5,7 +5,6 @@
 // =============================================================
 
 #include "logger_factory.h"
-#include "utils_host.h"
 
 #if CXX_STD_FILESYSTEM_EXPERIMENTAL
 #include <experimental/filesystem>
@@ -16,9 +15,7 @@
 #endif /* CXX_STD_FILESYSTEM_EXPERIMENTAL */
 
 #include <cstdlib>
-#include <fstream>
 #include <thread>
-#include <utility>
 #include <vector>
 
 void RestrictPathPermissions(const std::string& path, bool is_directory) {
@@ -65,22 +62,19 @@ LoggerFactory::LoggerFactory(uint32_t app_id)
 {}
 
 // LoggerFactory directory creation helper
-bool LoggerFactory::CreateDirectory(const std::string& dir) const {
-    if (dir.empty()) return true;  // nothing to create
+void LoggerFactory::CreateDirectory(const std::string& dir) const {
+    if (dir.empty()) return;
 
 #ifdef __linux__
     if (!UniLogger::CreatePrivateDirectory(dir)) {
         std::cerr << "[ERROR] Failed to create directory '" << dir << "': "
                   << std::strerror(errno) << std::endl;
-        return false;
     }
-    return true;
 #else
     try {
         CXX_STD_FILESYSTEM_NAMESPACE::path target(dir);
-        std::error_code ec;
         if (CXX_STD_FILESYSTEM_NAMESPACE::exists(target)) {
-            return CXX_STD_FILESYSTEM_NAMESPACE::is_directory(target, ec);
+            return;
         }
 
         // Only directories this call creates are tightened; existing parents are untouched.
@@ -91,18 +85,17 @@ bool LoggerFactory::CreateDirectory(const std::string& dir) const {
             if (p == p.parent_path()) break;    // reached the root
         }
 
+        std::error_code ec;
         if (!CXX_STD_FILESYSTEM_NAMESPACE::create_directories(target, ec) || ec) {
             // Lost a race or failed: this call created nothing to tighten.
-            return CXX_STD_FILESYSTEM_NAMESPACE::is_directory(target, ec);
+            return;
         }
 
         for (const auto& p : missing) {
             RestrictPathPermissions(p.string(), /* is_directory = */ true);
         }
-        return true;
     } catch (const std::exception& e) {
         std::cerr << "[ERROR] Failed to create directory '" << dir << "': " << e.what() << std::endl;
-        return false;
     }
 #endif
 }
@@ -122,14 +115,14 @@ void LoggerFactory::RemoveDirectoryIfEmpty(const std::string& dir) const {
     }
 }
 
-// Where a run's per-kernel artifacts of one kind are written. See the declaration of
-// GetDisasmDirPath() for why this is not under VTUNE_LITE_DataDir.
-std::string LoggerFactory::GetArtifactDirPath(const std::string& name) const {
+// Where the per-kernel assembly files are written. See the declaration for why this
+// is not under VTUNE_LITE_DataDir.
+std::string LoggerFactory::GetDisasmDirPath() const {
     // The result directory, or in legacy mode the -o file's directory, else
     // VTUNE_LITE_TraceOutputDir; the current directory when none is set.
     std::string report_dir = GetReportDirPath();
-    std::string dir = report_dir.empty() ? std::string(".") : std::move(report_dir);
-    dir += "/" + name;
+    std::string dir = report_dir.empty() ? std::string(".") : report_dir;
+    dir += "/asm";
     // A result directory is already per-run (app name and pid are in its name), but
     // a legacy output directory is shared, so qualify it there to keep concurrent
     // runs - and the ranks of one MPI run - from writing into each other's files.
@@ -140,12 +133,8 @@ std::string LoggerFactory::GetArtifactDirPath(const std::string& name) const {
         }
     }
     CreateDirectory(dir);
+    disasm_dir_path_ = dir;
     return dir;
-}
-
-std::string LoggerFactory::GetDisasmDirPath() const {
-    disasm_dir_path_ = GetArtifactDirPath("asm");
-    return disasm_dir_path_;
 }
 
 // See the declaration for the naming and why the pid is part of it.
@@ -154,14 +143,6 @@ std::string LoggerFactory::GetDisasmFileName(const std::string& disasm_dir, int3
                                              const std::string& ext) const {
     return disasm_dir + "/" + std::to_string(device_id) + "." + std::to_string(pid) + "." +
            std::to_string(kernel_id) + "." + ext;
-}
-
-// See the declaration.
-bool LoggerFactory::LinkFile(const std::string& existing, const std::string& path) {
-    std::error_code ec;
-    CXX_STD_FILESYSTEM_NAMESPACE::remove(path, ec);
-    CXX_STD_FILESYSTEM_NAMESPACE::create_hard_link(existing, path, ec);
-    return !ec;
 }
 
 // See the declaration for why this is shared and why there is no device id in it.
@@ -197,42 +178,6 @@ uint32_t LoggerFactory::GetFileNamePid(const std::string& path) {
     }
 
     return static_cast<uint32_t>(std::strtoul(path.substr(begin, end - begin).c_str(), nullptr, 10));
-}
-
-// See the declaration: the field before the one GetFileNamePid() reads.
-bool LoggerFactory::GetFileNameDeviceId(const std::string& path, int32_t& device_id) {
-    if (GetFileNamePid(path) == 0) {
-        return false;
-    }
-
-    // Everything before ".<pid>.txt", then the field after the type's '.' or '_'.
-    const std::string name = CXX_STD_FILESYSTEM_NAMESPACE::path(path).filename().string();
-    const size_t end = name.rfind('.', name.size() - sizeof(".txt"));
-    if (end == std::string::npos || end == 0) {
-        return false;
-    }
-    const size_t separator = name.find_last_of("._", end - 1);
-    if (separator == std::string::npos) {
-        return false;
-    }
-    const size_t begin = separator + 1;
-
-    // An optional minus sign, then digits only, as GetFileNamePid() requires of the pid.
-    size_t i = begin;
-    if (i < end && name[i] == '-') {
-        ++i;
-    }
-    if (i == end) {
-        return false;
-    }
-    for (; i < end; ++i) {
-        if (name[i] < '0' || name[i] > '9') {
-            return false;
-        }
-    }
-
-    device_id = static_cast<int32_t>(std::strtol(name.substr(begin, end - begin).c_str(), nullptr, 10));
-    return true;
 }
 
 // LoggerFactory singleton implementation
@@ -295,7 +240,8 @@ void LegacyLoggerFactory::AdjustLoggerTypeAndDeviceId(LoggerType& type, int32_t&
         type = LOGGER_TYPE_LEGACY_SHARED_TRACE;
     }
 
-    if (type == LOGGER_TYPE_METRICS_QUERY || type == LOGGER_TYPE_METRICS_SAMPLING) {
+    if (type == LOGGER_TYPE_METRICS_QUERY || type == LOGGER_TYPE_METRICS_SAMPLING ||
+        type == LOGGER_TYPE_KERNEL_INFO) {
         device_id = -1;
     }
 }
@@ -406,11 +352,11 @@ std::string LegacyLoggerFactory::GetLogFileName(const std::string& logfile, uint
     return result;
 }
 
-std::string LegacyLoggerFactory::GetMetricsFileName(const std::string& log_file, uint32_t app_id) const{
+std::string LegacyLoggerFactory::GetMetricsFileName(const std::string& log_file, uint32_t app_id, const std::string& tag) const{
     if (log_file.empty()) {
         return log_file;
     }
-    // Insert ".metrics" before the file extension. Use the LAST '.' so that
+    // Insert "." + tag (e.g. ".metrics") before the file extension. Use the LAST '.' so that
     // dots in parent directory names (e.g. a path like
     // ".../applications.analyzers.profilingtoolsinterfaces.sdk/...") are not
     // mistaken for the extension separator, which would produce a bogus path.
@@ -429,7 +375,7 @@ std::string LegacyLoggerFactory::GetMetricsFileName(const std::string& log_file,
         result = log_file.substr(0, pos);
     }
 
-    result += ".metrics";
+    result += "." + tag;
 
     if (app_id == (std::numeric_limits<uint32_t>::max)()) {
         app_id = utils::GetPid();
@@ -475,6 +421,8 @@ std::string LegacyLoggerFactory::GenerateLogFileName(LoggerType type, int32_t de
         case LOGGER_TYPE_METRICS_QUERY:
         case LOGGER_TYPE_METRICS_SAMPLING:
             return GetMetricsFileName(log_file_, app_id_);
+        case LOGGER_TYPE_KERNEL_INFO:
+            return GetMetricsFileName(log_file_, app_id_, "kernelinfo");
         case LOGGER_TYPE_KPROPS:
             return GetDataDirPath() + "/.kprops."  + std::to_string(device_id) + "." + std::to_string(app_id_) + ".txt";
         case LOGGER_TYPE_KTIME:
@@ -496,13 +444,11 @@ std::string LegacyLoggerFactory::GenerateLogFileName(LoggerType type, int32_t de
 
 #ifdef _WIN32
 // For windows - father process need to find .q file that was created by child process
-// returns pair of <temporary file path, final file path>
-std::pair<std::string, std::string> LegacyLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
-    std::pair<std::string, std::string> result;
-
-    std::string temp_file = GetDataDirPath() + "/.metrics." + std::to_string(pid) + ".q";
-    std::string final_file = GetMetricsFileName(log_file_, pid);
-    result = std::make_pair(temp_file, final_file);
+RawMetricFiles LegacyLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
+    RawMetricFiles result;
+    result.temp = GetDataDirPath() + "/.metrics." + std::to_string(pid) + ".q";
+    result.metrics = GetMetricsFileName(log_file_, pid);
+    result.kernelinfo = GetMetricsFileName(log_file_, pid, "kernelinfo");
     return result;
 }
 #endif // _WIN32
@@ -531,12 +477,7 @@ std::vector<std::string> LegacyLoggerFactory::SearchFilesByType(LoggerType type,
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            const std::string name = e.path().filename().string();
-            // The device id compared whole: a prefix match would give device 1 the files
-            // of devices 10-19 too.
-            int32_t file_device_id = 0;
-            if (name.find(prefix) == 0 && GetFileNameDeviceId(name, file_device_id) &&
-                (device_id == kAnyDevice || file_device_id == device_id)) {
+            if (e.path().filename().string().find(prefix + std::to_string(device_id)) == 0) {
                 result.push_back(e.path().string());
             }
         }
@@ -552,8 +493,6 @@ std::shared_ptr<UniLogger> ResultDirLoggerFactory::GetDeviceLogger(LoggerType ty
 ResultDirLoggerFactory::ResultDirLoggerFactory(uint32_t app_id)
     : LoggerFactory(app_id) {
     result_dir_ = utils::GetEnv("VTUNE_LITE_ResultDirectory");
-    const std::string host = SanitizePathComponent(GetHostName(), "");
-    host_suffix_ = host.empty() ? std::string() : "." + host;
     if (result_dir_.empty()) {
         std::cerr << "[ERROR] Result directory is missing or not specified." << std::endl;
         exit(-1);
@@ -561,12 +500,8 @@ ResultDirLoggerFactory::ResultDirLoggerFactory(uint32_t app_id)
     SetResultDirPaths();
 }
 
-// Derive the per-process result directory from result_dir_, rank, app_id_ and
-// hostname, and make sure it exists. Shared by the constructor and OnAppIdChanged().
-// Processes on different compute nodes may share a result directory (a cluster
-// filesystem) and their pids may collide, so the folder name ends with the host
-// name: <result-dir>/[rank_<r>.]<app>.<pid>[.<hostname>]. Without a host name the
-// suffix is left out.
+// Derive the per-process result directory from result_dir_, rank and app_id_,
+// and make sure it exists. Shared by the constructor and OnAppIdChanged().
 void ResultDirLoggerFactory::SetResultDirPaths() {
     std::string dir = result_dir_;
     dir += "/";
@@ -574,20 +509,11 @@ void ResultDirLoggerFactory::SetResultDirPaths() {
         dir += "rank_" + rank_ + ".";
     }
 
-    dir += app_path_name_ + "." + std::to_string(app_id_) + host_suffix_;
+    dir += app_path_name_ + "." + std::to_string(app_id_);
 
     dir_path_ = dir;
     metrics_dir_path_ = dir + "/metrics";
     CreateDirectory(dir_path_);
-#ifdef _WIN32
-    // Tell the parent which folder is ours: it cannot rebuild the name (it does not
-    // know our app name), and matching folder names is ambiguous. See
-    // SearchRawMetricFiles(). The data directory is private to this run.
-    const std::string data_dir = GetDataDirPath(false);
-    if (!data_dir.empty()) {
-        UniLogger(GetResultDirRecordPath(data_dir, app_id_)).Log(dir_path_);
-    }
-#endif // _WIN32
 }
 
 void ResultDirLoggerFactory::OnAppIdChanged() {
@@ -665,6 +591,9 @@ std::string ResultDirLoggerFactory::GenerateLogFileName(LoggerType type, int32_t
         case LOGGER_TYPE_METRICS_SAMPLING:
             CreateDirectory(metrics_dir_path_);
             return metrics_dir_path_ + "/metrics_" + std::to_string(device_id) + ".csv";
+        case LOGGER_TYPE_KERNEL_INFO:
+            CreateDirectory(metrics_dir_path_);
+            return metrics_dir_path_ + "/kernelinfo_" + std::to_string(device_id) + ".csv";
         case LOGGER_TYPE_KPROPS:
             return GetDataDirPath() + "/kprops_" + std::to_string(device_id) + "." + std::to_string(app_id_) +  ".txt";
         case LOGGER_TYPE_KTIME:
@@ -683,36 +612,27 @@ std::string ResultDirLoggerFactory::GenerateLogFileName(LoggerType type, int32_t
 }
 
 #ifdef _WIN32
-// <data-dir>/resultdir.<pid>.txt: the result folder of process <pid>.
-std::string ResultDirLoggerFactory::GetResultDirRecordPath(const std::string& data_dir, uint32_t pid) {
-    return data_dir + "/resultdir." + std::to_string(pid) + ".txt";
-}
-
 // for windows - father process need to find .q file that was created by child process and prepare final metrics files
-std::pair<std::string, std::string> ResultDirLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
-    std::pair<std::string, std::string> result;
+RawMetricFiles ResultDirLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
+    RawMetricFiles result;
     std::string temp_file = GetDataDirPath() + "/metrics." + std::to_string(pid) + ".q";
     if (result_dir_.empty() || !CXX_STD_FILESYSTEM_NAMESPACE::exists(result_dir_) || !CXX_STD_FILESYSTEM_NAMESPACE::is_directory(result_dir_)) {
         return result;
     }
 
-    // The child recorded its result folder in the data directory (see
-    // SetResultDirPaths()); folder names alone are ambiguous.
-    std::ifstream record(GetResultDirRecordPath(GetDataDirPath(), pid));
-    std::string child_dir;
-    if (!record || !std::getline(record, child_dir) || child_dir.empty()) {
-        return result;
+    for (const auto& entry : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(result_dir_)) {
+        if (entry.is_directory()) {
+            std::string dirname = entry.path().filename().string();
+            if (dirname.find(std::to_string(pid)) != std::string::npos) {
+                CXX_STD_FILESYSTEM_NAMESPACE::path metrics_path = entry.path() / "metrics";
+                CreateDirectory(metrics_path.string());
+                result.temp = temp_file;
+                result.metrics = (metrics_path / "metrics.csv").string();
+                result.kernelinfo = (metrics_path / "kernelinfo.csv").string();
+                break;
+            }
+        }
     }
-    CXX_STD_FILESYSTEM_NAMESPACE::path child_path(child_dir);
-    // Only a folder directly in our result directory is accepted.
-    std::error_code ec;
-    if (!CXX_STD_FILESYSTEM_NAMESPACE::equivalent(child_path.parent_path(), result_dir_, ec) || ec ||
-        !CXX_STD_FILESYSTEM_NAMESPACE::is_directory(child_path, ec) || ec) {
-        return result;
-    }
-    CXX_STD_FILESYSTEM_NAMESPACE::path metrics_path = child_path / "metrics";
-    CreateDirectory(metrics_path.string());
-    result = std::make_pair(temp_file, (metrics_path / "metrics.csv").string());
     return result;
 }
 #endif // _WIN32
@@ -738,12 +658,7 @@ std::vector<std::string> ResultDirLoggerFactory::SearchFilesByType(LoggerType ty
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            const std::string name = e.path().filename().string();
-            // The device id compared whole: a prefix match would give device 1 the files
-            // of devices 10-19 too.
-            int32_t file_device_id = 0;
-            if (name.find(prefix) == 0 && GetFileNameDeviceId(name, file_device_id) &&
-                (device_id == kAnyDevice || file_device_id == device_id)) {
+            if (e.path().filename().string().find(prefix + std::to_string(device_id)) == 0) {
                 result.push_back(e.path().string());
             }
         }
@@ -761,6 +676,7 @@ void LoggerFactory::CloseTraceLoggers() const {
             case LOGGER_TYPE_METRICS_SAMPLING_TEMP:
             case LOGGER_TYPE_METRICS_QUERY:
             case LOGGER_TYPE_METRICS_QUERY_TEMP:
+            case LOGGER_TYPE_KERNEL_INFO:
             case LOGGER_TYPE_KPROPS:
             case LOGGER_TYPE_KTIME:
                 continue;
@@ -785,14 +701,13 @@ void LoggerFactory::ReopenAfterFork() {
     for (const auto& entry : loggers_) {
         const LoggerType type = std::get<0>(entry.first);
         switch (type) {
-            // Left to the parent, which finalizes them (see CloseTraceLoggers()).
-            // .kprops and .ktime are not among them: they are per process, read with
-            // the module binaries the child names by its own pid, so the child must
-            // not write into the parent's, where the two streams would also splice.
             case LOGGER_TYPE_METRICS_SAMPLING:
             case LOGGER_TYPE_METRICS_SAMPLING_TEMP:
             case LOGGER_TYPE_METRICS_QUERY:
             case LOGGER_TYPE_METRICS_QUERY_TEMP:
+            case LOGGER_TYPE_KERNEL_INFO:
+            case LOGGER_TYPE_KPROPS:
+            case LOGGER_TYPE_KTIME:
                 continue;
             default:
                 if (entry.second) {

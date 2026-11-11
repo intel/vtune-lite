@@ -922,7 +922,7 @@ def gen_to_hex_string_functions(f):
     f.write("#define TO_HEX_STRING(str, val) \\\n")
     f.write("    {char buffer[32]; \\\n")
     if (sys.platform == 'win32'):
-        f.write("    sprintf_s(buffer, sizeof(buffer), \"0x%\" PRIxPTR, (uintptr_t)(val)); \\\n")
+        f.write("    sprintf_s(buffer, sizeof(buffer), \"0x%lx\", (uintptr_t)(val)); \\\n")
     else:
         f.write("    std::sprintf(buffer, \"0x%lx\", (uintptr_t)(val)); \\\n")
     f.write("    str += std::string(buffer); \\\n")
@@ -987,7 +987,7 @@ def gen_extension_wrapper(f, func: FunctionDecl):
   f.write("  ZeCollector* collector = s_global_ze_collector_;\n")
   # Set recursion guard so that any L0 API calls made from within
   # our callbacks do not re-enter kernel_tracing callbacks via zelTracer.
-  f.write("  const ZeScopedTracingReentrancyGuard reentrancy_guard;\n")
+  f.write("  s_extension_api_tracing_in_progress_ = true;\n")
   f.write("  if (collector != nullptr) {\n")
   f.write("    " + func.name + "OnEnter(&params, ZE_RESULT_SUCCESS, collector, &instance_data);\n")
   f.write("  }\n")
@@ -1005,6 +1005,7 @@ def gen_extension_wrapper(f, func: FunctionDecl):
   f.write("  if (collector != nullptr) {\n")
   f.write("    " + func.name + "OnExit(&params, result, collector, &instance_data);\n")
   f.write("  }\n")
+  f.write("  s_extension_api_tracing_in_progress_ = false;\n")
   f.write("\n")
   f.write("  return result;\n")
   f.write("}\n\n")

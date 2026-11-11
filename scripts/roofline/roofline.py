@@ -54,9 +54,9 @@ def parse_arguments():
     )
 
     parser.add_argument('--compute', required=False,
-                        help='compute profile created by vtune-lite')
+                        help='compute profile (metrics file) created by vtune-lite; its kernelinfo file must be beside it')
     parser.add_argument('--memory', required=False,
-                        help='memory profile created by vtune-lite')
+                        help='memory profile (metrics file) created by vtune-lite; its kernelinfo file must be beside it')
     parser.add_argument('--app', required=False, help='application to profile')
     parser.add_argument('--device', required=True, help='device configuration file')
     parser.add_argument('--output', required=True, help='output file in HTML format')
@@ -129,16 +129,15 @@ def run_vtune_lite_commands(app, output_dir, vtune_lite_path):
         subprocess.run(command, check=True)
 
 
-def merge_metrics_files(output_dir, pattern, output_file):
-    """Merge all metrics files matching the pattern into a single file."""
-    merged_path = os.path.join(output_dir, output_file)
-    with open(merged_path, 'w') as merged_file:
-        for file_path in glob.glob(os.path.join(output_dir, pattern)):
-            with open(file_path, 'r') as f:
-                merged_file.write(f.read())
-                merged_file.write('\n')  # Add a newline between files for clarity
-    print(f"All {pattern} files have been merged into {merged_path}")
-    return merged_path
+def find_metrics_files(output_dir, pattern):
+    """All metrics files matching the pattern, one per profiled process.
+
+    They are read one by one rather than merged: each has its kernel info file beside it,
+    and global instance ids are only unique within one file.
+    """
+    files = sorted(glob.glob(os.path.join(output_dir, pattern)))
+    print(f"Found {len(files)} {pattern} file(s) in {output_dir}")
+    return files
 
 
 def process_results(compute, memory, device, output_name):
@@ -164,13 +163,13 @@ def main():
             # stale partial results.
             shutil.rmtree(output_dir, ignore_errors=True)
             raise
-        merged_flops_path = merge_metrics_files(output_dir, '*_IntelGPUCompute.metrics*', 'flops.txt')
-        merged_bytes_path = merge_metrics_files(output_dir, '*_IntelGPUBasic.metrics*', 'bytes.txt')
+        flops_paths = find_metrics_files(output_dir, '*_IntelGPUCompute.metrics*')
+        bytes_paths = find_metrics_files(output_dir, '*_IntelGPUBasic.metrics*')
     else:
-        merged_flops_path = args.compute
-        merged_bytes_path = args.memory
+        flops_paths = args.compute
+        bytes_paths = args.memory
 
-    process_results(merged_flops_path, merged_bytes_path, args.device, args.output)
+    process_results(flops_paths, bytes_paths, args.device, args.output)
 
     # Remove the output directory
     if args.app:

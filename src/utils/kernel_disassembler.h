@@ -82,12 +82,6 @@ constexpr iga_gen_t ProductConfigToIgaGen(uint32_t product_config) {
   }
 }
 
-// Xe3p core families. IGFX_XE3P_CORE (0x2300) is in the public igfxfmid.h; 0x2301
-// (IGFX_XE3P_HPM in the internal header, reported by Crescent Island kernels) is not,
-// so it is defined here. IGA disassembles both as IGA_XE3P_XPC.
-constexpr uint32_t IGFX_XE3P_CORE_A = IGFX_XE3P_CORE;
-constexpr uint32_t IGFX_XE3P_CORE_B = 0x2301;
-
 // Maps a GFXCORE_FAMILY (igfxfmid.h) to an iga_gen_t.
 constexpr iga_gen_t GfxCoreFamilyToIgaGen(uint32_t gfx_core_family) {
   switch (gfx_core_family) {
@@ -104,8 +98,7 @@ constexpr iga_gen_t GfxCoreFamilyToIgaGen(uint32_t gfx_core_family) {
     case IGFX_XE_HPC_CORE:  return IGA_XE_HPC;
     case IGFX_XE2_HPG_CORE: return IGA_XE2;
     case IGFX_XE3_CORE:     return IGA_XE3;
-    case IGFX_XE3P_CORE_A:
-    case IGFX_XE3P_CORE_B:  return IGA_XE3P_XPC;
+    case IGFX_XE3P_CORE:    return IGA_XE3P_XPC;
     default: {
       std::cerr << "[WARNING] No IGA architecture found for GFXCORE_FAMILY " << gfx_core_family << std::endl;
       return IGA_GEN_INVALID;
@@ -149,7 +142,6 @@ class IgaDisassembler {
   IgaDisassembler& operator=(const IgaDisassembler&) = delete;
   IgaDisassembler(IgaDisassembler&&) = delete;
   IgaDisassembler& operator=(IgaDisassembler&&) = delete;
-  ~IgaDisassembler() = default;
 
   // IGA's name for a status, or its number if iga64 cannot name it.
   std::string Describe(iga_status_t status) const {

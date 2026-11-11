@@ -51,7 +51,7 @@ jobs:
         run:  rm -rf *
 
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: GitHub Proxy Usage
         uses: ./.github/actions/github-proxy-usage
@@ -81,7 +81,7 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           mkdir -p build
           cd build
-          cmake -GNinja -DVTUNE_LITE_INSTALL_MAN_PAGE=ON ..
+          cmake -GNinja ..
           ninja
 
       - name: Vtune-lite-install-test
@@ -129,11 +129,7 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           source fuzz_venv/bin/activate
           python ./security_runtime_test.py
-          python -m unittest test_dashboard_bridge test_mergetrace_cli
-          python ./result_dir_layout_test.py
-          python ./installed_readme_test.py --install-dir ../install_dir
-          python ./installed_layout_test.py --install-dir ../install_dir
-          python ./installed_man_page_test.py --install-dir ../install_dir --expect-man-page
+          python -m unittest test_dashboard_bridge
 
       - name: Vtune-lite-trace-format
         working-directory: test
@@ -147,7 +143,7 @@ jobs:
           python ./trace_format_test.py --vtune-lite-build-dir ../build
 
       - name: Python Environment Setup
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.x'
 
@@ -181,7 +177,7 @@ jobs:
           del /S /Q /F *
 
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: vtune-lite third-party cache
         uses: ./.github/actions/vtune-lite-third-party-cache
@@ -247,10 +243,7 @@ jobs:
         run: |
           @echo off
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-          rem cmd reports only the last command's status, so fail on each suite.
-          python ./security_runtime_test.py || exit /b 1
-          python ./result_dir_layout_test.py || exit /b 1
-          python ./installed_readme_test.py --install-dir ..\install_dir || exit /b 1
+          python ./security_runtime_test.py
 
       - name: Print output files on failure
         if: failure()

@@ -50,15 +50,15 @@ INTERFACES = {
                      "C++", "libFuzzer"),
     "kmd_trace": ("Raw OS/KMD trace produced by the user's bpftrace script (--chrome-kmd-logging, runs as root)",
                   "src/vtune_lite.cc ReadKmdEvent, KmdEventToJson", "C++", "libFuzzer"),
-    "analyzeperfmetrics": ("Metric CSV files (query, time-based, stall) given to vtune-lite-perfmetrics, "
-                           "vtune-lite-view and perfdashboard",
-                           "scripts/vtune_lite_tools/perfmetrics.py", "Python", "Atheris"),
-    "mergetrace": ("Chrome JSON and Perfetto traces given to vtune-lite-mergetrace / vtune-lite-view",
-                   "scripts/vtune_lite_tools/mergetrace.py", "Python", "Atheris"),
-    "summary": ("Tar archive of vtune-lite summaries given to the summary module",
-                "scripts/vtune_lite_tools/summary/summary.py read_summary_tar", "Python", "Atheris"),
-    "categorize": ("Category schema INI given to categorize, and lookups in the resulting tree",
-                   "scripts/vtune_lite_tools/summary/categorize.py build_tree_from_ini, summary.categorize", "Python", "Atheris"),
+    "analyzeperfmetrics": ("Metric CSV files (query, time-based, stall) given to analyzeperfmetrics.py, "
+                           "uniview.py and perfdashboard.py",
+                           "scripts/metrics/analyzeperfmetrics.py", "Python", "Atheris"),
+    "mergetrace": ("Chrome JSON and Perfetto traces given to mergetrace.py / uniview.py",
+                   "scripts/tracemerge/mergetrace.py", "Python", "Atheris"),
+    "summary": ("Tar archive of vtune-lite summaries given to summary.py",
+                "scripts/summary/summary.py read_summary_tar", "Python", "Atheris"),
+    "categorize": ("Category schema INI given to categorize.py, and lookups in the resulting tree",
+                   "scripts/summary/categorize.py build_tree_from_ini, summary.categorize", "Python", "Atheris"),
     "roofline_csv": ("Device config CSV and metric query CSV given to roofline.py",
                      "scripts/roofline/roofline_libs.py Platform, file_to_json", "Python", "Atheris"),
     "trace_json": ("Names written into the Chrome trace and the --result-dir config log: kernel names (module "
@@ -66,19 +66,19 @@ INTERFACES = {
                    "the command line",
                    "src/utils/utils_host.h JsonString, src/chromelogger.h JsonNameField, "
                    "src/vtune_lite.cc StringifyJsonArray", "C++", "libFuzzer"),
-    "env_numbers": ("VTUNE_LITE_DeviceId, VTUNE_LITE_DEVICE_ID, VTUNE_LITE_SUB_DEVICE_ID, --chrome-event-buffer-size, "
-                    "VTUNE_LITE_TimestampResyncInterval, and the devices to sample as the metric profiler reads them",
+    "env_numbers": ("VTUNE_LITE_DeviceId, VTUNE_LITE_DEVICE_ID, VTUNE_LITE_SUB_DEVICE_ID, --chrome-event-buffer-size, and the "
+                    "devices to sample as the metric profiler reads them",
                     "src/utils/utils_ze.h ParseDeviceIndex, DevicesStringToSet; src/utils/utils_host.h "
-                    "ToUint32, ParseChromeEventBufferSize, ParseTimestampResyncInterval", "C++", "libFuzzer"),
+                    "ToUint32, ParseChromeEventBufferSize", "C++", "libFuzzer"),
     "metric_samples": ("Counts returned by zetMetricGroupCalculateMultipleMetricValuesExp and the sampling "
                        "timestamps, in place of a Level Zero mock",
                        "src/levelzero/ze_metrics.h CalculatedSamplesFit, UnwrapTimestamp",
                        "C++", "libFuzzer"),
-    "metrics_server": ("Requests to the localhost metrics server and the -f options file of vtune-lite-perfmetrics",
-                       "scripts/vtune_lite_tools/perfmetrics.py ParseMetricsRequest, ReadOptionsFromFile",
+    "metrics_server": ("Requests to the localhost metrics server and the -f options file of analyzeperfmetrics.py",
+                       "scripts/metrics/analyzeperfmetrics.py ParseMetricsRequest, ReadOptionsFromFile",
                        "Python", "Atheris"),
     "perfdashboard_upload": ("CSV uploaded to the counter dashboard",
-                             "scripts/vtune_lite_tools/perfdashboard upload_csv_input1, index_kernels", "Python",
+                             "scripts/metrics/perfdashboard.py upload_csv_input1, index_kernels", "Python",
                              "Atheris"),
 }
 
@@ -90,9 +90,9 @@ OUT_OF_SCOPE = [
     "zetMetricGroupCalculateMultipleMetricValuesExp: the raw metric blobs are decoded by the Level Zero driver, "
     "not by vtune-lite; vtune-lite's framing of them (.q/.t) is fuzzed, and so are its checks on the counts the "
     "driver returns (metric_samples).",
-    "PDF plotting (matplotlib) and the HTTP plumbing of the vtune-lite-perfmetrics and vtune-lite-view servers "
+    "PDF plotting (matplotlib) and the HTTP plumbing of the analyzeperfmetrics.py and uniview.py servers "
     "(http.server; they bind to 127.0.0.1): the request parsing vtune-lite adds is fuzzed (metrics_server). "
-    "vtune-lite-view serves the trace file's directory to ui.perfetto.dev for a single request.",
+    "uniview.py serves the trace file's directory to ui.perfetto.dev for a single request.",
     "The bpftrace script given to --chrome-kmd-logging: executed by bpftrace as root by design; its output is fuzzed. "
     "The application's arguments are passed to bpftrace -c joined by spaces (reviewed): bpftrace splits the "
     "string again, so an argument containing whitespace does not reach the application unchanged. The command "

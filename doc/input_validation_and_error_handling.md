@@ -41,8 +41,7 @@ other users. Its inputs are:
 2. **Environment variables.** The collector treats them as untrusted because
    the profiled process can change them. Most numeric values use the strict
    helpers (`ParseDeviceIndex`, `ParseChromeEventBufferSize`,
-   `ParseTimestampResyncInterval`, `VTUNE_LITE_TeardownOnSignal` via `ToInt`)
-   and fall back to the documented
+   `VTUNE_LITE_TeardownOnSignal` via `ToInt`) and fall back to the documented
    default, or report an error, on any failure. Exception:
    `VTUNE_LITE_SamplingInterval` is parsed with `std::stod` inside `try`, so a
    trailing suffix is accepted and ignored. Path values
@@ -76,12 +75,6 @@ other users. Its inputs are:
    unusable) rather than failing the whole read, and overlapping in-bounds
    payloads are accepted. A module whose header or tables are malformed
    loses source correlation for that module only. Covered by `fuzz_elf64`.
-   A sampled kernel's module binary is also kept beside its `.asm` as a
-   `.bin` file, written as the driver returned it, without being parsed,
-   and the same way as the `.asm`. Its name is built from numbers only
-   (`<device>.<pid>.<kernel id>.bin`), so the target cannot steer it. A
-   file already at that name is removed first, so a hard link is never
-   written through.
 6. **Target-provided names.** `SanitizePathComponent()` reduces the
    application name and rank to `[A-Za-z0-9._-]`, replaces everything else
    with `_`, and rejects `.` and `..`, so a target cannot steer output into

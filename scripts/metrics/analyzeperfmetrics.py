@@ -4,8 +4,6 @@
 # SPDX-License-Identifier: MIT
 # =============================================================
 
-from __future__ import annotations
-
 import os
 import io
 import csv
@@ -17,33 +15,12 @@ import shlex
 import subprocess
 import argparse
 import tempfile
-
-# pandas and matplotlib are needed for the analysis, not for importing this module
-# or for --help: a missing one is reported when the analysis starts
-# (require_dependencies), so vtune-lite-view can import this module for the CSV
-# header classification without them.
-try:
-    import pandas as pd
-    import matplotlib.pyplot as plt
-    from matplotlib.backends.backend_pdf import PdfPages as pdf
-except ModuleNotFoundError as _error:
-    pd = plt = pdf = None
-    _MISSING_DEPENDENCY = _error
-else:
-    _MISSING_DEPENDENCY = None
-
-
-def require_dependencies():
-    """Raise ModuleNotFoundError, naming the package, when pandas or matplotlib
-    is not installed."""
-    if _MISSING_DEPENDENCY is not None:
-        raise ModuleNotFoundError(
-            f"metric analysis needs the Python package '{_MISSING_DEPENDENCY.name}' "
-            "(install python3-pandas and python3-matplotlib)",
-            name=_MISSING_DEPENDENCY.name) from _MISSING_DEPENDENCY
+import pandas as pd
+import matplotlib.pyplot as plt
 
 from itertools import islice
 
+from matplotlib.backends.backend_pdf import PdfPages as pdf
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import unquote
 from pathlib import Path
@@ -71,7 +48,8 @@ class DeviceInfo:
     def get_device_data(self) -> Optional[pd.DataFrame]:
         """Read the device's metric table into a DataFrame."""
         try:
-            return ReadMetricFrame(self.metrics_file, self.header_line, self.last_line, self.kind)
+            return ReadMetricFrame(self.metrics_file, self.header_line, self.last_line, self.kind,
+                                   self.device_id)
         except Exception as e:
             print(f"Error reading device file {self.metrics_file}: {e}")
             return None
@@ -285,6 +263,15 @@ def ParseArguments(argv):
 # is more than one). The stall label is matched in full, first; a first column of
 # "Kernel" routes the other two to one reader.
 # Labels are compared field by field, ignoring spacing (NormalizeFields).
+#
+# Written to a file, the report is instead split in two tables joined by key columns:
+# the metrics file has one flat table led by the key, and its kernel info file
+# (KernelInfoPath) a row per kernel:
+#     metrics                                     kernel info
+#     Pid,KernelId,Source,...                     Kernel,Pid,KernelId          stall sampling
+#     GlobalInstanceId, KernelId, LaunchShape, ...  KernelId, Kernel, Shape    query, time-based
+# For query and time-based sampling the kernel's full name is rebuilt from its parts
+# (FullKernelName) and the frame is the one the sectioned format gives.
 
 # A stall section's identity, copied onto its rows. Pid and KernelId also name the
 # kernel's <device>.<pid>.<kernel id>.asm file.
@@ -294,6 +281,13 @@ STALL_REQUIRED_COLUMNS = ["Source", "Offset", "Instruction", "Dependency"]
 
 # The first column of every label line, and of no other line.
 BLOCK_LABEL_FIRST_COLUMN = "Kernel"
+# The first column of a query or time-based kernel info file's header.
+TIMED_KERNEL_INFO_FIRST_COLUMN = "KernelId"
+
+# The key columns leading a split metrics table, and the stall one's first non-key column.
+STALL_KEY_COLUMNS = STALL_IDENTITY_COLUMNS[1:]
+TIMED_KEY_COLUMNS = ["GlobalInstanceId", "KernelId", "LaunchShape"]
+STALL_FIRST_COLUMN = "Source"
 
 # Stall columns that are not metrics; every column after Dependency is one.
 STALL_INFO_COLUMNS = STALL_IDENTITY_COLUMNS + ["Source", "Offset", "Instruction", "Dependency"]
@@ -322,7 +316,145 @@ def ClassifyHeaderRow(row):
     if (IsBlockLabel(fields)):
         return "time"
 
+    return SplitHeaderKind(fields)
+
+def SplitHeaderKind(fields):
+    """The kind of split metrics table the normalized fields head: "stall", "time" or None."""
+    if (fields[0 : len(STALL_KEY_COLUMNS) + 1] == STALL_KEY_COLUMNS + [STALL_FIRST_COLUMN]):
+        return "stall"
+    if ((len(fields) > len(TIMED_KEY_COLUMNS))
+            and (fields[0 : len(TIMED_KEY_COLUMNS)] == TIMED_KEY_COLUMNS)):
+        return "time"
+
     return None
+
+def KernelInfoPath(metrics_path):
+    """The kernel info file beside a metrics file: the last "metrics" in its name becomes "kernelinfo".
+
+    metrics_0.csv, metrics.csv and <log>.metrics.<pid>.<ext> are what vtune-lite writes.
+    """
+    path = Path(metrics_path)
+    head, sep, tail = path.name.rpartition("metrics")
+    if (sep == ""):
+        return None
+
+    return path.with_name(head + "kernelinfo" + tail)
+
+def FullKernelName(kernel, shape, launch_shape):
+    """A kernel's full name, as vtune-lite's sectioned format has it, from its parts.
+
+    kernel and shape come from the kernel info file, launch_shape from the metrics row:
+    "name[SIMD16 {56; 1; 1} {64; 8; 1}]" (SIMD width and group size, group count),
+    "name[128000000]" (a memory command's size) or "name".
+    """
+    if (launch_shape.startswith("{")):		# compute: the group count goes before the group size
+        space = shape.find(" ")
+        if ((shape != "") and (not shape.startswith("{")) and (space >= 0)):
+            return f"{kernel}[{shape[:space]} {launch_shape}{shape[space:]}]"
+        return f"{kernel} {launch_shape} {shape}]"	# no SIMD width
+    if (launch_shape != ""):
+        return f"{kernel}[{launch_shape}]"
+
+    return kernel
+
+def KernelInfoKey(kind, info_row):
+    """The key of a kernel info row: Pid, KernelId for stall sampling, else KernelId."""
+    return tuple(info_row[1:3]) if (kind == "stall") else (info_row[0],)
+
+def MetricsRowKey(kind, row):
+    """The kernel info key of a split metrics row (see KernelInfoKey)."""
+    return tuple(row[0:2]) if (kind == "stall") else (row[1],)
+
+def BannerDevice(line):
+    """The device N of a legacy "=== Device #N Metrics ===" banner line, or None if it is not one.
+
+    A banner whose number does not parse is device 0, with a warning.
+    """
+    if (("=== Device" not in line) or ("Metrics ===" not in line)):
+        return None
+
+    for word in line.split():
+        if (word.startswith('#')):
+            try:
+                return int(word[1:])
+            except ValueError:
+                print(f"Warning: Could not parse device ID from '{word}'")
+                break
+
+    return 0
+
+def ReadKernelInfo(metrics_path, device = None, kind = "stall"):
+    """Map each key (KernelInfoKey) in the kernel info file beside metrics_path to its row.
+
+    Kernel names and keys are device specific: a legacy file holds one banner section per
+    device, and device picks the section. A file with no banner (one file per device) is
+    the one section for any device. Returns None if the file or the device is missing.
+    """
+    path = KernelInfoPath(metrics_path)
+    if ((path is None) or (not path.is_file())):
+        return None
+
+    sections = {}		# device (None before any banner) to its key-to-name map
+    names = sections.setdefault(None, {})
+    with open(path, "r", newline = "") as f:
+        for line in f:
+            banner = BannerDevice(line)
+            if (banner is not None):
+                names = sections.setdefault(banner, {})
+                continue
+            for fields in csv.reader([line], skipinitialspace = True):
+                fields = NormalizeFields(fields)
+                if ((len(fields) < 3) or IsBlockLabel(fields)
+                        or (fields[0] == TIMED_KERNEL_INFO_FIRST_COLUMN)):
+                    continue
+                names[KernelInfoKey(kind, fields)] = fields
+
+    if (len(sections) == 1):	# no banner at all
+        return sections[None]
+
+    return sections.get(device)
+
+def ReadSplitRows(inputfile, header, last, kind, device = None):
+    """Read one device's split metrics table, lines header to last, into [(columns, rows)].
+
+    The kernel's name, from device's section of the kernel info file, leads every row and
+    "Kernel" the columns. For a query or time-based table the name is the full one
+    (FullKernelName) and KernelId and LaunchShape are dropped, leaving the columns
+    Kernel, GlobalInstanceId, ... the sectioned format has.
+    A repeated header with other columns (query's optional SubDeviceId) starts a new chunk.
+    """
+    infos = ReadKernelInfo(inputfile, device, kind)
+    if (infos is None):
+        print(f"Warning: No kernel info for device {device} of {inputfile}, kernel names are unknown")
+        infos = {}
+
+    def Name(fields):
+        info = infos.get(MetricsRowKey(kind, fields))
+        if (info is None):
+            return "unknown"
+        return info[0] if (kind == "stall") else FullKernelName(info[1], info[2], fields[2])
+
+    def Kept(fields):
+        """The fields of a header or row the frame keeps: all but KernelId, LaunchShape of a timed one."""
+        return fields if (kind == "stall") else fields[0:1] + fields[3:]
+
+    chunks = []
+    header_fields = None
+    with open(inputfile, "r", newline = "") as f:
+        for fields in csv.reader(islice(f, header, last), skipinitialspace = True):
+            if (len(fields) == 0):
+                continue
+            fields = NormalizeFields(fields)
+            if (SplitHeaderKind(fields) is not None):
+                if (fields != header_fields):
+                    header_fields = fields
+                    chunks.append((["Kernel"] + Kept(fields), []))
+                continue
+            # Wrong-width lines are skipped.
+            if ((header_fields is not None) and (len(fields) == len(header_fields))):
+                chunks[-1][1].append([Name(fields)] + Kept(fields))
+
+    return chunks
 
 def ScanFirstHeader(inputfile):
     """(line, kind) of the first label line of a one-device file, or (None, None)."""
@@ -349,18 +481,13 @@ def ScanDeviceSections(inputfile):
 
     with open(inputfile, "r") as f:
         for row in f:
-            if (("=== Device" in row) and ("Metrics ===" in row)):
+            banner = BannerDevice(row)
+            if (banner is not None):
                 if (header is not None):	# the banner ends the section before it
                     sections.append((device, header, linenum, kind))
                     header = None
                     kind = None
-                for word in row.split():	# "=== Device #N Metrics ==="
-                    if (word.startswith('#')):
-                        try:
-                            device = int(word[1:])
-                        except ValueError:
-                            print(f"Warning: Could not parse device ID from '{word}'")
-                        break
+                device = banner
             elif (header is None):
                 kind = ClassifyHeaderRow(row)
                 if (kind is not None):
@@ -429,7 +556,11 @@ def ReadStallFrame(inputfile, header, last):
         print(f"Warning: Skipping a stall table without {', '.join(missing)} in {inputfile}.")
         return pd.DataFrame()
 
-    df = pd.DataFrame(rows, columns = STALL_IDENTITY_COLUMNS + columns)
+    return StallFrame(rows, STALL_IDENTITY_COLUMNS + columns)
+
+def StallFrame(rows, columns):
+    """A stall frame of rows, columns being the identity columns then a section's."""
+    df = pd.DataFrame(rows, columns = columns)
 
     # The counts to integers; the text columns stay strings, "NA" included.
     numeric = ["Pid", "KernelId"]
@@ -439,6 +570,15 @@ def ReadStallFrame(inputfile, header, last):
         df[column] = pd.to_numeric(df[column], errors = "coerce").fillna(0).astype("int64")
 
     return df
+
+def ReadSplitStallFrame(inputfile, header, last, device = None):
+    """Read one device's split stall table into the frame ReadStallFrame makes of sections."""
+    frames = [StallFrame(rows, columns)
+              for columns, rows in ReadSplitRows(inputfile, header, last, "stall", device)]
+    if (len(frames) == 0):
+        return pd.DataFrame()
+
+    return pd.concat(frames, ignore_index = True, sort = False)
 
 def ReadTimedFrame(inputfile, header, last):
     """Read one device's query or time-based sections, lines header to last, into one frame.
@@ -490,21 +630,52 @@ def ReadTimedFrame(inputfile, header, last):
     if (len(rows) > 0):
         rows.append([float("nan")] * (len(identity_columns) + len(columns)))
 
-    df = pd.DataFrame(rows, columns = identity_columns + columns)
+    return TimedFrame(rows, identity_columns + columns)
 
-    # Everything but Kernel to numbers.
+def TimedFrame(rows, columns):
+    """A query or time-based frame of rows; everything but Kernel to numbers."""
+    df = pd.DataFrame(rows, columns = columns)
     for column in df.columns:
         if (column != "Kernel"):
             df[column] = pd.to_numeric(df[column], errors = "coerce")
 
     return df
 
-def ReadMetricFrame(inputfile, header, last, kind):
-    """Read one device's metric table, lines header to last."""
-    if (kind == "stall"):
-        return ReadStallFrame(inputfile, header, last)
+def ReadSplitTimedFrame(inputfile, header, last, device = None):
+    """Read one device's split query or time-based table into the frame ReadTimedFrame makes.
 
-    return ReadTimedFrame(inputfile, header, last)
+    As there, each instance is ended by an all-NaN row.
+    """
+    frames = []
+    for columns, rows in ReadSplitRows(inputfile, header, last, "time", device):
+        ended = []
+        for index, row in enumerate(rows):
+            if ((index > 0) and (row[1] != rows[index - 1][1])):	# row[1] is the key
+                ended.append([float("nan")] * len(columns))
+            ended.append(row)
+        if (len(ended) > 0):
+            ended.append([float("nan")] * len(columns))
+        frames.append(TimedFrame(ended, columns))
+    if (len(frames) == 0):
+        return pd.DataFrame()
+
+    return pd.concat(frames, ignore_index = True, sort = False)
+
+def IsSplitTable(inputfile, header):
+    """Whether the table whose first header is on line header is a split metrics table."""
+    with open(inputfile, "r", newline = "") as f:
+        for fields in csv.reader(islice(f, header, header + 1), skipinitialspace = True):
+            return (SplitHeaderKind(NormalizeFields(fields)) is not None)
+
+    return False
+
+def ReadMetricFrame(inputfile, header, last, kind, device = None):
+    """Read device's metric table, lines header to last, in either layout."""
+    split = IsSplitTable(inputfile, header)
+    if (kind == "stall"):
+        return ReadSplitStallFrame(inputfile, header, last, device) if split else ReadStallFrame(inputfile, header, last)
+
+    return ReadSplitTimedFrame(inputfile, header, last, device) if split else ReadTimedFrame(inputfile, header, last)
 
 def StallColumns(df):
     """The stall count columns: those after Dependency, except Active[Events]."""
@@ -1518,15 +1689,5 @@ def main(args):
     else:
         AnalyzeStallMetrics(args, device_data_df, args.kernel)
 
-def run(argv=None):
-    """Command-line entry point (vtune-lite-perfmetrics)."""
-    args = ParseArguments(sys.argv[1:] if argv is None else argv)
-    try:
-        require_dependencies()
-    except ModuleNotFoundError as error:
-        raise SystemExit(f"vtune-lite-perfmetrics: {error}") from error
-    return main(args)
-
-
-if __name__ == "__main__":
-    sys.exit(run())
+if __name__== "__main__":
+    main(ParseArguments(sys.argv[1:]))  # skip sys.argv[0]

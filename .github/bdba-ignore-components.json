@@ -1,0 +1,6 @@
+[
+  {
+    "component": "threading_building_blocks",
+    "description": "Not used by vtune-lite. False positive."
+  }
+]

@@ -16,51 +16,63 @@ import json
 import fuzz_tests
 import test_layout
 
-def _remove_path(path):
-    """Removes a file, a symbolic link or a folder; returns an error text or None."""
-    try:
-        if os.path.islink(path) or os.path.isfile(path):
-            os.unlink(path)
-        else:
-            shutil.rmtree(path)
-    except OSError as e:
-        return str(e)
-    return None
-
 def clean_up_testing_folder(output_dir, test_names=None):
     """Remove previous logs and results under output_dir: everything, or only
     those of test_names (tests.txt names, already expanded from a glob).
-    The workload build tree is left alone so rebuilds stay incremental.
-    Returns 0, or 1 when something could not be removed."""
+    The workload build tree is left alone so rebuilds stay incremental."""
     logs_folder = test_layout.logs_dir(output_dir)
     result_folder = test_layout.results_dir(output_dir)
     scratch_folder = test_layout.metric_scratch_dir(output_dir)
-
+    
+    cleanup_status = True
+    
     if test_names is not None:
-        targets = []
         for test_name in test_names:
-            # This test's per-scenario <name>.<scenario>.log files
-            if os.path.isdir(logs_folder):
-                targets += [os.path.join(logs_folder, item)
-                            for item in sorted(os.listdir(logs_folder))
-                            if item.startswith(f"{test_name}.")]
-            # The test's results/<name> and metric_scratch/<name> folders
-            targets += [test_layout.results_dir(output_dir, test_name),
-                        test_layout.metric_scratch_dir(output_dir, test_name)]
-    else:
-        # All logs, results and metric scratch folders
-        targets = [logs_folder, result_folder, scratch_folder]
+            # Remove this test's per-scenario <name>.<scenario>.log files
+            if os.path.exists(logs_folder):
+                for item in os.listdir(logs_folder):
+                    if item.startswith(f"{test_name}."):
+                        item_path = os.path.join(logs_folder, item)
+                        if os.path.isfile(item_path):
+                            os.remove(item_path)
+                            print(f"Removed file: {item_path}")
+                        elif os.path.isdir(item_path):
+                            shutil.rmtree(item_path, ignore_errors=False)
+                            print(f"Removed folder: {item_path}")
 
-    cleanup_status = 0
-    for path in targets:
-        if not os.path.lexists(path):
-            continue
-        print(f"Removing {path}")
-        error = _remove_path(path)
-        if error:
-            print(f"[ERROR] Unable to delete '{path}': {error}")
-            cleanup_status = 1
-    return cleanup_status
+            # Remove the test's results/<name> and metric_scratch/<name> folders
+            for folder in (test_layout.results_dir(output_dir, test_name),
+                           test_layout.metric_scratch_dir(output_dir, test_name)):
+                if not os.path.exists(folder):
+                    continue
+                print(f"Removing folder {folder}")
+                shutil.rmtree(folder, ignore_errors=False)
+                if not os.path.exists(folder):
+                    print(f"[INFO] Successfully removed folder: {folder}")
+                else:
+                    print(f"[ERROR] Unable to delete the folder '{folder}'.")
+                    cleanup_status = False
+
+            print(f"[INFO] Cleaned up folders for test: {test_name}")
+    else:
+        # Clean up all logs, results and metric scratch folders
+        for folder in (logs_folder, result_folder, scratch_folder):
+            if os.path.exists(folder):
+                print("Removing folder " + folder)
+                shutil.rmtree(folder, ignore_errors=False)
+
+            # Verify if the folder was successfully removed
+            if not os.path.exists(folder):
+                print(f"[INFO] Successfully removed folder : {folder}")
+            else:
+                print(f"[ERROR] Unable to delete the folder '{folder}'.")
+                cleanup_status = False
+
+    if cleanup_status == False:
+        return 1
+    else:
+        return 0
+
 
 def build(test_dir, test_name=None, vtune_lite_build_dir=None):
     """Build the test project in <test_dir>/build and install the binaries
@@ -328,51 +340,24 @@ def build_test_command(test_entry, test_dir, scenario, bin_dir, output_dir, vtun
             tokens.insert(2, "--skip-golden-compare")
     return [sys.executable] + tokens, extra_env
 
-# A scenario-independent check, or the native run of an application, exits with
-# this status when it cannot run here (e.g. a fuzz target without clang, or a
-# driver without a required extension); it is reported as Skipped.
+# A scenario-independent check exits with this status when it cannot run here
+# (e.g. a fuzz target without clang); it is reported as Skipped.
 SKIPPED_RETURN_CODE = 77
 
-# vtune-lite options that exist only in builds with a feature (src/vtune_lite.cc
-# compiles them out otherwise, so vtune-lite would reject them). A scenario using
-# one is reported as Skipped when the vtune-lite under test lacks the feature.
-OPTION_REQUIRES = {"--output-format": "PERFETTO"}
-
-YELLOW = '\033[33m'
-RED = '\033[31m'
-RESET = '\033[0m'  # Resets text formatting to default
-
-def scenario_missing_features(scenario, features):
-    """Build features the options of one scenario need that the vtune-lite under
-    test lacks (OPTION_REQUIRES). Empty when features is None (unknown build)."""
-    if features is None:
-        return []
-    needed = {OPTION_REQUIRES[token] for token in scenario.split() if token in OPTION_REQUIRES}
-    return sorted(needed - features)
-
-def print_skipped(seq, label, reason):
-    print(f"{YELLOW}{seq} : {label} : Skipped ({reason}){RESET}")
-
-def launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_dir, seq, vtune_lite_exe=None, skip_golden_compare=False, vtune_lite_build_dir=None):
+def launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_dir, total_tests, vtune_lite_exe=None, skip_golden_compare=False, vtune_lite_build_dir=None):
     """Runs one test: a run_test.py command natively and then once per scenario, any
     other command once ("check").
 
-    Each run's output goes to <logs>/<test>.<scenario>.log. A check, or a native run of
-    the application, exiting with SKIPPED_RETURN_CODE is reported as Skipped with the
-    last line it printed (a skipped native run also skips the scenarios). If the
+    Each run's output goes to <logs>/<test>.<scenario>.log. A check exiting with
+    SKIPPED_RETURN_CODE is reported as Skipped with the last line it printed. If the
     native run fails, the scenarios are not run (a driver or environment problem).
 
-    seq: the sequence number of the last result printed so far; every result line
-    (Passed, Failed or Skipped) printed here takes the next number.
-
-    Returns (results printed, passed count, failed (label, log path) pairs,
-    skipped count).
+    Returns (sub-tests run, failed (scenario, log path) pairs, skipped).
     """
     test = test_entry["name"]
     failed_options = []
-    skipped = 0
-    passed = 0
-    results = 0
+    skipped = False
+    sub_tests = 0
 
     # "native" runs the app without vtune-lite first, as a driver/environment
     # sanity check; if it fails, skip the vtune-lite scenarios (not our problem).
@@ -381,9 +366,9 @@ def launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_
         run_list = ["native"] + scenarios
     else:
         run_list = ["check"]
-    for index, cmd in enumerate(run_list):
-        results += 1
-        label = f"{test} {cmd}".strip()
+    native_failed = False
+    for cmd in run_list:
+        sub_tests += 1
         command, extra_env = build_test_command(test_entry, test_dir, cmd, bin_dir, output_dir, vtune_lite_exe, skip_golden_compare, vtune_lite_build_dir)
         result = subprocess.run(command, capture_output=True, text=True,
                                 env={**os.environ, **extra_env},
@@ -403,45 +388,41 @@ def launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_
             log_file.write(result.stdout or "")
             log_file.write(result.stderr or "")
 
-        not_run = len(run_list) - index - 1
-        if result.returncode == SKIPPED_RETURN_CODE and cmd in ("check", "native"):
+        if result.returncode == SKIPPED_RETURN_CODE and cmd == "check":
+            skipped = True
+            YELLOW = '\033[33m'
+            RESET = '\033[0m'
             reason = (result.stdout or "").strip().splitlines()
-            reason = reason[-1] if reason else "exit status 77"
-            if not_run:
-                # The application cannot run on this platform: no vtune-lite scenarios.
-                reason += f"; {not_run} vtune-lite scenario(s) not run"
-            skipped += 1
-            print_skipped(seq + results, label, reason)
-            if cmd == "native":
-                break
+            reason = reason[-1] if reason else ""
+            print(f"{YELLOW}{test} : Skipped ({reason}){RESET}")
         elif result.returncode == 0:
-            passed += 1
-            print(f"{seq + results} : {label} : Passed")
+            print(str(total_tests+sub_tests)+" : "+test+cmd+" : Passed")
         else:
-            failed_options.append((label, log_file_path))
-            print(f"{RED}{seq + results} : {label} : Failed{RESET}")
-            if cmd == "native":
-                print(f"[ERROR] '{test}' failed to run natively (driver/environment issue, "
-                      f"not a vtune-lite problem); its {not_run} vtune-lite scenario(s) "
-                      f"were not run.")
-                break
-    return results, passed, failed_options, skipped
+            native_failed = cmd == "native"
+            failed_options.append((cmd, log_file_path))
+            error_message = str(total_tests+sub_tests)+" : "+test+cmd+" : Failed"
+            RED = '\033[31m'
+            RESET = '\033[0m' # Resets text formatting to default
+            print(f"{RED}{error_message}{RESET}")
+
+        if native_failed:
+            print(f"[ERROR] '{test}' failed to run natively (driver/environment issue, "
+                  f"not a vtune-lite problem); skipping its vtune-lite scenarios.")
+            break
+    return sub_tests, failed_options, skipped
 
 def run_tests(test_dir, test_group, bin_dir, output_dir, test_name=None, vtune_lite_exe=None, skip_golden_compare=False, vtune_lite_build_dir=None):
     """Runs the tests of one group, as tests.txt defines them for this OS.
 
     test_name: a name or glob to run only matching tests. Tests needing a build
-    feature the vtune-lite under test lacks (a 'requires' feature, or an option of
-    OPTION_REQUIRES in a scenario), or whose check exits with SKIPPED_RETURN_CODE,
-    are counted as Skipped. Every result line is numbered, and the summary counts
-    the same lines: Total = Passed + Failed + Skipped. Prints the summary and, for
-    each failure, the errors of its log. Returns 1 if any test failed, else 0.
+    feature the vtune-lite under test lacks, or whose check exits with
+    SKIPPED_RETURN_CODE, are counted as Skipped. Prints a summary and, for each
+    failure, the errors of its log. Returns 1 if any test failed, else 0.
     """
     failed_test_flag = 0
     failed_options = []
-    skipped_tests = 0
-    passed_tests = 0
-    seq = 0  # sequence number of the last result line printed
+    skipped_tests = []
+    total_tests = 0
     current_os = platform.system()
 
     features = query_build_features(resolve_vtune_lite_exe(test_dir, vtune_lite_exe))
@@ -459,40 +440,28 @@ def run_tests(test_dir, test_group, bin_dir, output_dir, test_name=None, vtune_l
             continue
         missing = missing_features(test, defaults, features)
         if missing:
-            seq += 1
-            reason = f"vtune-lite built without {' '.join(missing)}"
-            skipped_tests += 1
-            print_skipped(seq, test["name"], reason)
+            skipped_tests.append(test["name"])
+            YELLOW = '\033[33m'
+            RESET = '\033[0m'
+            print(f"{YELLOW}{test['name']} : Skipped (vtune-lite built without "
+                  f"{' '.join(missing)}){RESET}")
             continue
-        if "run_test.py" in test["command"]:
-            runnable = []
-            for scenario in scenarios:
-                scenario_missing = scenario_missing_features(scenario, features)
-                if scenario_missing:
-                    seq += 1
-                    label = f"{test['name']} {scenario}"
-                    reason = f"vtune-lite built without {' '.join(scenario_missing)}"
-                    skipped_tests += 1
-                    print_skipped(seq, label, reason)
-                else:
-                    runnable.append(scenario)
-            if scenarios and not runnable:
-                continue  # every scenario skipped: no point in the native run
-            scenarios = runnable
         test_entry = {"name": test["name"], "cmd": test["command"]}
-        results, passed, tests_status, skipped = launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_dir, seq, vtune_lite_exe, skip_golden_compare, vtune_lite_build_dir)
-        seq += results
-        passed_tests += passed
-        failed_options.extend(tests_status)
-        skipped_tests += skipped
+        total_sub_tests, tests_status, skipped = launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_dir, total_tests, vtune_lite_exe, skip_golden_compare, vtune_lite_build_dir)
+        if skipped:
+            skipped_tests.append(test["name"])
+            continue
+        total_tests += total_sub_tests
+        for test_status in tests_status:
+            failed_options.append(test_status)
     print("\n\n------------------------------------------------------------")
-    print(f"Total : {seq}  Passed : {passed_tests}  Failed : {len(failed_options)}"
-          f"  Skipped : {skipped_tests}")
+    print("Total test run "+str(total_tests)+ "  Failed tests : "+str(len(failed_options))
+          + "  Skipped tests : "+str(len(skipped_tests)))
     print("------------------------------------------------------------")
     if len(failed_options) > 0:
         print("-" * 70)
         print("\n Sub-Test Failure Report:")
-        print("{:<20} {:<50} {:<30}".format("[Test Scenario]", "[Failed Test Log Path]", "[Error Messages]"))
+        print("{:<20} {:<50} {:<30}".format("[vtune-lite Option]", "[Failed Test Log Path]", "[Error Messages]"))
         print("-" * 70)
 
         failed_test_flag = 1
@@ -599,10 +568,7 @@ def parse_arguments():
     parser.add_argument(
         "--run",
         action="store_true",
-        help="Run tests only, without building. Removes the earlier logs, results "
-             "and metric scratch of the selected tests (all tests when "
-             "--test-name is omitted) first, so do not share an output "
-             "directory between concurrent runs."
+        help="Run tests only."
     )
     parser.add_argument(
         "--test-name",
@@ -704,28 +670,15 @@ def run_group(args, test_group):
     output_dir = test_layout.output_dir(args.vtune_lite_build_dir, os.path.basename(test_dir),
                                         args.output_dir)
 
-    # Also before a --run: the checkers validate every report they find in a
-    # test's results folder, so one left by an earlier run (another pid, or an
-    # older build) would fail or pass the test for the wrong reason.
-    if args.run:
-        # Do not delete earlier results when the run cannot start anyway.
-        exe = resolve_vtune_lite_exe(test_dir, args.vtune_lite_exe)
-        missing = [p for p in (bin_dir if test_group == "cpp-test" else None, exe)
-                   if p and not os.path.exists(p)]
-        if missing:
-            print(f"[ERROR] --run needs built tests, but not found: {', '.join(missing)}. "
-                  "Run without --run to build them.")
-            return 1
-    print("Cleaning up test folder ...")
-    status = clean_up_testing_folder(output_dir, matched_names)
-    if status != 0:
-        return status
     if args.run == False:
-        if build_workloads:
+        print("Cleaning up test folder ...")
+        status = clean_up_testing_folder(output_dir, matched_names)
+        # Build the tests now; a failed cleanup would leave stale results behind
+        if status == 0 and build_workloads:
             status = build(test_dir, build_target, args.vtune_lite_build_dir)
         if status == 0 and build_fuzz:
             status = fuzz_tests.build(args.vtune_lite_build_dir)
-        if status != 0:
+        if status != 0: #cleanup/build error check and return
             return status
     print("Start testing...")
     print(f"Test binaries: {bin_dir}")

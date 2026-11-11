@@ -1,0 +1,21 @@
+# Keeps the SHA-pinned GitHub Actions and the Python requirements current.
+# The C/C++ pins in cmake/ThirdPartyVersions.cmake are reported to the
+# dependency graph by dependency_submission.yml and are updated by hand.
+# The prefixes end in a space: Dependabot otherwise appends a colon after
+# the closing bracket and the title check requires "[...] <text>".
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "[#0] "
+  - package-ecosystem: pip
+    directories:
+      - /
+      - /test
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "[#0] "

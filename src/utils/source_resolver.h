@@ -12,12 +12,8 @@
 //
 // IGC emits one unit per kernel, and a unit does not name its kernel, so it is found
 // through ".rela.debug_line": the relocations against the kernel's ".text.<mangled
-// name>" section fall in its unit. In an unlinked ZeBin the DW_LNE_set_address
-// operands are placeholders: the address is the relocation's (symbol + addend), an
-// offset in the section. It is not always 0: the shared functions in
-// Intel_Symbol_Table_Void_Program start after the section's own entry code. It is used
-// only if every sequence has such a relocation and the rows fit in the section;
-// otherwise the rows are normalized against their lowest, taken as the kernel's entry.
+// name>" section fall in its unit. In an unlinked ZeBin the row addresses are
+// placeholders, so they are normalized against their lowest, the kernel's entry.
 //
 // Building a table is the costly part and a lookup is a binary search, so build once
 // per kernel: ResolveAllKernelInstructions() returns the whole mapping, and
@@ -70,10 +66,6 @@ struct Relocations {
   // Every relocation as (offset patched, value), for DWARF 5 string references whose
   // in-place value is 0.
   std::vector<std::pair<uint64_t, uint64_t>> values_;
-  // The relocations naming the kernel whose value is an offset in its section, as
-  // (offset patched, offset in the section): the symbol is in the section, or is a
-  // value-0 stand-in for it (IGC's). See SectionOffset().
-  std::vector<std::pair<uint64_t, uint64_t>> section_offsets_;
 
   // Whether a relocation names the kernel's section at exactly this offset.
   bool Names(uint64_t offset) const {
@@ -87,23 +79,10 @@ struct Relocations {
   }
 
   bool Lookup(uint64_t offset, uint64_t& out_value) const {
-    return Find(values_, offset, out_value);
-  }
-
-  // The offset in the kernel's section that the relocation at offset patches in, e.g.
-  // where a DW_LNE_set_address sequence starts. False if none, or if its symbol's value
-  // is not known to be section-relative.
-  bool SectionOffset(uint64_t offset, uint64_t& out_value) const {
-    return Find(section_offsets_, offset, out_value);
-  }
-
- private:
-  static bool Find(const std::vector<std::pair<uint64_t, uint64_t>>& table, uint64_t offset,
-                   uint64_t& out_value) {
     const auto it = std::lower_bound(
-        table.begin(), table.end(), offset,
+        values_.begin(), values_.end(), offset,
         [](const std::pair<uint64_t, uint64_t>& entry, uint64_t at) { return entry.first < at; });
-    if (it == table.end() || it->first != offset) {
+    if (it == values_.end() || it->first != offset) {
       return false;
     }
     out_value = it->second;
@@ -121,7 +100,6 @@ inline void CollectRelocations(const std::vector<Elf64Section>& sections, uint32
   std::vector<uint64_t>& out_offsets = out_relocations.offsets_;
   out_offsets.clear();
   out_relocations.values_.clear();
-  out_relocations.section_offsets_.clear();
   for (const Elf64Section& relocations : sections) {
     const bool is_rela = relocations.type_ == kElf64ShtRela;
     const bool is_rel = relocations.type_ == kElf64ShtRel;
@@ -202,21 +180,12 @@ inline void CollectRelocations(const std::vector<Elf64Section>& sections, uint32
         addend = in_place.U32();
       }
       out_relocations.values_.push_back({r_offset, symbol_value + addend});
-      // A symbol in the section has a value relative to it; a stand-in named after the
-      // section (IGC's, in another section) stands for its start only when its value is 0.
-      if (names_kernel && (section_index == text_index || symbol_value == 0)) {
-        out_relocations.section_offsets_.push_back({r_offset, symbol_value + addend});
-      }
     }
   }
 
   // Stable, so Lookup() returns the first of two relocations at one offset.
   std::sort(out_offsets.begin(), out_offsets.end());
   std::stable_sort(out_relocations.values_.begin(), out_relocations.values_.end(),
-                   [](const std::pair<uint64_t, uint64_t>& a,
-                      const std::pair<uint64_t, uint64_t>& b) { return a.first < b.first; });
-  std::stable_sort(out_relocations.section_offsets_.begin(),
-                   out_relocations.section_offsets_.end(),
                    [](const std::pair<uint64_t, uint64_t>& a,
                       const std::pair<uint64_t, uint64_t>& b) { return a.first < b.first; });
 }
@@ -287,11 +256,6 @@ struct LineRow {
   // Where the sequence's DW_LNE_set_address operand sits, which a relocation ties to
   // a kernel; kNoOffset if none.
   uint64_t address_source_ = ~static_cast<uint64_t>(0);
-  // The sequence's start as its relocation gives it, as an offset in the kernel's
-  // section, minus its in-place DW_LNE_set_address operand (modulo 2^64): adding it
-  // makes address_ an offset in the section. Valid only if has_section_offset_.
-  uint64_t section_delta_ = 0;
-  bool has_section_offset_ = false;
 };
 
 constexpr uint64_t kNoOffset = ~static_cast<uint64_t>(0);
@@ -539,8 +503,7 @@ inline bool RunLineProgram(ByteCursor& cursor, uint64_t program_end, uint8_t add
                            uint8_t minimum_instruction_length,
                            uint8_t maximum_operations_per_instruction, bool default_is_stmt,
                            int8_t line_base, uint8_t line_range, uint8_t opcode_base,
-                           const std::vector<uint8_t>& standard_opcode_lengths,
-                           const Relocations* relocations, LineUnit& unit) {
+                           const std::vector<uint8_t>& standard_opcode_lengths, LineUnit& unit) {
   struct State {
     uint64_t address_ = 0;
     uint32_t op_index_ = 0;
@@ -549,10 +512,8 @@ inline bool RunLineProgram(ByteCursor& cursor, uint64_t program_end, uint8_t add
     uint32_t column_ = 0;
     bool is_stmt_ = false;
     bool end_sequence_ = false;
-    // Not DWARF registers: see LineRow::address_source_ and section_delta_.
+    // Not a DWARF register: see LineRow::address_source_.
     uint64_t address_source_ = kNoOffset;
-    uint64_t section_delta_ = 0;
-    bool has_section_offset_ = false;
   };
 
   State state;
@@ -574,8 +535,6 @@ inline bool RunLineProgram(ByteCursor& cursor, uint64_t program_end, uint8_t add
     row.is_stmt_ = state.is_stmt_;
     row.end_sequence_ = state.end_sequence_;
     row.address_source_ = state.address_source_;
-    row.section_delta_ = state.section_delta_;
-    row.has_section_offset_ = state.has_section_offset_;
     unit.rows_.push_back(row);
   };
 
@@ -636,13 +595,6 @@ inline bool RunLineProgram(ByteCursor& cursor, uint64_t program_end, uint8_t add
           state.address_source_ = cursor.Offset();
           state.address_ =
               cursor.Address(static_cast<uint8_t>((operand_size > 8) ? address_size : operand_size));
-          // In an unlinked object the address is the relocation's, not the bytes'. Kept
-          // as a delta, for Build() to apply only if it holds for the whole table.
-          uint64_t relocated = 0;
-          state.has_section_offset_ =
-              relocations != nullptr &&
-              relocations->SectionOffset(state.address_source_, relocated);
-          state.section_delta_ = state.has_section_offset_ ? relocated - state.address_ : 0;
           state.op_index_ = 0;
           break;
         }
@@ -849,7 +801,7 @@ inline bool ParseLineUnit(ByteCursor& cursor, const StringTableView& debug_str,
   }
   return RunLineProgram(unit_cursor, out_unit.end_, address_size, minimum_instruction_length,
                         maximum_operations_per_instruction, default_is_stmt, line_base, line_range,
-                        opcode_base, standard_opcode_lengths, relocations, out_unit);
+                        opcode_base, standard_opcode_lengths, out_unit);
 }
 
 // ---------------------------------------------------------------------------
@@ -986,36 +938,18 @@ class KernelLineTable {
         rows_.push_back(row);
       }
     }
-    // Anchor at the relocations if every kept row's sequence has a section-relative one
-    // and the code they describe fits in the section. Otherwise the relocations are not
-    // understood, and the lowest-address rule below is the safer guess.
-    bool section_relative = !rows_.empty();
-    const uint64_t section_size = sections[text_index].size_;
-    for (const LineRow& row : rows_) {
-      if (!row.has_section_offset_ || row.address_ + row.section_delta_ > section_size) {
-        section_relative = false;
-        break;
-      }
-    }
-    if (section_relative) {
-      for (LineRow& row : rows_) {
-        row.address_ += row.section_delta_;
-      }
-    }
     // No sequence matched, but the unit is still this kernel's: keep all its rows.
     if (rows_.empty()) {
       rows_ = std::move(chosen.rows_);
     }
 
-    // Otherwise offsets are relative to the lowest address, taken as the kernel's
-    // entry, whether the binary is linked or not.
-    if (!section_relative) {
-      bool have_base = false;
-      for (const LineRow& row : rows_) {
-        if (!have_base || row.address_ < kernel_base_) {
-          kernel_base_ = row.address_;
-          have_base = true;
-        }
+    // Offsets are relative to the lowest address, the kernel's entry, whether the
+    // binary is linked or not.
+    bool have_base = false;
+    for (const LineRow& row : rows_) {
+      if (!have_base || row.address_ < kernel_base_) {
+        kernel_base_ = row.address_;
+        have_base = true;
       }
     }
 

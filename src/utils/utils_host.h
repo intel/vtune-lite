@@ -20,19 +20,14 @@
 #include <unistd.h>
 #endif /* _WIN32 */
 
-// The host name, or "" if it cannot be read.
 static inline std::string GetHostName(void) {
-  char hname[256] = {};
+  char hname[256];
 #ifdef _WIN32
   static_assert(256 >= MAX_COMPUTERNAME_LENGTH + 1, "Buffer too small to fit hostname");
   DWORD size = sizeof(hname);
-  if (!GetComputerNameA(hname, &size)) {
-    return "";
-  }
+  GetComputerNameA(hname, &size);
 #else  /* _WIN32 */
-  if (gethostname(hname, sizeof(hname)) != 0) {
-    return "";
-  }
+  gethostname(hname, sizeof(hname));
 #endif /* _WIN32 */
   hname[255] = 0;
   return hname;
@@ -166,8 +161,7 @@ inline bool ToUint32(const std::string& s, uint32_t& out) {
     return false;
   }
   // At most 10 significant digits fit; checked before strtoull, which saturates.
-  // (std::min): parenthesized so the windows.h min() macro cannot expand here.
-  const size_t first = (std::min)(s.find_first_not_of('0'), s.size() - 1);
+  const size_t first = std::min(s.find_first_not_of('0'), s.size() - 1);
   if (s.size() - first > 10) {
     return false;
   }
@@ -195,28 +189,6 @@ inline bool ParseChromeEventBufferSize(const std::string& value, int& out) {
     return false;
   }
   out = size;
-  return true;
-}
-
-constexpr uint32_t kDefaultTimestampResyncIntervalUs = 10000;
-constexpr uint32_t kMaxTimestampResyncIntervalUs = 1000000;
-
-// Parses VTUNE_LITE_TimestampResyncInterval.
-//   value  the variable's value, in microseconds
-//   out    receives the interval in nanoseconds: 10 ms if value is empty
-// Returns false, with out set to 10 ms, if value is not decimal digits or is
-// above 1 s. The collector cannot report the error to vtune-lite, so it warns and
-// uses the default.
-inline bool ParseTimestampResyncInterval(const std::string& value, uint64_t& out) {
-  out = uint64_t(kDefaultTimestampResyncIntervalUs) * 1000;
-  if (value.empty()) {
-    return true;
-  }
-  uint32_t us = 0;
-  if (!ToUint32(value, us) || us > kMaxTimestampResyncIntervalUs) {
-    return false;
-  }
-  out = uint64_t(us) * 1000;
   return true;
 }
 

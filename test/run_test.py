@@ -4,7 +4,6 @@
 # SPDX-License-Identifier: MIT
 # =============================================================
 
-import socket
 import sys
 import subprocess
 import os
@@ -19,10 +18,6 @@ from pathlib import Path
 from datetime import datetime
 
 import test_layout
-
-# Exit code of an application that cannot run on this platform; the test is
-# reported as Skipped (same value as SKIPPED_RETURN_CODE in test_vtune_lite.py).
-SKIPPED_RETURN_CODE = 77
 
 def extract_test_case_output(cmake_root_path, test_case_name, scenario):
     # Construct the path to the expected output file within the "gold" folder
@@ -120,25 +115,6 @@ def contains_non_whitespace(path):
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return any(not ch.isspace() for ch in f.read())
 
-def mpiexec_command(num_ranks):
-    """mpiexec prefix for num_ranks ranks.
-
-    Open MPI refuses to start as root (some CI runners run tasks as root);
-    its --allow-run-as-root flag is passed in that case. Intel MPI / MPICH neither
-    need nor accept it, so the flavour is detected from `mpiexec --version`.
-    """
-    command = ["mpiexec", "-n", str(num_ranks)]
-    if platform.system() != "Windows" and hasattr(os, "geteuid") and os.geteuid() == 0:
-        try:
-            version = subprocess.run(["mpiexec", "--version"], capture_output=True, text=True, timeout=30)
-            flavour = version.stdout + version.stderr
-        except (OSError, subprocess.TimeoutExpired):
-            flavour = ""
-        if "Open MPI" in flavour or "OpenRTE" in flavour:
-            command.insert(1, "--allow-run-as-root")
-    return command
-
-
 def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_prog, test_bin_dir, test_output_dir, use_mpiexec=False, num_ranks=1, specific_test_case=None, vtune_lite_exe_override=None, skip_golden_compare=False, results_subdir=None, signal_name=None, signal_after=None):
     is_python_test = test_case_name.find("python") != -1
     build_dir = test_layout.vtune_lite_build_dir()
@@ -167,7 +143,7 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
     if scenarios.strip() == "native":
         native_command = []
         if use_mpiexec:
-            native_command.extend(mpiexec_command(num_ranks))
+            native_command.extend(["mpiexec", "-n", str(num_ranks)])
         native_command += [test_case] + args
         print(f"[INFO] Native run (app only, no vtune-lite): {' '.join(native_command)}")
         if signal_name:
@@ -200,12 +176,6 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
             print(f"[ERROR] DRIVER/ENVIRONMENT ISSUE (NOT a vtune-lite problem): could not "
                   f"launch the application '{' '.join(native_command)}': {e}", file = sys.stderr)
             return 1
-        if native_result.returncode == SKIPPED_RETURN_CODE:
-            # The application reports that this platform cannot run it (e.g. a
-            # driver without a required extension): the test is skipped.
-            reason = (native_result.stdout or native_result.stderr or "").strip().splitlines()
-            print(reason[-1] if reason else "application reported skip")
-            return SKIPPED_RETURN_CODE
         if native_result.returncode != 0:
             print(f"[ERROR] DRIVER/ENVIRONMENT ISSUE (NOT a vtune-lite problem): the "
                   f"application failed to run on its own with return code "
@@ -229,7 +199,7 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
     
     # Add mpiexec if requested
     if use_mpiexec:
-        command.extend(mpiexec_command(num_ranks))
+        command.extend(["mpiexec", "-n", str(num_ranks)])
     
     command.append(vtune_lite_exe)
     
@@ -281,11 +251,11 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
 
     # vtune-lite reports an over-long Windows path only as a failure to open the
     # file, so name the real cause up front. Estimate the longest path it
-    # writes: <result dir>/<app>.<pid>.<host>/<longest report name>, or <-o file>
+    # writes: <result dir>/<app>.<pid>/<longest report name>, or <-o file>
     # with .<pid> inserted.
     if is_result_dir:
         app_name = os.path.splitext(os.path.basename(test_case))[0]
-        longest_path = f"{output_result_dir_path}/{app_name}.000000.{socket.gethostname()}/ccl_summary_report.txt"
+        longest_path = f"{output_result_dir_path}/{app_name}.000000/ccl_summary_report.txt"
     elif not is_chrome_logging_present and not is_metrics_scenario:
         longest_path = output_file_path[:-len(".txt")] + ".000000.txt"
     else:
@@ -384,6 +354,14 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
                                 for pattern in ("metrics_*", "metrics.csv")
                                 for f in result_dir.rglob(pattern) if f.is_file()]
                 print(f"[INFO] Found metrics files: {output_files}")
+                # Each metrics file's kernel names are in a kernelinfo file beside it.
+                for metrics_file in output_files:
+                    path = result_dir / metrics_file
+                    kernel_info = path.with_name(path.name.replace("metrics", "kernelinfo", 1))
+                    if path.stat().st_size > 0 and not kernel_info.is_file():
+                        print(f"[ERROR] {kernel_info.name} not found beside {metrics_file}.", file = sys.stderr)
+                        output_files = []
+                        break
                 # -k/-q also imply device timing when no chrome logging is
                 # requested, so require the timing report too: a missing report
                 # (e.g. lost during process teardown) must fail the test.
@@ -484,14 +462,20 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
             print(f"[INFO] Metric files written after {signal_name}: {output_files}", file = sys.stderr)
             return 0
         elif not scenario_set.isdisjoint(set(["-k", "-q"])):
-            min_no_of_lines = 4 # Metric files has initial few lines for headers etc..
             for output_file in output_files:
                 root_dir = result_dir if is_result_dir else output_dir
-                with open(os.path.join(root_dir, output_file), 'r') as outfile:
+                path = Path(root_dir) / output_file
+                min_no_of_lines = 4 # Sectioned format: blank, label, name, column header.
+                with open(path, 'r') as outfile:
+                    lines = outfile.readlines()
+                    # Split format (kernelinfo beside it): a column header, then a row per kernel.
+                    if path.with_name(path.name.replace("metrics", "kernelinfo", 1)).is_file():
+                        lines = [l for l in lines if l.strip() and not l.startswith("===")]
+                        min_no_of_lines = 1
                     # Check to make sure file has counter values generated.
-                    if len(outfile.readlines()) <= min_no_of_lines:
+                    if len(lines) <= min_no_of_lines:
                         print(f"[ERROR] Metric file '{output_file}' is not having counters present.")
-                        return 1 # Metric file should have more than 4 line present.
+                        return 1
         elif scenario_set.isdisjoint(set(["--device-timing", "-d", "--device-timeline", "-t"])):
             min_no_of_lines = 4 # Metric files has initial few lines for headers etc..
             print(f"[INFO] Nothing to compare for {scenario_set} hence exiting early.", file = sys.stderr)

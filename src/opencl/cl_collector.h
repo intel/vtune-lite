@@ -9,7 +9,6 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -26,6 +25,7 @@
 #include "utils/cl_utils.h"
 #include "collector_options.h"
 #include "utils/unilogger.h"
+#include "utils/metric_reporter.h"
 #include "unikernel.h"
 #include "unicontrol.h"
 
@@ -174,6 +174,8 @@ struct ClKernelProfileRecord {
   uint64_t device_started_;
   uint64_t device_ended_;
   std::string kernel_name_;
+  uint64_t kernel_command_id_ = 0;  // the kernel id of the .ktime record
+  KernelNameParts name_parts_;      // the name parts of the .ktime record
 };
 
 typedef void (*OnClFunctionFinishCallback)(std::vector<uint64_t> *kids, FLOW_DIR flow_dir, API_TRACING_ID api_id, uint64_t started, uint64_t ended);
@@ -322,6 +324,34 @@ inline std::string GetVerboseName(const ClKernelProps* props) {
   return result;
 }
 
+// The kernel's name in parts (see KernelNameParts), as GetVerboseName() shows them:
+// FullKernelName() of the parts is the verbose name, quoted.
+inline void GetClKernelNameParts(const ClKernelProps* props, KernelNameParts& parts) {
+  VTUNE_LITE_ASSERT(props != nullptr);
+
+  parts.kernel = props->name;
+  parts.shape.clear();
+  parts.launch_shape.clear();
+  if (props->simd_width > 0) {
+    parts.shape = "SIMD";
+    if (props->simd_width == 1) {
+      parts.shape += "_ANY";
+    } else {
+      parts.shape += std::to_string(props->simd_width);
+    }
+    parts.shape += " {" +
+      std::to_string(props->local_size[0]) + "; " +
+      std::to_string(props->local_size[1]) + "; " +
+      std::to_string(props->local_size[2]) + "}";
+    parts.launch_shape = "{" +
+      std::to_string(props->global_size[0]) + "; " +
+      std::to_string(props->global_size[1]) + "; " +
+      std::to_string(props->global_size[2]) + "}";
+  } else if (props->bytes_transferred > 0) {
+    parts.launch_shape = std::to_string(props->bytes_transferred);
+  }
+}
+
 inline std::string GetClKernelCommandName(uint64_t id) {
   return GetVerboseName(&cl_kernel_command_properties_[id]);
 }
@@ -383,10 +413,6 @@ class ClCollector {
   }
 
   void FlushData() {
-    // May run outside any tracing callback (session-stop watcher, __itt_detach(),
-    // teardown). ProcessKernelInstances() holds lock_ while calling clGetEventInfo;
-    // if that call were traced, the exit callback would relock lock_ on this thread.
-    const ClScopedTracingReentrancyGuard reentrancy_guard;
     ProcessKernelInstances();
     DumpKernelProfiles();
   }
@@ -455,11 +481,15 @@ class ClCollector {
       for (const auto &dev_kprofile : device_kprofiles) {
         std::shared_ptr<UniLogger> ktime_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KTIME, dev_kprofile.first, true, true);
         for (const auto &profile : dev_kprofile.second) {
+          // A .ktime record (see ReadKernelTimeRecord()), then the name's parts, a line each
           ktime_logger->Log(std::to_string((-1)) + "\n");
           ktime_logger->Log(std::to_string(profile.global_instance_id_) + "\n");
+          ktime_logger->Log(std::to_string(profile.kernel_command_id_) + "\n");
           ktime_logger->Log(std::to_string(profile.device_started_) + "\n");
           ktime_logger->Log(std::to_string(profile.device_ended_) + "\n");
-          ktime_logger->Log("\"" + profile.kernel_name_ + "\"\n");
+          ktime_logger->Log(profile.name_parts_.kernel + "\n");
+          ktime_logger->Log(profile.name_parts_.shape + "\n");
+          ktime_logger->Log(profile.name_parts_.launch_shape + "\n");
         }
         ktime_logger->Flush();
       }
@@ -845,10 +875,8 @@ class ClCollector {
               status = clGetDeviceInfo(subdev, CL_DEVICE_NAME, 0, NULL, &name_size);
               if (status == CL_SUCCESS) {
                 std::string str_dev_name(name_size+1, '\0');
-                status = clGetDeviceInfo(subdev, CL_DEVICE_NAME, name_size, str_dev_name.data(), NULL);
+                status = clGetDeviceInfo(subdev, CL_DEVICE_NAME, name_size, (void*)str_dev_name.c_str(), NULL);
                 if (status == CL_SUCCESS) {
-                  // drop trailing NULs so they don't end up in trace output
-                  str_dev_name.resize(std::strlen(str_dev_name.c_str()));
                   GetDevicesNameMap().insert({subdev, std::make_pair(device_id, std::move(str_dev_name))});
                 }
               }
@@ -866,10 +894,8 @@ class ClCollector {
         status = clGetDeviceInfo(dev, CL_DEVICE_NAME, 0, NULL, &name_size);
         if (status == CL_SUCCESS) {
           std::string str_dev_name(name_size+1, '\0');
-          status = clGetDeviceInfo(dev, CL_DEVICE_NAME, name_size, str_dev_name.data(), NULL);
+          status = clGetDeviceInfo(dev, CL_DEVICE_NAME, name_size, (void*)str_dev_name.c_str(), NULL);
           if (status == CL_SUCCESS) {
-            // drop trailing NULs so they don't end up in trace output
-            str_dev_name.resize(std::strlen(str_dev_name.c_str()));
             GetDevicesNameMap().insert({dev, std::make_pair(device_id, std::move(str_dev_name))});
           }
         }
@@ -1126,7 +1152,9 @@ class ClCollector {
         ze_started = static_cast<double>(started) / ns_per_cycle;
         ze_ended = static_cast<double>(ended) / ns_per_cycle;
 
-        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended, std::move(name)};
+        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended, std::move(name),
+                                  instance->props.kernel_command_id, {}};
+        GetClKernelNameParts(&(instance->props), rec.name_parts_);
 
         profile_records_.push_back(std::move(rec));
       }
@@ -1410,8 +1438,12 @@ class ClCollector {
       if (it == collector->kprops_.end()) {
         // Set the .kprops values on first sight; kprops_ keeps the first of a repeated
         // name. The module id was recorded at build time; 0 means no binary was dumped.
-        if (collector->options_.stall_sampling) {
+        // Stall sampling links its data by kernel id; time-based sampling writes it to
+        // the kernel info file, where id 0 is reserved for idle samples.
+        if (collector->options_.stall_sampling || collector->options_.metric_stream) {
           instance->props.kernel_command_id = UniKernelId::GetKernelId();
+        }
+        if (collector->options_.stall_sampling) {
           instance->props.module_id =
               collector->GetKernelModuleId(instance->props.mangled_name);
         }
@@ -1457,6 +1489,9 @@ class ClCollector {
 
     instance->props.base_addr = 0;
     instance->props.size = 0;
+    if (collector->options_.metric_stream) {
+      instance->props.kernel_command_id = collector->GetTransferKernelId(instance->props.name);
+    }
 
     instance->kernel_id = UniKernelInstanceId::GetKernelInstanceId();
     if (kid) {
@@ -2187,18 +2222,6 @@ class ClCollector {
   inline static thread_local uint64_t trace_start_time_[max_trace_nesting_level_] = {0}; // start time of traced API
   inline static thread_local bool trace_now_ = false; // prevent recursive tracing
 
-  // Sets trace_now_ for the enclosing scope and restores the previous value.
-  class ClScopedTracingReentrancyGuard {
-   public:
-    ClScopedTracingReentrancyGuard() : saved_(trace_now_) { trace_now_ = true; }
-    ~ClScopedTracingReentrancyGuard() { trace_now_ = saved_; }
-    ClScopedTracingReentrancyGuard(const ClScopedTracingReentrancyGuard&) = delete;
-    ClScopedTracingReentrancyGuard& operator=(const ClScopedTracingReentrancyGuard&) = delete;
-
-   private:
-    bool saved_;
-  };
-
   cl_device_id device_ = nullptr;
   LoggerFactory* logger_factory_ = nullptr;
   std::shared_ptr<UniLogger> logger_ = nullptr;
@@ -2232,6 +2255,20 @@ class ClCollector {
 
   std::map<std::string, ClKernelProps> kprops_;
   std::string data_dir_name_;
+
+  // Kernel ids of memory commands for time-based sampling, one per command name, so
+  // they do not take id 0, which the kernel info file keeps for idle samples.
+  std::mutex transfer_ids_mutex_;
+  std::map<std::string, uint64_t> transfer_ids_;
+
+  uint64_t GetTransferKernelId(const std::string& name) {
+    const std::lock_guard<std::mutex> lock(transfer_ids_mutex_);
+    auto it = transfer_ids_.find(name);
+    if (it == transfer_ids_.end()) {
+      it = transfer_ids_.insert({name, UniKernelId::GetKernelId()}).first;
+    }
+    return it->second;
+  }
 
   // Module bookkeeping for --stall-sampling; separate from lock_, which is held during flush
   std::mutex module_lock_;

@@ -5,7 +5,7 @@
 // =============================================================
 //
 // Fuzzes the kernel properties (.kprops) and kernel times (.ktime) readers,
-// ReadKernelPropsRecord() (kernel_asm_writer.h) and ReadKernelTimeRecord(), as
+// ze_metrics.h ReadKernelPropsRecord() and ReadKernelTimeRecord(), as
 // ze_metrics.h ReadModuleAndKernelProps() and ComputeTimedMetrics() call them.
 
 #include <cstddef>
@@ -30,10 +30,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   {
     std::istringstream in(input);
     KernelTimeRecord record;
-    std::string kernel_name;
-    // A .ktime record is the four fields, then the kernel name on its own line,
-    // which ComputeTimedMetrics() reads after each record.
-    while (ReadKernelTimeRecord(in, record) && std::getline(in, kernel_name)) {
+    // A .ktime record is five number fields, then the kernel name, shape and
+    // launch shape, a line each; the reader reads them all.
+    while (ReadKernelTimeRecord(in, record)) {
     }
   }
   return 0;

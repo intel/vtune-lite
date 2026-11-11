@@ -5,8 +5,8 @@ import unittest
 from unittest.mock import mock_open, patch
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from vtune_lite_tools import perfdashboard as app
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "metrics"))
+import perfdashboard as app
 
 
 class DataTest(unittest.TestCase):
@@ -135,6 +135,137 @@ class DataTest(unittest.TestCase):
     def test_no_sections(self):
         with self.assertRaises(ValueError):
             self.read("nothing here\n")
+
+    def read_frames(self, files, name):
+        """apm's frame of every device in files[name], with the other files beside it."""
+        with tempfile.TemporaryDirectory() as directory:
+            for file_name, source in files.items():
+                (Path(directory) / file_name).write_text(source)
+            path = str(Path(directory) / name)
+            frames = [app.apm.ReadMetricFrame(path, header, last, kind, device)
+                      for device, header, last, kind in app.apm.ScanDeviceSections(path)]
+            return app.pd.concat(frames, ignore_index=True, sort=False)
+
+    def assert_split_matches_sections(self, sections, metrics, kernelinfo, name="metrics_0.csv"):
+        expected = self.read_frames({"metrics.csv": sections}, "metrics.csv")
+        actual = self.read_frames({name: metrics, name.replace("metrics", "kernelinfo"): kernelinfo}, name)
+        app.pd.testing.assert_frame_equal(actual, expected)
+        return actual
+
+    def test_split_stall_matches_sections(self):
+        sections = (
+            '\nKernel,Pid,KernelId\n"GEMM",7,1\n'
+            'Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
+            '"gemm.cl:12",0x00000080,"mov r1, r2","NA",1,2\n'
+            '\nKernel,Pid,KernelId\n"COPY",7,2\n'
+            'Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
+            '"NA",0x000001a8,"unknown","NA",0,5\n'
+        )
+        metrics = (
+            'Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
+            '7,1,"gemm.cl:12",0x00000080,"mov r1, r2","NA",1,2\n'
+            '7,2,"NA",0x000001a8,"unknown","NA",0,5\n'
+        )
+        kernelinfo = 'Kernel,Pid,KernelId\n"GEMM",7,1\n"COPY",7,2\n'
+        frame = self.assert_split_matches_sections(sections, metrics, kernelinfo)
+        self.assertEqual(frame["Kernel"].tolist(), ["GEMM", "COPY"])
+
+    def test_split_query_of_two_legacy_devices_matches_sections(self):
+        # Kernel 5 runs twice with other group counts: one kernel info row, two full names.
+        # Kernel 2 is a memory copy, whose size is its launch shape.
+        sections = (
+            "\n=== Device #0 Metrics ===\n"
+            '\nKernel, GlobalInstanceId\n"gemm(int, float)[SIMD16 {56; 1; 1} {64; 8; 1}]", 1\n'
+            "SubDeviceId, GpuTime[ns], CounterA[%]\n"
+            "0, 10, 1.5\n1, 11, 2.5\n"
+            '\nKernel, GlobalInstanceId\n"zeCommandListAppendMemoryCopy(M2D)[4096]", 3\n'
+            "SubDeviceId, GpuTime[ns], CounterA[%]\n"
+            "0, 12, 3.5\n1, 13, 4.5\n"
+            '\nKernel, GlobalInstanceId\n"gemm(int, float)[SIMD16 {28; 2; 1} {64; 8; 1}]", 4\n'
+            "SubDeviceId, GpuTime[ns], CounterA[%]\n"
+            "0, 14, 5.5\n1, 15, 6.5\n"
+            "\n=== Device #1 Metrics ===\n"
+            '\nKernel, GlobalInstanceId\n"barrier", 2\nGpuTime[ns], CounterB[%]\n20, 99\n'
+        )
+        metrics = (
+            "\n=== Device #0 Metrics ===\n"
+            "GlobalInstanceId, KernelId, LaunchShape, SubDeviceId, GpuTime[ns], CounterA[%]\n"
+            '1, 5, "{56; 1; 1}", 0, 10, 1.5\n1, 5, "{56; 1; 1}", 1, 11, 2.5\n'
+            '3, 2, "4096", 0, 12, 3.5\n3, 2, "4096", 1, 13, 4.5\n'
+            '4, 5, "{28; 2; 1}", 0, 14, 5.5\n4, 5, "{28; 2; 1}", 1, 15, 6.5\n'
+            "\n=== Device #1 Metrics ===\n"
+            "GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns], CounterB[%]\n"
+            '2, 9, "", 20, 99\n'
+        )
+        kernelinfo = (
+            "\n=== Device #0 Metrics ===\n"
+            "KernelId, Kernel, Shape\n"
+            '5, "gemm(int, float)", "SIMD16 {64; 8; 1}"\n'
+            '2, "zeCommandListAppendMemoryCopy(M2D)", ""\n'
+            "\n=== Device #1 Metrics ===\n"
+            'KernelId, Kernel, Shape\n9, "barrier", ""\n'
+        )
+        self.assert_split_matches_sections(sections, metrics, kernelinfo,
+                                           name="out.metrics.123.txt")
+
+    def test_split_time_with_idle_matches_sections(self):
+        # Idle samples: kernel id 0, "NoKernel". No SIMD width: the group size alone.
+        sections = (
+            '\nKernel, GlobalInstanceId\n"NoKernel", 1000001\nQueryBeginTime, XVE_ACTIVE[%]\n5, 0\n'
+            '\nKernel, GlobalInstanceId\n"k {2; 1; 1} {8; 1; 1}]", 1\nQueryBeginTime, XVE_ACTIVE[%]\n'
+            "6, 90\n7, 80\n"
+        )
+        metrics = (
+            "GlobalInstanceId, KernelId, LaunchShape, QueryBeginTime, XVE_ACTIVE[%]\n"
+            '1000001, 0, "", 5, 0\n1, 3, "{2; 1; 1}", 6, 90\n1, 3, "{2; 1; 1}", 7, 80\n'
+        )
+        kernelinfo = 'KernelId, Kernel, Shape\n0, "NoKernel", ""\n3, "k", "{8; 1; 1}"\n'
+        self.assert_split_matches_sections(sections, metrics, kernelinfo)
+
+    def test_split_legacy_devices_keep_their_own_kernel_names(self):
+        # Kernel info is per device: both devices have a kernel 1, of other names.
+        metrics = (
+            "\n=== Device #0 Metrics ===\n"
+            'GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns]\n1, 1, "", 10\n'
+            "\n=== Device #1 Metrics ===\n"
+            'GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns]\n1, 1, "", 20\n'
+        )
+        kernelinfo = (
+            "\n=== Device #0 Metrics ===\n"
+            'KernelId, Kernel, Shape\n1, "zero", ""\n'
+            "\n=== Device #1 Metrics ===\n"
+            'KernelId, Kernel, Shape\n1, "one", ""\n'
+        )
+        frame = self.read_frames({"out.metrics.1.txt": metrics, "out.kernelinfo.1.txt": kernelinfo},
+                                 "out.metrics.1.txt")
+        self.assertEqual(frame["Kernel"].dropna().tolist(), ["zero", "one"])
+        self.assertEqual(frame["GpuTime[ns]"].dropna().tolist(), [10, 20])
+
+    def test_split_without_kernel_info(self):
+        frame = self.read_frames(
+            {"metrics_0.csv": 'GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns]\n1, 4, "", 10\n'},
+            "metrics_0.csv")
+        self.assertEqual(frame["Kernel"].dropna().tolist(), ["unknown"])
+        self.assertEqual(list(frame.columns), ["Kernel", "GlobalInstanceId", "GpuTime[ns]"])
+
+    def test_full_kernel_name(self):
+        name = app.apm.FullKernelName
+        self.assertEqual(name("k", "SIMD16 {64; 8; 1}", "{56; 1; 1}"), "k[SIMD16 {56; 1; 1} {64; 8; 1}]")
+        self.assertEqual(name("k", "SIMD_ANY {1; 1; 1}", "{2; 1; 1}"), "k[SIMD_ANY {2; 1; 1} {1; 1; 1}]")
+        self.assertEqual(name("k", "{8; 1; 1}", "{2; 1; 1}"), "k {2; 1; 1} {8; 1; 1}]")
+        self.assertEqual(name("copy", "", "4096"), "copy[4096]")
+        self.assertEqual(name("barrier", "", ""), "barrier")
+
+    def test_classify_split_header_row(self):
+        self.assertEqual(app.apm.ClassifyHeaderRow("Pid,KernelId,Source,Offset\n"), "stall")
+        self.assertEqual(app.apm.ClassifyHeaderRow("GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns]\n"), "time")
+        self.assertIsNone(app.apm.ClassifyHeaderRow("GlobalInstanceId, KernelId, LaunchShape\n"))
+
+    def test_kernel_info_path(self):
+        for metrics, kernelinfo in (("r/metrics/metrics_0.csv", "r/metrics/kernelinfo_0.csv"),
+                                    ("metrics.csv", "kernelinfo.csv"),
+                                    ("metrics_run.metrics.12.3.txt", "metrics_run.kernelinfo.12.3.txt")):
+            self.assertEqual(app.apm.KernelInfoPath(metrics), Path(kernelinfo))
 
 if __name__ == "__main__":
     unittest.main()

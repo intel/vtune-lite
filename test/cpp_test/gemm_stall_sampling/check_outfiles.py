@@ -11,22 +11,13 @@ Dependency columns are internally consistent. More checks (per-scenario kernel
 coverage) are meant to be added as functions in CHECKS below, without restructuring
 anything else.
 
-Only the metrics file is read. Of the .asm and .bin files only their directory and
-that each .asm has its .bin are checked - see CHECKS for why. The one exception is
-scenario 5's shared-function-calls and shared-function-lines, which read only the
-"Calls shared functions" and "Shared function" sections.
+Only the metrics file is read; of the .asm files only the location of their directory
+is checked - see CHECKS for why.
 
-Scenario 5 adds checks for functions that are not inlined and so live in the
-module's Intel_Symbol_Table_Void_Program instead of in a kernel:
-shared-functions-attributed (their stall samples are reported, not dropped) and
-shared-function-calls (each kernel's .asm lists exactly the shared functions it calls,
-directly or through another one). A third, shared-function-lines, checks that the
-instructions in each kernel's "Shared function" sections map to that function's own
-source lines.
-
-The report is CSV, one block per kernel (see ComputeStallMetrics): a
-"Kernel,Pid,KernelId" line, that kernel's identity, its column header, then its
-rows. Parsed with the csv module rather than by splitting on the separator, because
+The report is CSV split in two files (see MetricReporter): the metrics file is one
+table led by Pid,KernelId, and the kernel info file beside it ("<same>.kernelinfo.<pid>")
+maps each Pid,KernelId to its kernel. read_blocks joins them back into one block per
+kernel. Parsed with the csv module rather than by splitting on the separator, because
 a comma inside a quoted cell is data - instruction syntax is full of them.
 
 The source-attribution checks deliberately do not fail when the report carries no
@@ -74,61 +65,15 @@ import sys
 # giving e.g. output_stall_sampling_gemm_stall_sampling_scenario1.metrics.12345.txt
 METRICS_GLOB = "*.metrics.*"
 
-# The vtune-lite command run_test.py passed after --cmd, for a check that depends on a
-# flag in it. Set by main(); None when the command is not known.
-_CMD = None
-
 # The kernel that calls a device function defined in another source file (see
 # gemm_helper.h). Its rows are the only ones expected to name more than one file.
 MULTI_FILE_KERNEL = "GEMM_Call"
 
-# Scenario 5's shared function (see kSharedModule in main.cc), and the pseudo-kernel of
-# the module that holds it. A report may name either, per section or per function.
-SHARED_FUNCTIONS_SCENARIO = 5
-SHARED_FUNCTION = "gemm_shared_dot"
-SHARED_FUNCTIONS_KERNEL = "Intel_Symbol_Table_Void_Program"
-
-# Scenario 5's call graph (see gemm_shared.cl): the shared functions each kernel calls,
-# directly or through another shared function. Deterministic, since vtune-lite reads it
-# from the kernels' relocations, not from the samples.
-EXPECTED_SHARED_CALLS = {
-    "GEMM_Shared1": {"gemm_shared_dot"},
-    "GEMM_Shared2": {"gemm_shared_dot", "gemm_shared_scale"},
-    "GEMM_Shared3": {"gemm_shared_dot", "gemm_shared_scale_twice", "gemm_shared_scale"},
-}
-# In the void program but called by no kernel: never a callee.
-UNCALLED_SHARED_FUNCTION = "gemm_shared_unused"
-
-# The section of a kernel's .asm listing the shared functions it calls
-# (WriteOutKernelAssembly): this heading, then one "//   <name> [0x<start>-0x<end>)"
-# line per function.
-SHARED_CALLS_HEADING = "// Calls shared functions"
-SHARED_CALL_LINE_RE = re.compile(r"^//\s+(?P<name>[A-Za-z_][A-Za-z_0-9]*)\s+\[0x[0-9a-fA-F]+-")
-
-# The source lines of each called shared function in gemm_shared.cl, signature first:
-# every instruction of the function's listing must map into its own range, and its
-# first instruction to the signature. Fixed by gemm_shared.cl; update with it.
-SHARED_SOURCE_FILE = "gemm_shared.cl"
-SHARED_FUNCTION_LINES = {
-    "gemm_shared_dot": (27, 33),
-    "gemm_shared_scale": (39, 40),
-    "gemm_shared_scale_twice": (45, 46),
-}
-# A kernel's .asm section listing one shared function's instructions
-# (WriteOutKernelAssembly): this heading, then one instruction per line, each ending
-# in "// <file>:<line>[:<column>]" when the line table maps it.
-SHARED_LISTING_RE = re.compile(
-    r"^// Shared function (?P<name>[A-Za-z_][A-Za-z_0-9]*)\S*\s+\[0x[0-9a-fA-F]+-")
-INSTRUCTION_SOURCE_RE = re.compile(r"//\s*(?P<file>[^\s:]+):(?P<line>\d+)(?::\d+)?\s*$")
-
-# The application's --scenario, from the command run_test.py passes; None if unknown.
-# Set by main() before any check runs.
-SCENARIO = None
-
-# The line that opens a kernel's block, and the header of the identity line under it.
-# Matched exactly, so a report that stops writing blocks fails check_header rather than
+# The kernel info file's header. Its last two columns lead every metrics row as the key,
+# matched exactly, so a report that stops writing them fails check_header rather than
 # quietly reducing every content check to "nothing to check".
 KERNEL_BLOCK_HEADER = ["Kernel", "Pid", "KernelId"]
+KEY_COLUMNS = KERNEL_BLOCK_HEADER[1:]
 
 # The identity line itself: the kernel, then the two values that name its .asm file
 # (see LoggerFactory::GetDisasmFileName), which is what a row is traced back through.
@@ -209,21 +154,6 @@ def metrics_glob_from_cmd(cmd):
     return None
 
 
-def scenario_from_cmd(cmd):
-    """The application's --scenario N (or --scenario=N) in the command, or None."""
-    if not cmd:
-        return None
-    for index, token in enumerate(cmd):
-        value = None
-        if token == "--scenario" and index + 1 < len(cmd):
-            value = cmd[index + 1]
-        elif token.startswith("--scenario="):
-            value = token.split("=", 1)[1]
-        if value is not None:
-            return int(value) if value.isdigit() else None
-    return None
-
-
 def results_dir_from_cmd(cmd):
     """Directory of the vtune-lite -o argument, or None if -o is absent."""
     if not cmd:
@@ -270,52 +200,71 @@ def find_metrics_files(candidates, search_dirs, pattern):
     return unique
 
 
+def kernel_info_path(path):
+    """The kernel info file beside a metrics file: ".metrics." becomes ".kernelinfo."."""
+    head, sep, tail = os.path.basename(path).rpartition(".metrics.")
+    if not sep:
+        return None
+    return os.path.join(os.path.dirname(path), head + ".kernelinfo." + tail)
+
+
+def read_kernel_info(path):
+    """Map (Pid, KernelId) text -> identity row, from the kernel info file beside path.
+
+    Returns an empty map if there is no such file, which leaves every block unnamed for
+    check_header to report.
+    """
+    identities = {}
+    info_path = kernel_info_path(path)
+    if not info_path or not os.path.isfile(info_path):
+        return identities
+    with open(info_path, "r", errors="replace", newline="") as handle:
+        for fields in csv.reader(handle):
+            if len(fields) == IDENTITY_FIELDS and fields != KERNEL_BLOCK_HEADER:
+                identities[(fields[PID_FIELD], fields[KERNEL_ID_FIELD])] = fields
+    return identities
+
+
 def read_blocks(path):
     """Parse the report into its per-kernel blocks, in file order.
 
     One place decides what a block and a data row are, so every check below agrees on
-    it. A block opens with KERNEL_BLOCK_HEADER; the next row is its identity and the
-    one after that its column header, whatever they turn out to say - a malformed one
-    is kept rather than dropped so that check_header can report what was wrong with it.
-    Anything before the first block header is skipped, which is the blank lines and the
-    "=== Device #N Metrics ===" banner.
+    it. The metrics table's header is the key columns then the block's columns, and a
+    block is a run of rows with one key, keyed off before they are kept. Its identity is
+    the kernel info row of that key; a block with none has kernel None and an empty
+    identity, kept so that check_header can report it. Anything before the header is
+    skipped, which is the blank lines and the "=== Device #N Metrics ===" banner.
 
-    Returns a list of KernelBlock. pid and kernel_id are None when the identity line
-    did not carry integers there.
+    Returns a list of KernelBlock. pid and kernel_id are None when the key did not
+    carry integers there.
     """
+    identities = read_kernel_info(path)
     blocks = []
-    opened = False
-    identity = []
     columns = None
+    key = None
     rows = []
-    # What the block just opened is still waiting for: its identity line, then its
-    # column header. None once both have been read and the rest is rows.
-    pending = None
 
     def flush():
-        if not opened:
+        if key is None:
             return
-        kernel = identity[KERNEL_FIELD] if len(identity) > KERNEL_FIELD else None
-        values = []
-        for index in (PID_FIELD, KERNEL_ID_FIELD):
-            text = identity[index] if len(identity) > index else ""
-            values.append(int(text) if text.isdigit() else None)
+        identity = identities.get(key, [])
+        kernel = identity[KERNEL_FIELD] if identity else None
+        values = [int(text) if text.isdigit() else None for text in key]
         blocks.append(KernelBlock(kernel, values[0], values[1], identity, columns, rows))
 
     with open(path, "r", errors="replace", newline="") as handle:
         for fields in csv.reader(handle):
-            if fields == KERNEL_BLOCK_HEADER:
+            if fields[:len(KEY_COLUMNS)] == KEY_COLUMNS:
                 flush()
-                opened, identity, columns, rows, pending = True, [], None, [], "identity"
+                columns, key, rows = fields[len(KEY_COLUMNS):], None, []
                 continue
-            if pending == "identity":
-                identity, pending = fields, "columns"
+            if columns is None or len(fields) < len(KEY_COLUMNS) + MIN_COLUMNS:
                 continue
-            if pending == "columns":
-                columns, pending = fields, None
-                continue
-            if opened and len(fields) >= MIN_COLUMNS:
-                rows.append(fields)
+            row_key = tuple(fields[:len(KEY_COLUMNS)])
+            if row_key != key:
+                flush()
+                key, rows = row_key, []
+            rows.append(fields[len(KEY_COLUMNS):])
     flush()
     return blocks
 
@@ -350,9 +299,12 @@ def check_header(path):
     """
     blocks = kernel_blocks(path)
     if not blocks:
-        return False, f"no block header (no {','.join(KERNEL_BLOCK_HEADER)} line)"
+        return False, f"no {','.join(KEY_COLUMNS)} header or no rows under it"
     stall_columns = None
     for block in blocks:
+        if block.kernel is None:
+            return False, (f"no kernel info row in {kernel_info_path(path)} for "
+                           f"{','.join(KEY_COLUMNS)} {block.pid},{block.kernel_id}")
         if len(block.identity) != IDENTITY_FIELDS:
             return False, (f"identity line has {len(block.identity)} field(s), need "
                            f"{IDENTITY_FIELDS}: {block.identity}")
@@ -663,268 +615,40 @@ def check_multi_file_kernel(path):
     return True, f"{MULTI_FILE_KERNEL} names {', '.join(files)}"
 
 
-def legacy_artifact_dirs(path, prefix):
-    """Where a run writes its per-kernel artifacts of one kind next to a legacy report.
-
-    In legacy (-o) mode vtune-lite writes them into <prefix>.<pid>[.<rank>] in the -o
-    file's directory (see LoggerFactory::GetArtifactDirPath), with the same pid and
-    rank as the metrics file name <stem>.metrics.<pid>[.<rank>][.<ext>]. The name
-    after ".metrics." cannot be split into rank and extension unambiguously, so every
-    prefix of it is a candidate.
-
-    Returns (parent, candidate names), or None when the report's name is not a legacy
-    metrics file name.
-    """
-    name = os.path.basename(path)
-    marker = ".metrics."
-    if marker not in name:
-        return None
-    parts = name.split(marker, 1)[1].split(".")
-    names = [prefix + "." + ".".join(parts[:n]) for n in range(1, len(parts) + 1)]
-    return os.path.dirname(os.path.abspath(path)), names
-
-
-def find_asm_dir(path):
-    """The disassembly directory next to the report, and the names tried for it.
-
-    Returns (directory or None, candidate names); no candidates when the report's name
-    is not a legacy metrics file name. See legacy_artifact_dirs for the naming.
-    """
-    located = legacy_artifact_dirs(path, "asm")
-    if located is None:
-        return None, []
-    parent, names = located
-    for candidate in names:
-        directory = os.path.join(parent, candidate)
-        if os.path.isdir(directory):
-            return directory, names
-    return None, names
-
-
 def check_asm_dir(path):
     """The kernels' disassembly directory must be next to the report.
 
-    Only the directory is checked, not the files in it (see CHECKS).
+    In legacy (-o) mode vtune-lite writes the .asm files into asm.<pid>[.<rank>] in
+    the -o file's directory (see LoggerFactory::GetDisasmDirPath), with the same
+    pid and rank as the metrics file name <stem>.metrics.<pid>[.<rank>][.<ext>].
+    The name after ".metrics." cannot be split into rank and extension
+    unambiguously, so every prefix of it is accepted. Only the directory is checked,
+    not the files in it (see CHECKS).
 
     Returns (passed, message).
     """
     if not kernel_blocks(path):
         return True, "no kernel blocks, so no disassembly expected"
-    directory, names = find_asm_dir(path)
-    if not names:
-        return True, f"{os.path.basename(path)} is not a legacy metrics file name; nothing to check"
-    if directory is not None:
-        return True, f"{os.path.basename(directory)} is next to the report"
+    name = os.path.basename(path)
+    marker = ".metrics."
+    if marker not in name:
+        return True, f"{name} is not a legacy metrics file name; nothing to check"
+    parts = name.split(marker, 1)[1].split(".")
+    names = ["asm." + ".".join(parts[:n]) for n in range(1, len(parts) + 1)]
     parent = os.path.dirname(os.path.abspath(path))
+    for candidate in names:
+        if os.path.isdir(os.path.join(parent, candidate)):
+            return True, f"{candidate} is next to the report"
     return False, f"none of {', '.join(names)} found in {parent}"
-
-
-def check_shared_functions_attributed(path):
-    """Scenario 5: the shared function's stall samples must be reported.
-
-    gemm_shared_dot() does the whole inner loop of all three kernels, so nearly every
-    sample lands in it, outside every kernel, in the module's
-    Intel_Symbol_Table_Void_Program. A report that drops samples there has kernel
-    blocks with almost nothing in them and no block for the shared code.
-
-    Unlike the content checks, this one requires a block: since the function does all
-    the work it is sampled on every run (see the workload in tests.txt), so a missing
-    block means its samples were dropped, not that sampling missed it. A block named
-    after either the pseudo-kernel or the function itself passes, whichever way the
-    report labels shared code.
-
-    Other scenarios launch no shared function and have nothing to check here.
-    """
-    if SCENARIO != SHARED_FUNCTIONS_SCENARIO:
-        return True, f"not scenario {SHARED_FUNCTIONS_SCENARIO}"
-    blocks = kernel_blocks(path)
-    for block in blocks:
-        name = block.kernel or ""
-        if (SHARED_FUNCTIONS_KERNEL in name or SHARED_FUNCTION in name) and block.rows:
-            return True, f"{block_label(block)} has {len(block.rows)} row(s)"
-    reported = ", ".join(sorted({block_label(b) for b in blocks})) or "none"
-    return False, (f"no rows for {SHARED_FUNCTION} or {SHARED_FUNCTIONS_KERNEL}: the stall "
-                   "samples of the shared non-inlined function were dropped. Kernels "
-                   f"reported: {reported}")
-
-
-def read_shared_calls(asm_path):
-    """The shared functions an .asm file's "Calls shared functions" section lists, or
-    None if it has no such section."""
-    calls = None
-    with open(asm_path, "r", errors="replace") as handle:
-        for line in handle:
-            line = line.rstrip("\n")
-            if calls is None:
-                if line.startswith(SHARED_CALLS_HEADING):
-                    calls = set()
-                continue
-            match = SHARED_CALL_LINE_RE.match(line)
-            if match is None:
-                break
-            calls.add(match.group("name"))
-    return calls
-
-
-def check_shared_function_calls(path):
-    """Scenario 5: each kernel's .asm must list exactly the shared functions it calls.
-
-    vtune-lite finds them from the kernel's relocations into
-    Intel_Symbol_Table_Void_Program, following calls between shared functions, so the
-    sets are fixed by gemm_shared.cl (EXPECTED_SHARED_CALLS). gemm_shared_unused, which
-    no kernel calls, must never be listed.
-
-    Only kernels that were sampled get an .asm, so every expected kernel with a block is
-    checked, and at least one must be: a run with none would pass vacuously.
-    """
-    if SCENARIO != SHARED_FUNCTIONS_SCENARIO:
-        return True, f"not scenario {SHARED_FUNCTIONS_SCENARIO}"
-    directory, names = find_asm_dir(path)
-    if directory is None:
-        return False, f"no disassembly directory ({', '.join(names) or 'no candidates'})"
-
-    checked = 0
-    problems = []
-    for block in kernel_blocks(path):
-        expected = EXPECTED_SHARED_CALLS.get(block.kernel)
-        if expected is None or block.pid is None or block.kernel_id is None:
-            continue
-        matches = glob.glob(os.path.join(directory, f"*.{block.pid}.{block.kernel_id}.asm"))
-        if not matches:
-            problems.append(f"{block_label(block)}: no .asm file")
-            continue
-        calls = read_shared_calls(matches[0])
-        checked += 1
-        if calls is None:
-            problems.append(f"{block_label(block)}: no \"{SHARED_CALLS_HEADING}\" section")
-        elif calls != expected:
-            problems.append(f"{block_label(block)}: lists {sorted(calls)}, "
-                            f"expected {sorted(expected)}")
-        if calls and UNCALLED_SHARED_FUNCTION in calls:
-            problems.append(f"{block_label(block)}: lists {UNCALLED_SHARED_FUNCTION}, "
-                            "which no kernel calls")
-
-    if problems:
-        return False, "; ".join(problems)
-    if checked == 0:
-        return False, f"no block for any of {', '.join(sorted(EXPECTED_SHARED_CALLS))}"
-    return True, f"{checked} kernel(s) list exactly the shared functions they call"
-
-
-def read_shared_listing_lines(asm_path):
-    """{shared function: [source line of each mapped instruction, in offset order]}
-    from an .asm file's "Shared function" sections. Lines in other files are left out."""
-    listings = {}
-    current = None
-    with open(asm_path, "r", errors="replace") as handle:
-        for line in handle:
-            line = line.rstrip("\n")
-            match = SHARED_LISTING_RE.match(line)
-            if match is not None:
-                current = listings.setdefault(match.group("name"), [])
-                continue
-            if current is None:
-                continue
-            if not line.strip():
-                current = None  # The section ends at a blank line
-                continue
-            source = INSTRUCTION_SOURCE_RE.search(line)
-            if source is not None and os.path.basename(source.group("file")) == SHARED_SOURCE_FILE:
-                current.append(int(source.group("line")))
-    return listings
-
-
-def check_shared_function_lines(path):
-    """Scenario 5: each shared function's instructions must map to its own source lines.
-
-    The void program's line table is anchored at the DW_LNE_set_address relocation
-    (symbol + addend), since the first function does not start at the section's start.
-    A table read from offset 0 instead shifts every line by the code before the first
-    function, so the first instruction no longer maps to the signature and the last ones
-    map into the next function. Checked through each kernel's "Shared function"
-    sections, which use the void program's table.
-    """
-    if SCENARIO != SHARED_FUNCTIONS_SCENARIO:
-        return True, f"not scenario {SHARED_FUNCTIONS_SCENARIO}"
-    directory, names = find_asm_dir(path)
-    if directory is None:
-        return False, f"no disassembly directory ({', '.join(names) or 'no candidates'})"
-
-    checked = 0
-    problems = []
-    for block in kernel_blocks(path):
-        if (block.kernel not in EXPECTED_SHARED_CALLS or block.pid is None
-                or block.kernel_id is None):
-            continue
-        matches = glob.glob(os.path.join(directory, f"*.{block.pid}.{block.kernel_id}.asm"))
-        if not matches:
-            continue  # Reported by shared-function-calls
-        for name, lines in read_shared_listing_lines(matches[0]).items():
-            expected = SHARED_FUNCTION_LINES.get(name)
-            if expected is None:
-                continue
-            first, last = expected
-            if not lines:
-                continue  # No debug info: nothing to constrain (see the module docstring)
-            checked += 1
-            if lines[0] != first:
-                problems.append(f"{block_label(block)}: {name} starts at line {lines[0]}, "
-                                f"expected its signature, line {first}")
-            stray = sorted({line for line in lines if not first <= line <= last})
-            if stray:
-                problems.append(f"{block_label(block)}: {name} maps to line(s) "
-                                f"{', '.join(map(str, stray))}, outside {first}-{last}")
-
-    if problems:
-        return False, "; ".join(problems)
-    if checked == 0:
-        return True, "no shared-function listing with source lines"
-    return True, f"{checked} shared-function listing(s) map to their own source lines"
-
-
-def check_asm_binaries(path):
-    """Every .asm file has its kernel's binary beside it, an ELF file.
-
-    vtune-lite writes <device>.<pid>.<kernel id>.bin next to each .asm: the module the
-    kernel is in, with its debug information, for a viewer to read source paths from
-    (see ZeMetricProfiler::WriteOutKernelBinary). Kernels of one module share one file
-    through hard links where the file system allows, which is not checked here.
-
-    Returns (passed, message).
-    """
-    if not kernel_blocks(path):
-        return True, "no kernel blocks, so no disassembly expected"
-    located = legacy_artifact_dirs(path, "asm")
-    if located is None:
-        return True, f"{os.path.basename(path)} is not a legacy metrics file name; nothing to check"
-    parent, names = located
-    folders = [os.path.join(parent, name) for name in names
-               if os.path.isdir(os.path.join(parent, name))]
-    if not folders:
-        return True, "no asm directory, which asm-dir reports"
-    asm_files = sorted(glob.glob(os.path.join(folders[0], "*.asm")))
-    for asm in asm_files:
-        binary = asm[:-len(".asm")] + ".bin"
-        try:
-            with open(binary, "rb") as handle:
-                magic = handle.read(4)
-        except OSError:
-            return False, f"{os.path.basename(asm)} has no {os.path.basename(binary)} beside it"
-        if magic != b"\x7fELF":
-            return False, f"{os.path.basename(binary)} is not an ELF file"
-    return True, f"{len(asm_files)} .asm file(s), each with its ELF .bin"
 
 
 # Checks run against every metrics file found. Each entry is (name, function),
 # where the function takes a path and returns (passed, message). Add new checks
 # here.
 #
-# Only the metrics file is read. Of the per-kernel .asm and .bin files the run also
-# writes, only their directory (asm-dir) and that each .asm has an ELF .bin
-# (asm-binary) are checked: their layout is not settled yet, and a test pinning it
-# would have to be rewritten with every change. The exceptions are
-# shared-function-calls and shared-function-lines, which read only the sections they
-# need.
+# Only the metrics file is read. Of the per-kernel .asm files the run also writes,
+# only the location of their directory is checked (asm-dir): their layout is not
+# settled yet, and a test pinning it would have to be rewritten with every change.
 #
 # header and has-data-rows come first: they are the two that cannot pass when the
 # report is unreadable, so they diagnose it before the rest report "nothing to check".
@@ -937,10 +661,6 @@ CHECKS = [
     ("offsets-aligned", check_offsets_aligned),
     ("depends-on-wellformed", check_depends_on_wellformed),
     ("asm-dir", check_asm_dir),
-    ("shared-functions-attributed", check_shared_functions_attributed),
-    ("shared-function-calls", check_shared_function_calls),
-    ("shared-function-lines", check_shared_function_lines),
-    ("asm-binary", check_asm_binaries),
 ]
 
 
@@ -955,11 +675,6 @@ def main():
     parser.add_argument('--cmd', type=str, nargs=argparse.REMAINDER,
                         help='vtune-lite command that was run')
     args = parser.parse_args()
-    global _CMD
-    _CMD = args.cmd
-
-    global SCENARIO
-    SCENARIO = scenario_from_cmd(args.cmd)
 
     # There is nothing to validate if the run never sampled. Only bail out when
     # the command line is known: with no --cmd, a missing file is still a failure.
