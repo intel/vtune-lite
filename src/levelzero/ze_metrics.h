@@ -704,9 +704,12 @@ class ZeMetricProfiler {
     }
 
     writer.Flush();
-    if (logger_factory->IsLegacy() && !metrics_logger->GetLogFileName().empty()) {
-      std::cerr << "[INFO] Kernel metrics are stored in " << metrics_logger->GetLogFileName() << std::endl;
-      if (writer.IsSplit()) {
+    // Only files something was written to: the empty ones are removed on close.
+    if (logger_factory->IsLegacy()) {
+      if (writer.WroteMetrics()) {
+        std::cerr << "[INFO] Kernel metrics are stored in " << metrics_logger->GetLogFileName() << std::endl;
+      }
+      if (writer.WroteKernelInfo()) {
         std::cerr << "[INFO] Kernel info is stored in " << kernel_info_logger->GetLogFileName() << std::endl;
       }
     }
@@ -1738,7 +1741,9 @@ class ZeMetricProfiler {
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
     std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
-    bool split = false;
+    // Whether any device wrote to the files: the empty ones are removed on close.
+    bool wrote_metrics = false;
+    bool wrote_kernel_info = false;
 
     for (auto [handle, device] : device_descriptors_) {
       if (device->parent_device_ != nullptr) {
@@ -1750,24 +1755,29 @@ class ZeMetricProfiler {
       kernel_info_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KERNEL_INFO, device->device_id_, true, true);
       if (device->stall_sampling_) {
         MetricReporter writer(metric_logger, kernel_info_logger, MetricReporter::Layout::kStalls);
-        split = writer.IsSplit();
         if (!ComputeStallMetrics(device, writer, raw_metrics)) {
           free(raw_metrics);
           return;
         }
         writer.Flush();
+        wrote_metrics |= writer.WroteMetrics();
+        wrote_kernel_info |= writer.WroteKernelInfo();
       }
       else {
         MetricReporter writer(metric_logger, kernel_info_logger, MetricReporter::Layout::kInstances);
-        split = writer.IsSplit();
         ComputeTimedMetrics(device, writer, raw_metrics);
         writer.Flush();
+        wrote_metrics |= writer.WroteMetrics();
+        wrote_kernel_info |= writer.WroteKernelInfo();
       }
     }
     free (raw_metrics);
-    if (logger_factory_->IsLegacy() && metric_logger && !metric_logger->GetLogFileName().empty()) {
-      std::cerr << "[INFO] Device metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
-      if (split) {
+    // In legacy mode all devices share the one metrics and the one kernel info file.
+    if (logger_factory_->IsLegacy()) {
+      if (wrote_metrics) {
+        std::cerr << "[INFO] Device metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
+      }
+      if (wrote_kernel_info) {
         std::cerr << "[INFO] Kernel info is stored in " << kernel_info_logger->GetLogFileName() << std::endl;
       }
     }

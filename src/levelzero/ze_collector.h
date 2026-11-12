@@ -2605,7 +2605,9 @@ class ZeCollector {
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
     std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
-    bool split = false;
+    // Whether any device wrote to the files: the empty ones are removed on close.
+    bool wrote_metrics = false;
+    bool wrote_kernel_info = false;
 
     while (1) {
       if (global_kernel_profiles_.empty()) {
@@ -2655,7 +2657,6 @@ class ZeCollector {
           kernel_info_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KERNEL_INFO, did, true, true);
           writer = std::make_unique<MetricReporter>(metric_logger, kernel_info_logger,
                                                     MetricReporter::Layout::kInstances);
-          split = writer->IsSplit();
 
           if (logger_factory_->IsLegacy()) {
             writer->Banner("\n=== Device #" + std::to_string(did) + " Metrics ===\n");
@@ -2730,11 +2731,18 @@ class ZeCollector {
         it = global_kernel_profiles_.erase(it);
         writer->Flush();
       }
+      if (writer) {
+        wrote_metrics |= writer->WroteMetrics();
+        wrote_kernel_info |= writer->WroteKernelInfo();
+      }
     }
 
-    if (logger_factory_->IsLegacy() && metric_logger && metric_logger->IsLogToFile()) {
-      std::cerr << "[INFO] Kernel metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
-      if (split) {
+    // In legacy mode all devices share the one metrics and the one kernel info file.
+    if (logger_factory_->IsLegacy()) {
+      if (wrote_metrics) {
+        std::cerr << "[INFO] Kernel metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
+      }
+      if (wrote_kernel_info) {
         std::cerr << "[INFO] Kernel info is stored in " << kernel_info_logger->GetLogFileName() << std::endl;
       }
     }

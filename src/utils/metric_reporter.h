@@ -124,7 +124,11 @@ class MetricReporter {
     }
   }
 
-  bool IsSplit() const { return split_; }
+  // Whether anything was written to the metrics / kernel info file. A file nothing was
+  // written to is removed when its logger closes (UniLogger::Close()), so only a file
+  // these return true for should be reported to the user.
+  bool WroteMetrics() { return !metrics_->IsEmpty(); }  // false on stdout
+  bool WroteKernelInfo() { return split_ && !kernel_info_->IsEmpty(); }
 
  private:
   //   info_key  identifies the kernel info row, written once per device
