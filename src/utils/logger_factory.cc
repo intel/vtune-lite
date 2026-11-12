@@ -5,6 +5,7 @@
 // =============================================================
 
 #include "logger_factory.h"
+#include "utils_host.h"
 
 #if CXX_STD_FILESYSTEM_EXPERIMENTAL
 #include <experimental/filesystem>
@@ -15,6 +16,7 @@
 #endif /* CXX_STD_FILESYSTEM_EXPERIMENTAL */
 
 #include <cstdlib>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -493,6 +495,8 @@ std::shared_ptr<UniLogger> ResultDirLoggerFactory::GetDeviceLogger(LoggerType ty
 ResultDirLoggerFactory::ResultDirLoggerFactory(uint32_t app_id)
     : LoggerFactory(app_id) {
     result_dir_ = utils::GetEnv("VTUNE_LITE_ResultDirectory");
+    const std::string host = SanitizePathComponent(GetHostName(), "");
+    host_suffix_ = host.empty() ? std::string() : "." + host;
     if (result_dir_.empty()) {
         std::cerr << "[ERROR] Result directory is missing or not specified." << std::endl;
         exit(-1);
@@ -500,8 +504,12 @@ ResultDirLoggerFactory::ResultDirLoggerFactory(uint32_t app_id)
     SetResultDirPaths();
 }
 
-// Derive the per-process result directory from result_dir_, rank and app_id_,
-// and make sure it exists. Shared by the constructor and OnAppIdChanged().
+// Derive the per-process result directory from result_dir_, rank, app_id_ and
+// hostname, and make sure it exists. Shared by the constructor and OnAppIdChanged().
+// Processes on different compute nodes may share a result directory (a cluster
+// filesystem) and their pids may collide, so the folder name ends with the host
+// name: <result-dir>/[rank_<r>.]<app>.<pid>[.<hostname>]. Without a host name the
+// suffix is left out.
 void ResultDirLoggerFactory::SetResultDirPaths() {
     std::string dir = result_dir_;
     dir += "/";
@@ -509,11 +517,20 @@ void ResultDirLoggerFactory::SetResultDirPaths() {
         dir += "rank_" + rank_ + ".";
     }
 
-    dir += app_path_name_ + "." + std::to_string(app_id_);
+    dir += app_path_name_ + "." + std::to_string(app_id_) + host_suffix_;
 
     dir_path_ = dir;
     metrics_dir_path_ = dir + "/metrics";
     CreateDirectory(dir_path_);
+#ifdef _WIN32
+    // Tell the parent which folder is ours: it cannot rebuild the name (it does not
+    // know our app name), and matching folder names is ambiguous. See
+    // SearchRawMetricFiles(). The data directory is private to this run.
+    const std::string data_dir = GetDataDirPath(false);
+    if (!data_dir.empty()) {
+        UniLogger(GetResultDirRecordPath(data_dir, app_id_)).Log(dir_path_);
+    }
+#endif // _WIN32
 }
 
 void ResultDirLoggerFactory::OnAppIdChanged() {
@@ -612,6 +629,11 @@ std::string ResultDirLoggerFactory::GenerateLogFileName(LoggerType type, int32_t
 }
 
 #ifdef _WIN32
+// <data-dir>/resultdir.<pid>.txt: the result folder of process <pid>.
+std::string ResultDirLoggerFactory::GetResultDirRecordPath(const std::string& data_dir, uint32_t pid) {
+    return data_dir + "/resultdir." + std::to_string(pid) + ".txt";
+}
+
 // for windows - father process need to find .q file that was created by child process and prepare final metrics files
 RawMetricFiles ResultDirLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
     RawMetricFiles result;
@@ -620,19 +642,25 @@ RawMetricFiles ResultDirLoggerFactory::SearchRawMetricFiles(uint32_t pid) const 
         return result;
     }
 
-    for (const auto& entry : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(result_dir_)) {
-        if (entry.is_directory()) {
-            std::string dirname = entry.path().filename().string();
-            if (dirname.find(std::to_string(pid)) != std::string::npos) {
-                CXX_STD_FILESYSTEM_NAMESPACE::path metrics_path = entry.path() / "metrics";
-                CreateDirectory(metrics_path.string());
-                result.temp = temp_file;
-                result.metrics = (metrics_path / "metrics.csv").string();
-                result.kernelinfo = (metrics_path / "kernelinfo.csv").string();
-                break;
-            }
-        }
+    // The child recorded its result folder in the data directory (see
+    // SetResultDirPaths()); folder names alone are ambiguous.
+    std::ifstream record(GetResultDirRecordPath(GetDataDirPath(), pid));
+    std::string child_dir;
+    if (!record || !std::getline(record, child_dir) || child_dir.empty()) {
+        return result;
     }
+    CXX_STD_FILESYSTEM_NAMESPACE::path child_path(child_dir);
+    // Only a folder directly in our result directory is accepted.
+    std::error_code ec;
+    if (!CXX_STD_FILESYSTEM_NAMESPACE::equivalent(child_path.parent_path(), result_dir_, ec) || ec ||
+        !CXX_STD_FILESYSTEM_NAMESPACE::is_directory(child_path, ec) || ec) {
+        return result;
+    }
+    CXX_STD_FILESYSTEM_NAMESPACE::path metrics_path = child_path / "metrics";
+    CreateDirectory(metrics_path.string());
+    result.temp = temp_file;
+    result.metrics = (metrics_path / "metrics.csv").string();
+    result.kernelinfo = (metrics_path / "kernelinfo.csv").string();
     return result;
 }
 #endif // _WIN32

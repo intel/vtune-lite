@@ -130,6 +130,7 @@ jobs:
           source fuzz_venv/bin/activate
           python ./security_runtime_test.py
           python -m unittest test_dashboard_bridge
+          python ./result_dir_layout_test.py
 
       - name: Vtune-lite-trace-format
         working-directory: test
@@ -243,7 +244,9 @@ jobs:
         run: |
           @echo off
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-          python ./security_runtime_test.py
+          rem cmd reports only the last command's status, so fail on each suite.
+          python ./security_runtime_test.py || exit /b 1
+          python ./result_dir_layout_test.py || exit /b 1
 
       - name: Print output files on failure
         if: failure()

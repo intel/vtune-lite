@@ -262,6 +262,10 @@ protected:
 
 private:
     void SetResultDirPaths();
+#ifdef _WIN32
+    static std::string GetResultDirRecordPath(const std::string& data_dir, uint32_t pid);
+#endif // _WIN32
     std::string result_dir_;
+    std::string host_suffix_;  // ".<hostname>" (sanitized), or "" if there is no host name
     std::string metrics_dir_path_;
 };

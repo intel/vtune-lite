@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: MIT
 # =============================================================
 
+import socket
 import sys
 import subprocess
 import os
@@ -251,11 +252,11 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
 
     # vtune-lite reports an over-long Windows path only as a failure to open the
     # file, so name the real cause up front. Estimate the longest path it
-    # writes: <result dir>/<app>.<pid>/<longest report name>, or <-o file>
+    # writes: <result dir>/<app>.<pid>.<host>/<longest report name>, or <-o file>
     # with .<pid> inserted.
     if is_result_dir:
         app_name = os.path.splitext(os.path.basename(test_case))[0]
-        longest_path = f"{output_result_dir_path}/{app_name}.000000/ccl_summary_report.txt"
+        longest_path = f"{output_result_dir_path}/{app_name}.000000.{socket.gethostname()}/ccl_summary_report.txt"
     elif not is_chrome_logging_present and not is_metrics_scenario:
         longest_path = output_file_path[:-len(".txt")] + ".000000.txt"
     else:
