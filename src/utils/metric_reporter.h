@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -26,27 +27,65 @@ struct KernelNameParts {
   std::string launch_shape;
 };
 
+// The shape fields of KernelNameParts: dims is "{x; y; z}", simd_prefix "SIMD16 ",
+// "SIMD_ANY " (width 1) or "" (width unknown).
+inline std::string DimsField(uint64_t x, uint64_t y, uint64_t z) {
+  return "{" + std::to_string(x) + "; " + std::to_string(y) + "; " + std::to_string(z) + "}";
+}
+
+inline std::string SimdPrefix(uint64_t simd_width) {
+  if (simd_width == 0) {
+    return "";
+  }
+  return "SIMD" + (simd_width == 1 ? std::string("_ANY") : std::to_string(simd_width)) + " ";
+}
+
+// A .ktime record (see ReadKernelTimeRecord()), a field per line.
+inline std::string KernelTimeRecordText(int32_t subdevice_id, uint64_t instance_id,
+                                        uint64_t kernel_id, uint64_t start, uint64_t end,
+                                        const KernelNameParts& name) {
+  return std::to_string(subdevice_id) + "\n" + std::to_string(instance_id) + "\n" +
+         std::to_string(kernel_id) + "\n" + std::to_string(start) + "\n" +
+         std::to_string(end) + "\n" + name.kernel + "\n" + name.shape + "\n" +
+         name.launch_shape + "\n";
+}
+
 inline std::string QuoteField(const std::string& str) {
   return "\"" + str + "\"";
 }
 
-// The full, quoted kernel name rebuilt from its parts, as GetZeKernelCommandName() makes
-// it: "name[SIMD16 {56; 1; 1} {64; 8; 1}]", "name[128000000]" or "name".
+// The full kernel name rebuilt from its parts, unquoted, as GetZeKernelCommandName() makes
+// it: "name[SIMD16 {56; 1; 1} {64; 8; 1}]", "name[128000000]" or "name". A compute kernel's
+// shape is "[SIMD<n> ]{group size}", and its group count goes before the group size.
 inline std::string FullKernelName(const KernelNameParts& parts) {
-  std::string name = parts.kernel;
   const std::string& shape = parts.shape;
   const std::string& launch = parts.launch_shape;
-  if (!launch.empty() && launch[0] == '{') {  // compute: the group count goes before the group size
-    const size_t space = shape.find(' ');
-    if (!shape.empty() && shape[0] != '{' && space != std::string::npos) {
-      name += "[" + shape.substr(0, space) + " " + launch + shape.substr(space) + "]";
-    } else {
-      name += " " + launch + " " + shape + "]";  // no SIMD width
-    }
-  } else if (!launch.empty()) {
-    name += "[" + launch + "]";
+  if (launch.empty()) {
+    return parts.kernel;
   }
-  return QuoteField(name);
+  if (launch[0] != '{') {  // memory: the size
+    return parts.kernel + "[" + launch + "]";
+  }
+  const size_t group_size = shape.find('{');
+  if (group_size == 0 || group_size == std::string::npos) {
+    // No SIMD width: no "[" either, as the collector has always written it
+    return parts.kernel + " " + launch + " " + shape + "]";
+  }
+  return parts.kernel + "[" + shape.substr(0, group_size) + launch + " " +
+         shape.substr(group_size) + "]";
+}
+
+// Names the files of a legacy report on stderr; what is "Kernel" or "Device". A file
+// nothing was written to is removed when its logger closes (UniLogger::Close()), so only
+// one with data is named. Neither is named when the metrics went to stdout.
+inline void PrintReportFiles(const char* what, const std::shared_ptr<UniLogger>& metrics,
+                             const std::shared_ptr<UniLogger>& kernel_info) {
+  if (metrics != nullptr && !metrics->IsEmpty()) {
+    std::cerr << "[INFO] " << what << " metrics are stored in " << metrics->GetLogFileName() << std::endl;
+  }
+  if (kernel_info != nullptr && !kernel_info->IsEmpty()) {
+    std::cerr << "[INFO] Kernel info is stored in " << kernel_info->GetLogFileName() << std::endl;
+  }
 }
 
 // Writes a metric report, one kernel (or kernel instance) at a time. With a kernel info
@@ -78,9 +117,10 @@ class MetricReporter {
         label_(layout == Layout::kInstances ? "Kernel, GlobalInstanceId" : "Kernel,Pid,KernelId"),
         split_(kernel_info_ != nullptr && metrics_->IsLogToFile()) {}
 
-  // The legacy "=== Device #N Metrics ===" banner, into both files; each device's
-  // tables then start with their own headers and list their own kernels.
-  void Banner(const std::string& banner) {
+  // Starts a device's part of a legacy report, where all devices share the files: the
+  // "=== Device #N Metrics ===" banner in both, then the device's own headers and kernels.
+  void BeginDevice(int32_t device_id) {
+    const std::string banner = "\n=== Device #" + std::to_string(device_id) + " Metrics ===\n";
     metrics_->Log(banner);
     if (split_) {
       kernel_info_->Log(banner);
@@ -90,15 +130,15 @@ class MetricReporter {
     columns_.clear();
   }
 
-  // Opens a kernel instance (kInstances). console_name, if given, replaces the full
-  // kernel name on stdout.
+  // Opens a kernel instance (kInstances). console_name (unquoted), if given, replaces the
+  // full kernel name on stdout.
   void BeginInstance(const KernelNameParts& parts, uint64_t kernel_id, uint64_t instance_id,
                      const std::string& columns, const std::string& console_name = "") {
     const std::string id = std::to_string(kernel_id);
     const std::string gid = std::to_string(instance_id);
     BeginKernel(id, id + sep_ + QuoteField(parts.kernel) + sep_ + QuoteField(parts.shape),
                 gid + sep_ + id + sep_ + QuoteField(parts.launch_shape),
-                (console_name.empty() ? FullKernelName(parts) : console_name) + sep_ + gid,
+                QuoteField(console_name.empty() ? FullKernelName(parts) : console_name) + sep_ + gid,
                 columns);
   }
 
@@ -123,12 +163,6 @@ class MetricReporter {
       kernel_info_->Flush();
     }
   }
-
-  // Whether anything was written to the metrics / kernel info file. A file nothing was
-  // written to is removed when its logger closes (UniLogger::Close()), so only a file
-  // these return true for should be reported to the user.
-  bool WroteMetrics() { return !metrics_->IsEmpty(); }  // false on stdout
-  bool WroteKernelInfo() { return split_ && !kernel_info_->IsEmpty(); }
 
  private:
   //   info_key  identifies the kernel info row, written once per device

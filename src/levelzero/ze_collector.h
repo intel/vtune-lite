@@ -1204,23 +1204,10 @@ inline bool GetZeKernelCommandNameParts(uint64_t id, const ze_group_count_t& gro
     parts.shape.clear();
     parts.launch_shape.clear();
     if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
-      if (it->second.simd_width_ > 0) {
-        parts.shape = "SIMD";
-        if (it->second.simd_width_ == 1) {
-          parts.shape += "_ANY";
-        } else {
-          parts.shape += std::to_string(it->second.simd_width_);
-        }
-        parts.shape += " ";
-      }
-      parts.shape += "{" +
-        std::to_string(it->second.group_size_.x) + "; " +
-        std::to_string(it->second.group_size_.y) + "; " +
-        std::to_string(it->second.group_size_.z) + "}";
-      parts.launch_shape = "{" +
-        std::to_string(group_count.groupCountX) + "; " +
-        std::to_string(group_count.groupCountY) + "; " +
-        std::to_string(group_count.groupCountZ) + "}";
+      const ZeKernelGroupSize& gs = it->second.group_size_;
+      parts.shape = SimdPrefix(it->second.simd_width_) + DimsField(gs.x, gs.y, gs.z);
+      parts.launch_shape = DimsField(group_count.groupCountX, group_count.groupCountY,
+                                     group_count.groupCountZ);
     }
     else if ((it->second.type_ == KERNEL_COMMAND_TYPE_MEMORY) && (size > 0)) {
       parts.launch_shape = std::to_string(size);
@@ -1238,7 +1225,7 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
   if (!GetZeKernelCommandNameParts(id, group_count, size, parts)) {
     return std::string();
   }
-  return detailed ? FullKernelName(parts) : QuoteField(parts.kernel);
+  return QuoteField(detailed ? FullKernelName(parts) : parts.kernel);
 }
 
 inline std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size, bool detailed = true) {
@@ -2497,15 +2484,9 @@ class ZeCollector {
           KernelNameParts kname_parts;
           GetZeKernelCommandNameParts(prof->kernel_command_id_, prof->group_count_, prof->mem_size_, kname_parts);
           for (auto& ts : prof->timestamps_) {
-            // A .ktime record (see ReadKernelTimeRecord()), then the name's parts, a line each
-            ktime_logger->Log(std::to_string(ts.subdevice_id) + "\n");
-            ktime_logger->Log(std::to_string(prof->instance_id_) + "\n");
-            ktime_logger->Log(std::to_string(prof->kernel_command_id_) + "\n");
-            ktime_logger->Log(std::to_string(ts.metric_start) + "\n");
-            ktime_logger->Log(std::to_string(ts.metric_end) + "\n");
-            ktime_logger->Log(kname_parts.kernel + "\n");
-            ktime_logger->Log(kname_parts.shape + "\n");
-            ktime_logger->Log(kname_parts.launch_shape + "\n");
+            ktime_logger->Log(KernelTimeRecordText(ts.subdevice_id, prof->instance_id_,
+                                                   prof->kernel_command_id_, ts.metric_start,
+                                                   ts.metric_end, kname_parts));
           }
         }
         ktime_logger->Flush();
@@ -2605,9 +2586,6 @@ class ZeCollector {
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
     std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
-    // Whether any device wrote to the files: the empty ones are removed on close.
-    bool wrote_metrics = false;
-    bool wrote_kernel_info = false;
 
     while (1) {
       if (global_kernel_profiles_.empty()) {
@@ -2659,7 +2637,7 @@ class ZeCollector {
                                                     MetricReporter::Layout::kInstances);
 
           if (logger_factory_->IsLegacy()) {
-            writer->Banner("\n=== Device #" + std::to_string(did) + " Metrics ===\n");
+            writer->BeginDevice(did);
           }
 
           // Keyed by GlobalInstanceId (see MetricReporter); the columns are
@@ -2731,20 +2709,11 @@ class ZeCollector {
         it = global_kernel_profiles_.erase(it);
         writer->Flush();
       }
-      if (writer) {
-        wrote_metrics |= writer->WroteMetrics();
-        wrote_kernel_info |= writer->WroteKernelInfo();
-      }
     }
 
     // In legacy mode all devices share the one metrics and the one kernel info file.
     if (logger_factory_->IsLegacy()) {
-      if (wrote_metrics) {
-        std::cerr << "[INFO] Kernel metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
-      }
-      if (wrote_kernel_info) {
-        std::cerr << "[INFO] Kernel info is stored in " << kernel_info_logger->GetLogFileName() << std::endl;
-      }
+      PrintReportFiles("Kernel", metric_logger, kernel_info_logger);
     }
 #endif /* _WIN32 */
   }

@@ -173,7 +173,6 @@ struct ClKernelProfileRecord {
   uint64_t global_instance_id_ = 0;
   uint64_t device_started_;
   uint64_t device_ended_;
-  std::string kernel_name_;
   uint64_t kernel_command_id_ = 0;  // the kernel id of the .ktime record
   KernelNameParts name_parts_;      // the name parts of the .ktime record
 };
@@ -298,34 +297,7 @@ inline std::string FormatFloat(float value, int precision = 2) {
   return result;
 }
 
-inline std::string GetVerboseName(const ClKernelProps* props) {
-  VTUNE_LITE_ASSERT(props != nullptr);
-  VTUNE_LITE_ASSERT(!props->name.empty());
-
-  std::string result = props->name;
-  if (props->simd_width > 0) {
-    result += "[SIMD";
-    if (props->simd_width == 1) {
-      result += "_ANY";
-    } else {
-      result += std::to_string(props->simd_width);
-    }
-    result += " {" +
-      std::to_string(props->global_size[0]) + "; " +
-      std::to_string(props->global_size[1]) + "; " +
-      std::to_string(props->global_size[2]) + "} {" +
-      std::to_string(props->local_size[0]) + "; " +
-      std::to_string(props->local_size[1]) + "; " +
-      std::to_string(props->local_size[2]) + "}]";
-  } else if (props->bytes_transferred > 0) {
-    result += "[" + std::to_string(props->bytes_transferred) + "]";
-  }
-
-  return result;
-}
-
-// The kernel's name in parts (see KernelNameParts), as GetVerboseName() shows them:
-// FullKernelName() of the parts is the verbose name, quoted.
+// The kernel's name in parts (see KernelNameParts).
 inline void GetClKernelNameParts(const ClKernelProps* props, KernelNameParts& parts) {
   VTUNE_LITE_ASSERT(props != nullptr);
 
@@ -333,23 +305,22 @@ inline void GetClKernelNameParts(const ClKernelProps* props, KernelNameParts& pa
   parts.shape.clear();
   parts.launch_shape.clear();
   if (props->simd_width > 0) {
-    parts.shape = "SIMD";
-    if (props->simd_width == 1) {
-      parts.shape += "_ANY";
-    } else {
-      parts.shape += std::to_string(props->simd_width);
-    }
-    parts.shape += " {" +
-      std::to_string(props->local_size[0]) + "; " +
-      std::to_string(props->local_size[1]) + "; " +
-      std::to_string(props->local_size[2]) + "}";
-    parts.launch_shape = "{" +
-      std::to_string(props->global_size[0]) + "; " +
-      std::to_string(props->global_size[1]) + "; " +
-      std::to_string(props->global_size[2]) + "}";
+    parts.shape = SimdPrefix(props->simd_width) +
+                  DimsField(props->local_size[0], props->local_size[1], props->local_size[2]);
+    parts.launch_shape = DimsField(props->global_size[0], props->global_size[1], props->global_size[2]);
   } else if (props->bytes_transferred > 0) {
     parts.launch_shape = std::to_string(props->bytes_transferred);
   }
+}
+
+// The kernel's name with its shapes, e.g. "name[SIMD16 {56; 1; 1} {64; 8; 1}]".
+inline std::string GetVerboseName(const ClKernelProps* props) {
+  VTUNE_LITE_ASSERT(props != nullptr);
+  VTUNE_LITE_ASSERT(!props->name.empty());
+
+  KernelNameParts parts;
+  GetClKernelNameParts(props, parts);
+  return FullKernelName(parts);
 }
 
 inline std::string GetClKernelCommandName(uint64_t id) {
@@ -481,15 +452,9 @@ class ClCollector {
       for (const auto &dev_kprofile : device_kprofiles) {
         std::shared_ptr<UniLogger> ktime_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KTIME, dev_kprofile.first, true, true);
         for (const auto &profile : dev_kprofile.second) {
-          // A .ktime record (see ReadKernelTimeRecord()), then the name's parts, a line each
-          ktime_logger->Log(std::to_string((-1)) + "\n");
-          ktime_logger->Log(std::to_string(profile.global_instance_id_) + "\n");
-          ktime_logger->Log(std::to_string(profile.kernel_command_id_) + "\n");
-          ktime_logger->Log(std::to_string(profile.device_started_) + "\n");
-          ktime_logger->Log(std::to_string(profile.device_ended_) + "\n");
-          ktime_logger->Log(profile.name_parts_.kernel + "\n");
-          ktime_logger->Log(profile.name_parts_.shape + "\n");
-          ktime_logger->Log(profile.name_parts_.launch_shape + "\n");
+          ktime_logger->Log(KernelTimeRecordText(-1, profile.global_instance_id_,
+                                                 profile.kernel_command_id_, profile.device_started_,
+                                                 profile.device_ended_, profile.name_parts_));
         }
         ktime_logger->Flush();
       }
@@ -1152,7 +1117,7 @@ class ClCollector {
         ze_started = static_cast<double>(started) / ns_per_cycle;
         ze_ended = static_cast<double>(ended) / ns_per_cycle;
 
-        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended, std::move(name),
+        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended,
                                   instance->props.kernel_command_id, {}};
         GetClKernelNameParts(&(instance->props), rec.name_parts_);
 

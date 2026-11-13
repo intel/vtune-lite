@@ -636,7 +636,7 @@ class ZeMetricProfiler {
           VTUNE_LITE_ASSERT(!metric_names.empty());
 
           if (logger_factory->IsLegacy()) {
-            writer.Banner("\n=== Device #" + std::to_string(did) + " Metrics ===\n");
+            writer.BeginDevice(did);
           }
 
           // Keyed by GlobalInstanceId (see MetricReporter); the columns are
@@ -704,14 +704,8 @@ class ZeMetricProfiler {
     }
 
     writer.Flush();
-    // Only files something was written to: the empty ones are removed on close.
     if (logger_factory->IsLegacy()) {
-      if (writer.WroteMetrics()) {
-        std::cerr << "[INFO] Kernel metrics are stored in " << metrics_logger->GetLogFileName() << std::endl;
-      }
-      if (writer.WroteKernelInfo()) {
-        std::cerr << "[INFO] Kernel info is stored in " << kernel_info_logger->GetLogFileName() << std::endl;
-      }
+      PrintReportFiles("Kernel", metrics_logger, kernel_info_logger);
     }
   }
 #endif /* _WIN32 */
@@ -1328,9 +1322,7 @@ class ZeMetricProfiler {
     }
 
     if (logger_factory_->IsLegacy()) {
-      std::string banner("\n=== Device #");
-      banner += std::to_string(device->device_id_) + " Metrics ===\n";
-      writer.Banner(banner);
+      writer.BeginDevice(device->device_id_);
     }
 
     // The columns of every kernel's rows. metric_list[0] is the IP (reported as Offset);
@@ -1586,11 +1578,8 @@ class ZeMetricProfiler {
       return;
     }
 
-    std::string header;
     if (logger_factory_->IsLegacy()) {
-      header = "\n=== Device #";
-      header += std::to_string(device->device_id_) + " Metrics ===\n";
-      writer.Banner(header);
+      writer.BeginDevice(device->device_id_);
     }
 
     // Keyed by GlobalInstanceId (see MetricReporter); one row per time sample, with
@@ -1604,11 +1593,6 @@ class ZeMetricProfiler {
     }
 
     uint64_t current_instance = (std::numeric_limits<uint64_t>::max)();
-    auto WriteOutInstanceHeader = [&writer, &counter_header]
-                                  (const KernelNameParts& name, uint64_t kernel_id, uint64_t id,
-                                   const std::string& console_name = "") {
-      writer.BeginInstance(name, kernel_id, id, counter_header, console_name);
-    };
     // Idle samples belong to no kernel: kernel id 0, which no kernel has (ids start at 1)
     const KernelNameParts idle_name_parts{"NoKernel", "", ""};
     constexpr uint64_t idle_kernel_id = 0;
@@ -1667,7 +1651,7 @@ class ZeMetricProfiler {
             cur_sampling_ts = ts;
             if ((ts >= kit->metric_start) && (ts <= kit->metric_end)) {
               if (current_instance != kit->global_instance_id) {
-                WriteOutInstanceHeader(kit->name, kit->kernel_id, kit->global_instance_id);
+                writer.BeginInstance(kit->name, kit->kernel_id, kit->global_instance_id, counter_header);
                 current_instance = kit->global_instance_id;
               }
 
@@ -1701,11 +1685,9 @@ class ZeMetricProfiler {
                   // so each gap preceding a different kernel becomes its own section
                   if (current_instance != dummy_global_instance_id) {
                     // On stdout the section still names the kernel after the gap
-                    const std::string next_name = FullKernelName(kit->name);
-                    const std::string idle_name =
-                      "\"NoKernel(Before " + next_name.substr(1, next_name.size() - 2) + ")\"";
-                    WriteOutInstanceHeader(idle_name_parts, idle_kernel_id, dummy_global_instance_id,
-                                           idle_name);
+                    writer.BeginInstance(idle_name_parts, idle_kernel_id, dummy_global_instance_id,
+                                         counter_header,
+                                         "NoKernel(Before " + FullKernelName(kit->name) + ")");
                     current_instance = dummy_global_instance_id;
                   }
 
@@ -1741,9 +1723,6 @@ class ZeMetricProfiler {
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
     std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
-    // Whether any device wrote to the files: the empty ones are removed on close.
-    bool wrote_metrics = false;
-    bool wrote_kernel_info = false;
 
     for (auto [handle, device] : device_descriptors_) {
       if (device->parent_device_ != nullptr) {
@@ -1753,33 +1732,24 @@ class ZeMetricProfiler {
 
       metric_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_METRICS_SAMPLING, device->device_id_, true, true);
       kernel_info_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KERNEL_INFO, device->device_id_, true, true);
+      MetricReporter writer(metric_logger, kernel_info_logger,
+                            device->stall_sampling_ ? MetricReporter::Layout::kStalls
+                                                    : MetricReporter::Layout::kInstances);
       if (device->stall_sampling_) {
-        MetricReporter writer(metric_logger, kernel_info_logger, MetricReporter::Layout::kStalls);
         if (!ComputeStallMetrics(device, writer, raw_metrics)) {
           free(raw_metrics);
           return;
         }
-        writer.Flush();
-        wrote_metrics |= writer.WroteMetrics();
-        wrote_kernel_info |= writer.WroteKernelInfo();
       }
       else {
-        MetricReporter writer(metric_logger, kernel_info_logger, MetricReporter::Layout::kInstances);
         ComputeTimedMetrics(device, writer, raw_metrics);
-        writer.Flush();
-        wrote_metrics |= writer.WroteMetrics();
-        wrote_kernel_info |= writer.WroteKernelInfo();
       }
+      writer.Flush();
     }
     free (raw_metrics);
     // In legacy mode all devices share the one metrics and the one kernel info file.
     if (logger_factory_->IsLegacy()) {
-      if (wrote_metrics) {
-        std::cerr << "[INFO] Device metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
-      }
-      if (wrote_kernel_info) {
-        std::cerr << "[INFO] Kernel info is stored in " << kernel_info_logger->GetLogFileName() << std::endl;
-      }
+      PrintReportFiles("Device", metric_logger, kernel_info_logger);
     }
   }
 
