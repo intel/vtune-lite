@@ -783,8 +783,8 @@ def read_metrics(path):
     writes: query, time-based and stall. The all-NaN rows it ends each instance with are
     dropped; the dashboard tells instances apart by GlobalInstanceId.
     """
-    frames = [apm.ReadMetricFrame(path, header, last, kind)
-              for _, header, last, kind in apm.ScanDeviceSections(path)]
+    frames = [apm.ReadMetricFrame(path, header, last, kind, device)
+              for device, header, last, kind in apm.ScanDeviceSections(path)]
     frames = [frame.dropna(how="all") for frame in frames if not frame.empty]
     if not frames:
         raise ValueError("No metric data rows found in CSV")

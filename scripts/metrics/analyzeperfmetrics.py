@@ -383,7 +383,7 @@ def BannerDevice(line):
 
     return 0
 
-def ReadKernelInfo(metrics_path, device = None, kind = "stall"):
+def ReadKernelInfo(metrics_path, device, kind = "stall"):
     """Map each key (KernelInfoKey) in the kernel info file beside metrics_path to its row.
 
     Kernel names and keys are device specific: a legacy file holds one banner section per
@@ -409,12 +409,10 @@ def ReadKernelInfo(metrics_path, device = None, kind = "stall"):
                     continue
                 names[KernelInfoKey(kind, fields)] = fields
 
-    if (len(sections) == 1):	# no banner at all
-        return sections[None]
+    # A legacy file has its device's section; a file with no banner, its rows before any.
+    return sections.get(device) or sections[None] or None
 
-    return sections.get(device)
-
-def ReadSplitRows(inputfile, header, last, kind, device = None):
+def ReadSplitRows(inputfile, header, last, kind, device):
     """Read one device's split metrics table, lines header to last, into [(columns, rows)].
 
     The kernel's name, from device's section of the kernel info file, leads every row and
@@ -571,14 +569,17 @@ def StallFrame(rows, columns):
 
     return df
 
-def ReadSplitStallFrame(inputfile, header, last, device = None):
-    """Read one device's split stall table into the frame ReadStallFrame makes of sections."""
-    frames = [StallFrame(rows, columns)
-              for columns, rows in ReadSplitRows(inputfile, header, last, "stall", device)]
+def ConcatFrames(frames):
+    """The frames as one, or an empty frame if there are none."""
     if (len(frames) == 0):
         return pd.DataFrame()
 
     return pd.concat(frames, ignore_index = True, sort = False)
+
+def ReadSplitStallFrame(inputfile, header, last, device):
+    """Read one device's split stall table into the frame ReadStallFrame makes of sections."""
+    return ConcatFrames([StallFrame(rows, columns)
+                         for columns, rows in ReadSplitRows(inputfile, header, last, "stall", device)])
 
 def ReadTimedFrame(inputfile, header, last):
     """Read one device's query or time-based sections, lines header to last, into one frame.
@@ -641,7 +642,7 @@ def TimedFrame(rows, columns):
 
     return df
 
-def ReadSplitTimedFrame(inputfile, header, last, device = None):
+def ReadSplitTimedFrame(inputfile, header, last, device):
     """Read one device's split query or time-based table into the frame ReadTimedFrame makes.
 
     As there, each instance is ended by an all-NaN row.
@@ -656,10 +657,8 @@ def ReadSplitTimedFrame(inputfile, header, last, device = None):
         if (len(ended) > 0):
             ended.append([float("nan")] * len(columns))
         frames.append(TimedFrame(ended, columns))
-    if (len(frames) == 0):
-        return pd.DataFrame()
 
-    return pd.concat(frames, ignore_index = True, sort = False)
+    return ConcatFrames(frames)
 
 def IsSplitTable(inputfile, header):
     """Whether the table whose first header is on line header is a split metrics table."""
@@ -669,8 +668,11 @@ def IsSplitTable(inputfile, header):
 
     return False
 
-def ReadMetricFrame(inputfile, header, last, kind, device = None):
-    """Read device's metric table, lines header to last, in either layout."""
+def ReadMetricFrame(inputfile, header, last, kind, device):
+    """Read device's metric table, lines header to last, in either layout.
+
+    device (ScanDeviceSections') picks the device's section of a legacy kernel info file.
+    """
     split = IsSplitTable(inputfile, header)
     if (kind == "stall"):
         return ReadSplitStallFrame(inputfile, header, last, device) if split else ReadStallFrame(inputfile, header, last)

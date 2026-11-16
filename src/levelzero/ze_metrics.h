@@ -289,7 +289,7 @@ inline bool ReadMetricQueryString(std::istream& in, std::string& str) {
     return false;
   }
   if (size > kMaxKernelNameSize) {
-    std::cerr << "[WARNING] Intermediate metrics file is invalid. Kernel name size " << size << " is too large. Output likely to be incomplete." << std::endl;
+    std::cerr << "[WARNING] Intermediate metrics file is invalid. String size " << size << " is too large. Output likely to be incomplete." << std::endl;
     return false;
   }
   str.resize(size);
@@ -1059,22 +1059,8 @@ class ZeMetricProfiler {
     return module.native_binary_;
   }
 
-  // A CSV string cell (RFC 4180): quoted, with embedded quotes doubled. Every string cell
-  // needs it, since instruction text and demangled names contain commas.
-  static std::string Quote(const std::string& value) {
-    std::string cell("\"");
-    for (const char c : value) {
-      if (c == '"') {
-        cell += '"';
-      }
-      cell += c;
-    }
-    cell += '"';
-    return cell;
-  }
-
   // The Source cell: "<file>:<line>[:<column>]", or "NA" for no location, no file or
-  // line 0 (no statement). Unquoted; the caller applies Quote().
+  // line 0 (no statement). Unquoted; the caller applies QuoteField().
   static std::string FormatSourceLocation(const SourceLocation* location) {
     if (location == nullptr || location->file_path_.empty() || location->line_ == 0) {
       return "NA";
@@ -1090,7 +1076,7 @@ class ZeMetricProfiler {
   // The Dependency cell: the instructions producing the values this one reads, each as
   // "<offset> (<source>)[: <instruction>]", joined by " | ", or "NA" if none. Live-ins and
   // defs with no instruction offset are skipped. Consumers split on " (", ")" and ": ".
-  // Unquoted; the caller applies Quote().
+  // Unquoted; the caller applies QuoteField().
   std::string FormatDependencies(const DefsAndUses& defs,
                                  const std::vector<SourceLocation>& locations,
                                  const UsedBy* instruction) const {
@@ -1450,7 +1436,7 @@ class ZeMetricProfiler {
 
         // Open the new kernel: its demangled name, keyed by pid and kernel id (which also
         // name its .asm file).
-        writer.BeginStallKernel(Quote(utils::Demangle(std::get<0>(props).c_str())),
+        writer.BeginStallKernel(QuoteField(utils::Demangle(std::get<0>(props).c_str())),
                            std::to_string(current_module->first.second) + "," +
                                std::to_string(std::get<1>(props)),
                            column_header);
@@ -1475,9 +1461,9 @@ class ZeMetricProfiler {
         current_source_location = FindSourceLocation(std::get<4>(props), offset);
       }
 
-      std::string row = Quote(FormatSourceLocation(current_source_location)) + "," +
-                        HexOffset(offset) + "," + Quote(text) + "," +
-                        Quote(FormatDependencies(std::get<6>(props), std::get<4>(props),
+      std::string row = QuoteField(FormatSourceLocation(current_source_location)) + "," +
+                        HexOffset(offset) + "," + QuoteField(text) + "," +
+                        QuoteField(FormatDependencies(std::get<6>(props), std::get<4>(props),
                                                  instruction));
 
       // One count per stall type, in header order.
@@ -1684,7 +1670,7 @@ class ZeMetricProfiler {
                   // one idle section per gap: dummy_global_instance_id advances with kit,
                   // so each gap preceding a different kernel becomes its own section
                   if (current_instance != dummy_global_instance_id) {
-                    // On stdout the section still names the kernel after the gap
+                    // On the console the section still names the kernel after the gap
                     writer.BeginInstance(idle_name_parts, idle_kernel_id, dummy_global_instance_id,
                                          counter_header,
                                          "NoKernel(Before " + FullKernelName(kit->name) + ")");

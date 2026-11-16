@@ -50,8 +50,18 @@ inline std::string KernelTimeRecordText(int32_t subdevice_id, uint64_t instance_
          name.launch_shape + "\n";
 }
 
-inline std::string QuoteField(const std::string& str) {
-  return "\"" + str + "\"";
+// A CSV string cell (RFC 4180): quoted, with embedded quotes doubled. Every string cell
+// needs it, since instruction text and demangled names contain commas.
+inline std::string QuoteField(const std::string& value) {
+  std::string cell("\"");
+  for (const char c : value) {
+    if (c == '"') {
+      cell += '"';
+    }
+    cell += c;
+  }
+  cell += '"';
+  return cell;
 }
 
 // The full kernel name rebuilt from its parts, unquoted, as GetZeKernelCommandName() makes
@@ -77,7 +87,7 @@ inline std::string FullKernelName(const KernelNameParts& parts) {
 
 // Names the files of a legacy report on stderr; what is "Kernel" or "Device". A file
 // nothing was written to is removed when its logger closes (UniLogger::Close()), so only
-// one with data is named. Neither is named when the metrics went to stdout.
+// one with data is named. Neither is named when the metrics went to the console (stderr).
 inline void PrintReportFiles(const char* what, const std::shared_ptr<UniLogger>& metrics,
                              const std::shared_ptr<UniLogger>& kernel_info) {
   if (metrics != nullptr && !metrics->IsEmpty()) {
@@ -88,34 +98,32 @@ inline void PrintReportFiles(const char* what, const std::shared_ptr<UniLogger>&
   }
 }
 
-// Writes a metric report, one kernel (or kernel instance) at a time. With a kernel info
-// logger and a metrics file, it is split in two tables joined by the kernel info key:
+// Writes a metric report, one kernel (or kernel instance) at a time. To a metrics file,
+// it is split in two tables, joined by the kernel info key:
 //   kernel info:  <info header>                metrics:  <key header><sep><columns>
 //                 <info row>, once per key               <key><sep><row>
-// Otherwise (metrics on stdout) each kernel is a section of the one stream:
+// Otherwise (metrics on the console, stderr) each kernel is a section of the one stream:
 //   \n<label> / <identity> / <columns> / <rows>
 //
 // The two layouts vtune-lite writes:
 //   kInstances  query and time-based sampling, a section per kernel instance
 //               kernel info: KernelId, Kernel, Shape
 //               metrics:     GlobalInstanceId, KernelId, LaunchShape, <columns>
-//               stdout:      Kernel, GlobalInstanceId
+//               console:     Kernel, GlobalInstanceId
 //   kStalls     stall sampling, a section per kernel
 //               kernel info: Kernel,Pid,KernelId
 //               metrics:     Pid,KernelId,<columns>
-//               stdout:      Kernel,Pid,KernelId
+//               console:     Kernel,Pid,KernelId
 class MetricReporter {
  public:
   enum class Layout { kInstances, kStalls };
 
+  // kernel_info must not be null.
   MetricReporter(std::shared_ptr<UniLogger> metrics, std::shared_ptr<UniLogger> kernel_info,
                  Layout layout)
       : metrics_(std::move(metrics)), kernel_info_(std::move(kernel_info)),
-        sep_(layout == Layout::kInstances ? ", " : ","),
-        info_header_(layout == Layout::kInstances ? "KernelId, Kernel, Shape" : "Kernel,Pid,KernelId"),
-        key_header_(layout == Layout::kInstances ? "GlobalInstanceId, KernelId, LaunchShape" : "Pid,KernelId"),
-        label_(layout == Layout::kInstances ? "Kernel, GlobalInstanceId" : "Kernel,Pid,KernelId"),
-        split_(kernel_info_ != nullptr && metrics_->IsLogToFile()) {}
+        text_(layout == Layout::kInstances ? kInstancesText : kStallsText), sep_(text_.sep),
+        split_(metrics_->IsLogToFile()) {}
 
   // Starts a device's part of a legacy report, where all devices share the files: the
   // "=== Device #N Metrics ===" banner in both, then the device's own headers and kernels.
@@ -125,13 +133,12 @@ class MetricReporter {
     if (split_) {
       kernel_info_->Log(banner);
     }
-    kernel_info_header_written_ = false;
     info_keys_.clear();
     columns_.clear();
   }
 
   // Opens a kernel instance (kInstances). console_name (unquoted), if given, replaces the
-  // full kernel name on stdout.
+  // full kernel name on the console.
   void BeginInstance(const KernelNameParts& parts, uint64_t kernel_id, uint64_t instance_id,
                      const std::string& columns, const std::string& console_name = "") {
     const std::string id = std::to_string(kernel_id);
@@ -159,16 +166,14 @@ class MetricReporter {
 
   void Flush() {
     metrics_->Flush();
-    if (split_) {
-      kernel_info_->Flush();
-    }
+    kernel_info_->Flush();  // nothing buffered when not split
   }
 
  private:
   //   info_key  identifies the kernel info row, written once per device
   //   info_row  the kernel info row
   //   key       the key columns' values, leading each of the kernel's metrics rows
-  //   identity  the stdout section's row under the label
+  //   identity  the console section's row under the label
   //   columns   the header of the kernel's rows
   void BeginKernel(const std::string& info_key, const std::string& info_row,
                    const std::string& key, const std::string& identity,
@@ -176,13 +181,12 @@ class MetricReporter {
     key_ = key;
     if (!split_) {
       // The leading newline puts a blank line before every section.
-      metrics_->Log("\n" + label_ + "\n" + identity + "\n" + columns + "\n");
+      metrics_->Log("\n" + std::string(text_.label) + "\n" + identity + "\n" + columns + "\n");
       return;
     }
 
-    if (!kernel_info_header_written_) {
-      kernel_info_->Log(info_header_ + "\n");
-      kernel_info_header_written_ = true;
+    if (info_keys_.empty()) {  // the device's first kernel
+      kernel_info_->Log(std::string(text_.info_header) + "\n");
     }
     if (info_keys_.insert(info_key).second) {
       kernel_info_->Log(info_row + "\n");
@@ -190,19 +194,32 @@ class MetricReporter {
 
     // Rewritten only if a kernel's columns differ, e.g. query's optional SubDeviceId.
     if (columns != columns_) {
-      metrics_->Log(key_header_ + sep_ + columns + "\n");
+      metrics_->Log(text_.key_header + sep_ + columns + "\n");
       columns_ = columns;
     }
   }
 
   std::shared_ptr<UniLogger> metrics_;
   std::shared_ptr<UniLogger> kernel_info_;
-  const std::string sep_;
-  const std::string info_header_;
-  const std::string key_header_;
-  const std::string label_;
+  // A layout's fixed text (see the class comment).
+  struct LayoutText {
+    const char* sep;
+    const char* info_header;
+    const char* key_header;
+    const char* label;
+  };
+  static constexpr LayoutText kInstancesText{", ", "KernelId, Kernel, Shape",
+                                             "GlobalInstanceId, KernelId, LaunchShape",
+                                             "Kernel, GlobalInstanceId"};
+  static constexpr LayoutText kStallsText{",", "Kernel,Pid,KernelId", "Pid,KernelId",
+                                          "Kernel,Pid,KernelId"};
+
+  const LayoutText& text_;
+  const std::string sep_;  // text_.sep, as a string to concatenate with
+  // False only when the metrics go to the console (legacy mode without an output file;
+  // UniLogger writes to stderr). Both loggers then share it, where two interleaved
+  // tables could not be joined, so each kernel is a section of the one stream instead.
   const bool split_;
-  bool kernel_info_header_written_ = false;
   std::unordered_set<std::string> info_keys_;
   std::string columns_;
   std::string key_;

@@ -241,6 +241,18 @@ class DataTest(unittest.TestCase):
         self.assertEqual(frame["Kernel"].dropna().tolist(), ["zero", "one"])
         self.assertEqual(frame["GpuTime[ns]"].dropna().tolist(), [10, 20])
 
+    def test_read_metrics_names_legacy_split_kernels(self):
+        # The dashboard must pick each device's kernel info section, not the one before any banner.
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "out.metrics.1.txt").write_text(
+                "\n=== Device #0 Metrics ===\n"
+                'GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns]\n1, 1, "", 10\n')
+            (Path(directory) / "out.kernelinfo.1.txt").write_text(
+                "\n=== Device #0 Metrics ===\n"
+                'KernelId, Kernel, Shape\n1, "zero", ""\n')
+            frame = app.read_metrics(str(Path(directory) / "out.metrics.1.txt"))
+        self.assertEqual(frame["Kernel"].tolist(), ["zero"])
+
     def test_split_without_kernel_info(self):
         frame = self.read_frames(
             {"metrics_0.csv": 'GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns]\n1, 4, "", 10\n'},

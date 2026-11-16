@@ -428,7 +428,7 @@ def split_to_frame(file_name, rows):
         if device is not None:
             reading = True
             # Without banners in the kernel info file (one file per device) its one map applies.
-            names = (sections.get(device) if len(sections) > 1 else sections.get(None)) or {}
+            names = sections.get(device) or sections.get(None) or {}
             continue
         if not reading or not fields:
             continue
