@@ -15,18 +15,15 @@ import gc
 import re
 from pathlib import Path
 
-from vtune_lite_tools.mergetrace import merge_trace_files, MergePerfettoTraces
+# analyzeperfmetrics module is either at the same folder of this script or subfolder "metrics"
+# add the paths
+modpath = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(modpath)
+sys.path.append(modpath + "/metrics")
+sys.path.append(modpath + "/tracemerge")
 
-
-def _perfmetrics():
-    """The metric analysis module, imported on first use: it needs pandas and
-    matplotlib, which viewing a trace without metrics does not."""
-    from vtune_lite_tools import perfmetrics
-    try:
-        perfmetrics.require_dependencies()
-    except ModuleNotFoundError as error:
-        raise ValueError(str(error)) from error
-    return perfmetrics
+import analyzeperfmetrics as apm
+from mergetrace import merge_trace_files, MergePerfettoTraces
 
 def parse_args(argparser):
     args = argparser.parse_args()
@@ -123,8 +120,8 @@ def get_trace_file_path(args):
         elif len(chrome_log_files) > 1:
             ranks_info = f" for ranks {args.ranks}" if args.ranks else ""
             print(f'Multiple chrome_trace.json files found under {result_dir}{ranks_info}')
-            # Save the combined trace inside the result directory so later
-            # vtune-lite-view runs can reuse it instead of merging again. The file name
+            # Save the combined trace inside the result directory so future
+            # uniview runs can reuse it instead of merging again. The file name
             # encodes the rank filter so different rank subsets get their own
             # cached merge and never collide.
             if args.ranks:
@@ -203,14 +200,9 @@ def main():
         # three collectors write blocks and all three are comma-separated, so the
         # discriminator is the label itself: stall sampling names the kernel and the two
         # values that identify it, while the query and time-based collectors name the
-        # kernel and its instance. vtune-lite-perfmetrics tells them apart for its own
+        # kernel and its instance. analyzeperfmetrics tells them apart for its own
         # reading, so ask it rather than keeping a second copy of the format here.
         first_metrics_file = metrics_files_paths[0]
-        try:
-            apm = _perfmetrics()
-        except ValueError as error:
-            print(f"Error: {error}")
-            return 1
         kind = None
         with first_metrics_file.open('r') as fp:
             for line in fp:
@@ -298,7 +290,7 @@ def main():
             if len(metrics_files_paths) > 1:
                 print("--dashboard option is not supported with multi metrics files in a result directory")
                 return 1
-            from vtune_lite_tools import perfdashboard
+            import perfdashboard as perfdashboard
             dbs = perfdashboard.start_server_process(
                 first_metrics_file, trace = trace_file_path, eustall = eustall)
             if dbs is None:

@@ -149,7 +149,6 @@ class IgaDisassembler {
   IgaDisassembler& operator=(const IgaDisassembler&) = delete;
   IgaDisassembler(IgaDisassembler&&) = delete;
   IgaDisassembler& operator=(IgaDisassembler&&) = delete;
-  ~IgaDisassembler() = default;
 
   // IGA's name for a status, or its number if iga64 cannot name it.
   std::string Describe(iga_status_t status) const {
@@ -348,6 +347,9 @@ struct DefsAndUses {
   std::vector<UsedBy> instructions_;
   std::map<uint32_t, size_t> index_by_id_;
   std::map<uint64_t, size_t> index_by_offset_;
+  // The listing was made with_defs: its instructions have ids and defs. Without, each
+  // has its offset and text only.
+  bool with_defs_ = false;
 
   // The instruction with this id, or nullptr.
   const UsedBy* FindById(uint32_t id) const {
@@ -384,8 +386,8 @@ inline int HexDigit(char c) {
 //   \______ PRINT_PC ______/                                  \_ PRINT_DEFS _/
 //
 // Every line with the prefix becomes a record, defs or not; other lines are skipped.
-// The prefix has a "#<id>" only with PRINT_DEFS, so a listing made without with_defs
-// gives no records.
+// The prefix has a "#<id>" only with PRINT_DEFS; a listing made without with_defs gives
+// records with an offset and text, id 0 and no defs, and sets no with_defs_.
 // The defs are "#<id>{<registers>}" or "IN{<registers>}", separated by ", "; a send's
 // commentary after ";" is dropped, as is anything unrecognised and a def naming the
 // instruction itself.
@@ -414,18 +416,16 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
       continue;
     }
 
-    // The id, in decimal after "#".
+    // The id, in decimal after "#", if the listing has defs.
     const size_t id_begin = line.find('#', prefix_begin);
-    if (id_begin == std::string::npos || id_begin > prefix_end) {
-      continue;
-    }
-    size_t at = id_begin + 1;
+    const bool has_id = id_begin != std::string::npos && id_begin < prefix_end;
+    size_t at = has_id ? id_begin + 1 : prefix_begin + 2;
     uint32_t id = 0;
-    while (at < line.size() && line[at] >= '0' && line[at] <= '9') {
+    while (has_id && at < line.size() && line[at] >= '0' && line[at] <= '9') {
       id = id * 10 + static_cast<uint32_t>(line[at] - '0');
       ++at;
     }
-    if (at == id_begin + 1) {
+    if (has_id && at == id_begin + 1) {
       continue;
     }
 
@@ -474,7 +474,8 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
     const size_t text_last = instruction.text_.find_last_not_of(' ');
     instruction.text_.resize((text_last == std::string::npos) ? 0 : text_last + 1);
 
-    if (comment != std::string::npos) {
+    // Without an id the comment is not defs (e.g. a send's descriptor).
+    if (has_id && comment != std::string::npos) {
       std::string defs = line.substr(comment + 2);
       // Drop a send's commentary, after the first ";".
       const size_t descriptor = defs.find(';');
@@ -535,7 +536,10 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
     const size_t index = out_defs.instructions_.size();
     out_defs.instructions_.push_back(std::move(instruction));
     // insert(): if an id or offset repeats, the first line wins.
-    out_defs.index_by_id_.insert({id, index});
+    if (has_id) {
+      out_defs.with_defs_ = true;
+      out_defs.index_by_id_.insert({id, index});
+    }
     out_defs.index_by_offset_.insert({offset, index});
   }
 

@@ -125,10 +125,6 @@ public:
     std::string GetDisasmFileName(const std::string& disasm_dir, int32_t device_id, uint32_t pid,
                                   uint64_t kernel_id, const std::string& ext) const;
 
-    // Makes path a second name of the file existing (a hard link), removing any file
-    // already at path. Returns false where links are not possible
-    static bool LinkFile(const std::string& existing, const std::string& path);
-
     // Base name of one dumped module binary in the data directory:
     //   [.]module[._]<pid>.<index>.bin
     //
@@ -160,19 +156,6 @@ public:
     // that way, which no file this searches for can.
     static uint32_t GetFileNamePid(const std::string& path);
 
-    // Returns the device id from a per-device file name, the number just before the pid:
-    //   .kprops.0.12345.txt (legacy) or kprops_0.12345.txt (--result-dir)  ->  0
-    //
-    // Used after SearchFilesByType(type, kAnyDevice), which returns the files of all
-    // devices, to tell which device each file belongs to. Returns false and leaves
-    // device_id unchanged if the name does not have this form.
-    static bool GetFileNameDeviceId(const std::string& path, int32_t& device_id);
-
-    // Pass as device_id to SearchFilesByType() to get the files of all devices.
-    // Not -1, because -1 is a real device id: GetLogger() uses it for a file that
-    // belongs to no particular device.
-    static constexpr int32_t kAnyDevice = (std::numeric_limits<int32_t>::min)();
-
     std::shared_ptr<UniLogger> GetLogger(LoggerType type, bool lazy_flush = false, bool lock_free = false, bool binary = false) const {
         int32_t device_id = -1;
         return GetDeviceLogger(type, device_id, lazy_flush, lock_free, binary);
@@ -180,8 +163,6 @@ public:
 
     LoggerFactory(const LoggerFactory&) = delete;
     LoggerFactory& operator=(const LoggerFactory&) = delete;
-    LoggerFactory(LoggerFactory&&) = delete;
-    LoggerFactory& operator=(LoggerFactory&&) = delete;
     virtual ~LoggerFactory() = default;
 
     virtual std::shared_ptr<UniLogger> GetDeviceLogger(LoggerType type, int32_t device_id, bool lazy_flush = false, bool lock_free = false, bool binary = false) const  = 0;
@@ -198,12 +179,7 @@ protected:
     // [A-Za-z0-9._-], maps the rest to '_', and returns fallback for "", "." or "..".
     static std::string SanitizePathComponent(const std::string& value, const char* fallback);
     explicit LoggerFactory(uint32_t app_id);
-    // Creates the subfolder <name> next to the run's reports and returns its path.
-    // Example: "asm" gives <result dir>/asm, or asm.<pid>[.<rank>] beside the -o file.
-    std::string GetArtifactDirPath(const std::string& name) const;
-    // Creates dir and its missing parents, owner-only. Returns false if the directory
-    // is not there afterwards.
-    bool CreateDirectory(const std::string& dir) const;
+    void CreateDirectory(const std::string& dir) const;
     std::shared_ptr<UniLogger> GetLoggerImpl(LoggerType type, int32_t device_id, bool lazy_flush, bool lock_free, bool binary = false) const;
     void RemoveDirectoryIfEmpty(const std::string& dir) const;
     void SetAppId(uint32_t app_id) {app_id_ = app_id;}
@@ -227,7 +203,7 @@ protected:
     const std::string rank_;
     std::string dir_path_; // Directory path for output, empty by default
     // Set by GetDisasmDirPath() to the directory it created, so that a subclass can
-    // clean it up without calling the method again and re-creating it.
+    // clean it up without calling that method again and re-creating it.
     mutable std::string disasm_dir_path_;
     mutable std::mutex mutex_;
     mutable std::map<std::tuple<LoggerType, int32_t, bool>, std::shared_ptr<UniLogger>> loggers_;

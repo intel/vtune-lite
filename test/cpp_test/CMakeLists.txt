@@ -19,7 +19,7 @@ if(WIN32)
   include("${PROJECT_SOURCE_DIR}/../../cmake/LevelZero.cmake")
 endif()
 
-find_package(Python 3.10 COMPONENTS Interpreter REQUIRED)
+find_package(Python 3.9 COMPONENTS Interpreter REQUIRED)
 
 # Some compiler distributions ship an IntelSYCLConfig.cmake whose SYCL
 # feature test fails even though icpx -fsycl works. With this option ON,
@@ -64,7 +64,6 @@ add_subdirectory(grf)
 add_subdirectory(internal_conditional_trace)
 add_subdirectory(metric_config)
 add_subdirectory(sanitize_path)
-add_subdirectory(timestamp_anchor)
 add_subdirectory(security)
 if(NOT WIN32)
   add_subdirectory(shared_memory)
@@ -79,5 +78,3 @@ add_subdirectory(temporal)
 add_subdirectory(ze_gemm)
 add_subdirectory(ze_graph_api)
 add_subdirectory(ze_counterbased_events)
-add_subdirectory(ze_timestamp_sync)
-add_subdirectory(host_timestamp)

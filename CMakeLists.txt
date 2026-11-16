@@ -7,7 +7,7 @@ if(NOT DEFINED CMAKE_BUILD_TYPE)
 endif()
 
 project(vtune_lite C CXX)
-find_package(Python 3.10 COMPONENTS Interpreter REQUIRED)
+find_package(Python 3.9 COMPONENTS Interpreter REQUIRED)
 
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 include(HeaderFetch)   # also loads cmake/ThirdPartyVersions.cmake
@@ -109,32 +109,11 @@ macro(FindHeadersPath TARGET L0_GEN_SCRIPT GEN_FILE_NAME custom_target)
 endmacro()
 
 # Get Git Commit Hash
-set(VTUNE_LITE_COMMIT_HASH "" CACHE STRING "Commit hash to embed instead of querying git (e.g. for source-archive builds)")
-if(NOT "${VTUNE_LITE_COMMIT_HASH}" STREQUAL "" AND
-   NOT "${VTUNE_LITE_COMMIT_HASH}" MATCHES "^[0-9A-Za-z._+-]+$")
-  message(FATAL_ERROR "Invalid VTUNE_LITE_COMMIT_HASH: ${VTUNE_LITE_COMMIT_HASH}")
-endif()
-if(NOT VTUNE_LITE_COMMIT_HASH)
-  find_package(Git QUIET)
-  set(_vtune_lite_git_rc 1)
-  if(GIT_FOUND)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${PROJECT_SOURCE_DIR}" rev-parse HEAD
-                    RESULT_VARIABLE _vtune_lite_git_rc OUTPUT_QUIET ERROR_QUIET)
-  endif()
-  if(NOT _vtune_lite_git_rc EQUAL 0)
-    message(WARNING "Cannot determine git commit hash of ${PROJECT_SOURCE_DIR}; "
-                    "the version string will report \"unknown\". Set -DVTUNE_LITE_COMMIT_HASH=<hash> to override.")
-  endif()
-endif()
-
 macro(GetGitCommitHash TARGET GET_COMMIT_HASH_SCRIPT COMMIT_HASH_FILE_NAME target)
 
   add_custom_target(${target} ALL DEPENDS ${CMAKE_BINARY_DIR}/${COMMIT_HASH_FILE_NAME})
   add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/${COMMIT_HASH_FILE_NAME}
-                     COMMAND "${Python_EXECUTABLE}" ${GET_COMMIT_HASH_SCRIPT} ${CMAKE_BINARY_DIR} ${COMMIT_HASH_FILE_NAME}
-                             "${PROJECT_SOURCE_DIR}" ${VTUNE_LITE_COMMIT_HASH}
-                     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-                     VERBATIM)
+                     COMMAND "${Python_EXECUTABLE}" ${GET_COMMIT_HASH_SCRIPT} ${CMAKE_BINARY_DIR} ${COMMIT_HASH_FILE_NAME})
   add_dependencies(${TARGET} ${target})
 endmacro()
 
@@ -157,12 +136,6 @@ option(BUILD_WITH_PERFETTO "Build with support for Perfetto protobuf trace outpu
 # The fuzz targets (test/fuzz/cpp, clang only) include the vtune-lite sources, so they build
 # here, against the same include paths and generated headers as vtune-lite.
 option(VTUNE_LITE_BUILD_FUZZ "Build the libFuzzer targets in test/fuzz/cpp" OFF)
-# README.md is installed with the product. For the open-source release the text it
-# marks with OSS-STRIP-BEGIN / OSS-STRIP-END is left out (cmake/OssStrip.cmake).
-option(VTUNE_LITE_OSS_STRIP_DOCS "Install README.md without its OSS-STRIP-BEGIN/END blocks" OFF)
-# The vtune-lite(1) manual page (doc/vtune-lite.1.in) is generated and installed
-# with the product by the packaging builds; a plain build leaves it out.
-option(VTUNE_LITE_INSTALL_MAN_PAGE "Generate and install the vtune-lite(1) manual page" OFF)
 if (BUILD_WITH_PERFETTO)
   include(${PROJECT_SOURCE_DIR}/cmake/Perfetto.cmake)
   SetupPerfetto()  # clears BUILD_WITH_PERFETTO (degrade to JSON-only) on any failure
@@ -465,50 +438,10 @@ if(VTUNE_LITE_BUILD_FUZZ)
   add_subdirectory(test/fuzz/cpp)
 endif()
 
-# The command-line tools, runnable from the build tree as build/scripts/vtune-lite-<tool>.
-# configure_file per module (not file(COPY)) so that editing a module re-copies it
-# at the next build. The launcher gets the package location of the install layout
-# filled in (@VTUNE_LITE_PYTHON_RELDIR@); in the build tree the package is next to it.
-# Relative to the prefix unless CMAKE_INSTALL_DATADIR is absolute; the FULL_
-# variables of GNUInstallDirs resolve either form.
-set(VTUNE_LITE_PYTHON_DIR "${CMAKE_INSTALL_DATADIR}/vtune-lite/python")
-file(RELATIVE_PATH VTUNE_LITE_PYTHON_RELDIR
-     "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_DATADIR}/vtune-lite/python")
-file(GLOB_RECURSE _vtune_lite_py_modules CONFIGURE_DEPENDS RELATIVE ${PROJECT_SOURCE_DIR}/scripts
-     ${PROJECT_SOURCE_DIR}/scripts/vtune_lite_tools/*.py
-     ${PROJECT_SOURCE_DIR}/scripts/vtune_lite_tools/*.ini
-     ${PROJECT_SOURCE_DIR}/scripts/vtune_lite_tools/*.json)
-foreach(_module ${_vtune_lite_py_modules})
-  configure_file(${PROJECT_SOURCE_DIR}/scripts/${_module} ${CMAKE_BINARY_DIR}/scripts/${_module} COPYONLY)
-endforeach()
-# The interpreter the installed commands run with (their #! line) and that
-# byte-compiles their modules at install time. /usr/bin/python3 is what the
-# distribution packaging guidelines prescribe; a distribution whose python3 is
-# older than the 3.10 the tools need sets it to the newer interpreter it ships
-# (e.g. -DVTUNE_LITE_PYTHON=/usr/bin/python3.11) and depends on that package.
-set(VTUNE_LITE_PYTHON "/usr/bin/python3" CACHE FILEPATH
-    "Python interpreter of the installed vtune-lite-* commands (their #! line)")
-# The build-tree copy of the launcher: its #! line set to VTUNE_LITE_PYTHON and
-# @VTUNE_LITE_PYTHON_RELDIR@ filled in; the source keeps /usr/bin/python3 so that it
-# runs from a checkout. Re-generated when the source changes (CMAKE_CONFIGURE_DEPENDS).
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/scripts/vtune-lite-tool)
-file(READ ${PROJECT_SOURCE_DIR}/scripts/vtune-lite-tool _vtune_lite_launcher)
-string(REGEX REPLACE "^#![^\n]*" "#!${VTUNE_LITE_PYTHON}" _vtune_lite_launcher "${_vtune_lite_launcher}")
-string(CONFIGURE "${_vtune_lite_launcher}" _vtune_lite_launcher @ONLY)
-file(WRITE ${CMAKE_BINARY_DIR}/scripts/vtune-lite-tool "${_vtune_lite_launcher}")
-file(CHMOD ${CMAKE_BINARY_DIR}/scripts/vtune-lite-tool
-     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-unset(_vtune_lite_launcher)
-# The commands installed in bin/: the viewer, the trace merger and the metric
-# analyzer. The other modules of the package (summary, categorize, addrasm) are
-# run as python3 -m vtune_lite_tools.<module>.
-set(VTUNE_LITE_COMMANDS view mergetrace perfmetrics)
-foreach(_tool ${VTUNE_LITE_COMMANDS})
-  # COPY_ON_ERROR: a copy where symlinks cannot be made (Windows without Developer
-  # Mode); the source is absolute so that the copy finds it too.
-  file(CREATE_LINK ${CMAKE_BINARY_DIR}/scripts/vtune-lite-tool ${CMAKE_BINARY_DIR}/scripts/vtune-lite-${_tool}
-       SYMBOLIC COPY_ON_ERROR)
-endforeach()
+configure_file(${PROJECT_SOURCE_DIR}/scripts/uniview.py ${CMAKE_BINARY_DIR}/scripts/uniview.py COPYONLY)
+configure_file(${PROJECT_SOURCE_DIR}/scripts/tracemerge/mergetrace.py ${CMAKE_BINARY_DIR}/scripts/tracemerge/mergetrace.py COPYONLY)
+configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/analyzeperfmetrics.py ${CMAKE_BINARY_DIR}/scripts/metrics/analyzeperfmetrics.py COPYONLY)
+configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/addrasm.py ${CMAKE_BINARY_DIR}/scripts/metrics/addrasm.py COPYONLY)
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/pvc/ComputeBasic.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/pvc/ComputeBasic.txt COPYONLY)
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/pvc/GpuOffload.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/pvc/GpuOffload.txt COPYONLY)
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/pvc/MemProfile.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/pvc/MemProfile.txt COPYONLY)
@@ -517,7 +450,6 @@ configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/pvc/L1ProfileWrites.
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/pvc/L1ProfileSlmBankConflicts.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/pvc/L1ProfileSlmBankConflicts.txt COPYONLY)
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/bmg/ComputeBasic.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/bmg/ComputeBasic.txt COPYONLY)
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/bmg/MemoryProfile.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/bmg/MemoryProfile.txt COPYONLY)
-configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/cri/ComputeBasic.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/cri/ComputeBasic.txt COPYONLY)
 
 # Installation
 # Note: CMake will ignore not relevant DESTINATION (e.g., LIBRARY DESTINATION
@@ -529,68 +461,23 @@ install(TARGETS vtune_lite vtune_lite_tool
                 COMPONENT VtuneLite_Runtime
 )
 
-# The command-line tools: the vtune_lite_tools package as a private Python package
-# under <prefix>/share/vtune-lite/python and one entry point per tool in bin/
-# (vtune-lite-view, ...) - nothing but suffix-free executables in bin/,
-# #!/usr/bin/python3, the layout distribution packages require (Debian Policy 10.4,
-# Fedora Python guidelines). The entry points are copies of scripts/vtune-lite-tool,
-# which picks the tool from the name it runs as and finds the package relative to
-# itself, so the install tree relocates.
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/scripts/vtune_lite_tools
-        DESTINATION ${VTUNE_LITE_PYTHON_DIR}
-        COMPONENT VtuneLite_Scripts
-        FILES_MATCHING PATTERN "*.py" PATTERN "*.ini" PATTERN "*.json"
-        PATTERN "__pycache__" EXCLUDE)
-foreach(_tool ${VTUNE_LITE_COMMANDS})
-  install(PROGRAMS ${CMAKE_BINARY_DIR}/scripts/vtune-lite-tool
-          DESTINATION ${CMAKE_INSTALL_BINDIR} RENAME vtune-lite-${_tool}
-          COMPONENT VtuneLite_Scripts)
-endforeach()
-# Byte-compile the installed package (what Fedora's %py_byte_compile does for a
-# private module directory): __pycache__/*.pyc for the interpreter the entry points
-# run with (VTUNE_LITE_PYTHON) when this host has it and it is new enough for the
-# tools (3.10); otherwise the build's interpreter - with paths recorded relative to
-# the install prefix (-s / -p) so the tree relocates. VTUNE_LITE_BYTE_COMPILE=OFF
-# skips it: a build whose python3 is not the target's, or a Debian package built
-# with dh_python3, which byte-compiles at install time itself and must not ship
-# .pyc files.
-option(VTUNE_LITE_BYTE_COMPILE "Byte-compile the installed Python modules" ON)
-set(VTUNE_LITE_INSTALL_PYTHON "${Python_EXECUTABLE}")
-if (EXISTS "${VTUNE_LITE_PYTHON}")
-  execute_process(COMMAND "${VTUNE_LITE_PYTHON}" -c "import sys; print('%d.%d' % sys.version_info[:2])"
-                  OUTPUT_VARIABLE _vtune_lite_python_version OUTPUT_STRIP_TRAILING_WHITESPACE
-                  RESULT_VARIABLE _vtune_lite_python_rc ERROR_QUIET)
-  if (_vtune_lite_python_rc EQUAL 0 AND NOT _vtune_lite_python_version VERSION_LESS 3.10)
-    set(VTUNE_LITE_INSTALL_PYTHON "${VTUNE_LITE_PYTHON}")
-  else()
-    message(WARNING "${VTUNE_LITE_PYTHON} (the #! of the vtune-lite-* commands) is Python "
-                    "${_vtune_lite_python_version}; the tools need 3.10. Set VTUNE_LITE_PYTHON to a "
-                    "newer interpreter, or the installed commands will not run on this host. "
-                    "Byte-compiling with ${Python_EXECUTABLE} instead.")
-  endif()
-endif()
-if (VTUNE_LITE_BYTE_COMPILE)
-  install(CODE "
-    # the installed package, under the install-time prefix unless the datadir is
-    # absolute; DESTDIR only on the filesystem path, not on the recorded one
-    set(_prefix \"${VTUNE_LITE_PYTHON_DIR}/vtune_lite_tools\")
-    if (NOT IS_ABSOLUTE \"\${_prefix}\")
-      set(_prefix \"\${CMAKE_INSTALL_PREFIX}/\${_prefix}\")
-    endif()
-    set(_pkg \"\$ENV{DESTDIR}\${_prefix}\")
-    message(STATUS \"Byte-compiling \${_pkg} with ${VTUNE_LITE_INSTALL_PYTHON}\")
-    execute_process(COMMAND \"${VTUNE_LITE_INSTALL_PYTHON}\" -m compileall -q -f
-                            -s \"\${_pkg}\" -p \"\${_prefix}\" \"\${_pkg}\"
-                    RESULT_VARIABLE _rc)
-    if (NOT _rc EQUAL 0)
-      message(FATAL_ERROR \"byte-compiling \${_pkg} failed (\${_rc})\")
-    endif()
-  " COMPONENT VtuneLite_Scripts)
-endif()
+install(PROGRAMS
+        ${PROJECT_SOURCE_DIR}/scripts/uniview.py
+        ${PROJECT_SOURCE_DIR}/scripts/tracemerge/mergetrace.py
+        ${PROJECT_SOURCE_DIR}/scripts/metrics/analyzeperfmetrics.py
+        ${PROJECT_SOURCE_DIR}/scripts/metrics/addrasm.py
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT VtuneLite_Scripts)
 
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/scripts/metrics/config
         DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/vtune-lite/metrics
         COMPONENT VtuneLite_Config)
+
+# TODO: Properly handle the directory inside bin (a little expected on Linux).
+install(DIRECTORY
+        ${PROJECT_SOURCE_DIR}/scripts/summary
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT VtuneLite_Scripts)
 
 if (BUILD_WITH_MPI)
   install(TARGETS vtune_lite_mpi
@@ -618,55 +505,3 @@ install(FILES ${PROJECT_SOURCE_DIR}/third-party-programs.txt
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/
         DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/third_party
         COMPONENT VtuneLite_Runtime)
-# README.md, generated into the build tree so that the open-source release can
-# install it without the text marked for removal, and the images, the ITT guide
-# and the example files it refers to, under the same paths as in the
-# repository. The links to them are made relative to the installed README.md.
-include(${PROJECT_SOURCE_DIR}/cmake/OssStrip.cmake)
-vtune_lite_oss_strip("${PROJECT_SOURCE_DIR}/README.md"
-                     "${PROJECT_BINARY_DIR}/install_docs/README.md"
-                     "${VTUNE_LITE_OSS_STRIP_DOCS}"
-                     /doc/images/ /doc/itt.md /examples/kmdprobes/ /examples/metricconfig/)
-install(FILES ${PROJECT_BINARY_DIR}/install_docs/README.md
-        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}
-        COMPONENT VtuneLite_Runtime)
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/doc/images
-        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/doc
-        COMPONENT VtuneLite_Runtime)
-install(FILES ${PROJECT_SOURCE_DIR}/doc/itt.md
-        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/doc
-        COMPONENT VtuneLite_Runtime)
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/examples/kmdprobes
-                  ${PROJECT_SOURCE_DIR}/examples/metricconfig
-        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/examples
-        COMPONENT VtuneLite_Runtime)
-
-# The manual page: doc/vtune-lite.1.in with the version of src/version.h and the
-# date filled in. The date follows SOURCE_DATE_EPOCH when set (reproducible builds).
-if (VTUNE_LITE_INSTALL_MAN_PAGE)
-  file(STRINGS ${PROJECT_SOURCE_DIR}/src/version.h _vtune_lite_version_line
-       REGEX "^#define VTUNE_LITE_VERSION ")
-  # file(STRINGS) does not make its input a configure dependency: without this,
-  # a new version in the header would leave the page at the old one.
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-               ${PROJECT_SOURCE_DIR}/src/version.h)
-  string(REGEX REPLACE ".*\"([^\"]+)\".*" "\\1" VTUNE_LITE_VERSION "${_vtune_lite_version_line}")
-  if (NOT VTUNE_LITE_VERSION MATCHES "^[0-9]+\\.[0-9]+")
-    message(FATAL_ERROR "VTUNE_LITE_VERSION not found in src/version.h: '${_vtune_lite_version_line}'")
-  endif()
-  string(TIMESTAMP VTUNE_LITE_MAN_DATE "%Y-%m-%d" UTC)
-  configure_file(${PROJECT_SOURCE_DIR}/doc/vtune-lite.1.in
-                 ${PROJECT_BINARY_DIR}/man/man1/vtune-lite.1 @ONLY)
-  install(FILES ${PROJECT_BINARY_DIR}/man/man1/vtune-lite.1
-          DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
-          COMPONENT VtuneLite_Runtime)
-  # One page per installed command (doc/vtune-lite-<tool>.1.in), with the Scripts
-  # component that installs the command.
-  foreach(_tool ${VTUNE_LITE_COMMANDS})
-    configure_file(${PROJECT_SOURCE_DIR}/doc/vtune-lite-${_tool}.1.in
-                   ${PROJECT_BINARY_DIR}/man/man1/vtune-lite-${_tool}.1 @ONLY)
-    install(FILES ${PROJECT_BINARY_DIR}/man/man1/vtune-lite-${_tool}.1
-            DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
-            COMPONENT VtuneLite_Scripts)
-  endforeach()
-endif()

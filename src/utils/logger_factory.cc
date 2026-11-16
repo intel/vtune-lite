@@ -18,7 +18,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <thread>
-#include <utility>
 #include <vector>
 
 void RestrictPathPermissions(const std::string& path, bool is_directory) {
@@ -65,22 +64,19 @@ LoggerFactory::LoggerFactory(uint32_t app_id)
 {}
 
 // LoggerFactory directory creation helper
-bool LoggerFactory::CreateDirectory(const std::string& dir) const {
-    if (dir.empty()) return true;  // nothing to create
+void LoggerFactory::CreateDirectory(const std::string& dir) const {
+    if (dir.empty()) return;
 
 #ifdef __linux__
     if (!UniLogger::CreatePrivateDirectory(dir)) {
         std::cerr << "[ERROR] Failed to create directory '" << dir << "': "
                   << std::strerror(errno) << std::endl;
-        return false;
     }
-    return true;
 #else
     try {
         CXX_STD_FILESYSTEM_NAMESPACE::path target(dir);
-        std::error_code ec;
         if (CXX_STD_FILESYSTEM_NAMESPACE::exists(target)) {
-            return CXX_STD_FILESYSTEM_NAMESPACE::is_directory(target, ec);
+            return;
         }
 
         // Only directories this call creates are tightened; existing parents are untouched.
@@ -91,18 +87,17 @@ bool LoggerFactory::CreateDirectory(const std::string& dir) const {
             if (p == p.parent_path()) break;    // reached the root
         }
 
+        std::error_code ec;
         if (!CXX_STD_FILESYSTEM_NAMESPACE::create_directories(target, ec) || ec) {
             // Lost a race or failed: this call created nothing to tighten.
-            return CXX_STD_FILESYSTEM_NAMESPACE::is_directory(target, ec);
+            return;
         }
 
         for (const auto& p : missing) {
             RestrictPathPermissions(p.string(), /* is_directory = */ true);
         }
-        return true;
     } catch (const std::exception& e) {
         std::cerr << "[ERROR] Failed to create directory '" << dir << "': " << e.what() << std::endl;
-        return false;
     }
 #endif
 }
@@ -122,14 +117,14 @@ void LoggerFactory::RemoveDirectoryIfEmpty(const std::string& dir) const {
     }
 }
 
-// Where a run's per-kernel artifacts of one kind are written. See the declaration of
-// GetDisasmDirPath() for why this is not under VTUNE_LITE_DataDir.
-std::string LoggerFactory::GetArtifactDirPath(const std::string& name) const {
+// Where the per-kernel assembly files are written. See the declaration for why this
+// is not under VTUNE_LITE_DataDir.
+std::string LoggerFactory::GetDisasmDirPath() const {
     // The result directory, or in legacy mode the -o file's directory, else
     // VTUNE_LITE_TraceOutputDir; the current directory when none is set.
     std::string report_dir = GetReportDirPath();
-    std::string dir = report_dir.empty() ? std::string(".") : std::move(report_dir);
-    dir += "/" + name;
+    std::string dir = report_dir.empty() ? std::string(".") : report_dir;
+    dir += "/asm";
     // A result directory is already per-run (app name and pid are in its name), but
     // a legacy output directory is shared, so qualify it there to keep concurrent
     // runs - and the ranks of one MPI run - from writing into each other's files.
@@ -140,12 +135,8 @@ std::string LoggerFactory::GetArtifactDirPath(const std::string& name) const {
         }
     }
     CreateDirectory(dir);
+    disasm_dir_path_ = dir;
     return dir;
-}
-
-std::string LoggerFactory::GetDisasmDirPath() const {
-    disasm_dir_path_ = GetArtifactDirPath("asm");
-    return disasm_dir_path_;
 }
 
 // See the declaration for the naming and why the pid is part of it.
@@ -154,14 +145,6 @@ std::string LoggerFactory::GetDisasmFileName(const std::string& disasm_dir, int3
                                              const std::string& ext) const {
     return disasm_dir + "/" + std::to_string(device_id) + "." + std::to_string(pid) + "." +
            std::to_string(kernel_id) + "." + ext;
-}
-
-// See the declaration.
-bool LoggerFactory::LinkFile(const std::string& existing, const std::string& path) {
-    std::error_code ec;
-    CXX_STD_FILESYSTEM_NAMESPACE::remove(path, ec);
-    CXX_STD_FILESYSTEM_NAMESPACE::create_hard_link(existing, path, ec);
-    return !ec;
 }
 
 // See the declaration for why this is shared and why there is no device id in it.
@@ -197,42 +180,6 @@ uint32_t LoggerFactory::GetFileNamePid(const std::string& path) {
     }
 
     return static_cast<uint32_t>(std::strtoul(path.substr(begin, end - begin).c_str(), nullptr, 10));
-}
-
-// See the declaration: the field before the one GetFileNamePid() reads.
-bool LoggerFactory::GetFileNameDeviceId(const std::string& path, int32_t& device_id) {
-    if (GetFileNamePid(path) == 0) {
-        return false;
-    }
-
-    // Everything before ".<pid>.txt", then the field after the type's '.' or '_'.
-    const std::string name = CXX_STD_FILESYSTEM_NAMESPACE::path(path).filename().string();
-    const size_t end = name.rfind('.', name.size() - sizeof(".txt"));
-    if (end == std::string::npos || end == 0) {
-        return false;
-    }
-    const size_t separator = name.find_last_of("._", end - 1);
-    if (separator == std::string::npos) {
-        return false;
-    }
-    const size_t begin = separator + 1;
-
-    // An optional minus sign, then digits only, as GetFileNamePid() requires of the pid.
-    size_t i = begin;
-    if (i < end && name[i] == '-') {
-        ++i;
-    }
-    if (i == end) {
-        return false;
-    }
-    for (; i < end; ++i) {
-        if (name[i] < '0' || name[i] > '9') {
-            return false;
-        }
-    }
-
-    device_id = static_cast<int32_t>(std::strtol(name.substr(begin, end - begin).c_str(), nullptr, 10));
-    return true;
 }
 
 // LoggerFactory singleton implementation
@@ -531,12 +478,7 @@ std::vector<std::string> LegacyLoggerFactory::SearchFilesByType(LoggerType type,
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            const std::string name = e.path().filename().string();
-            // The device id compared whole: a prefix match would give device 1 the files
-            // of devices 10-19 too.
-            int32_t file_device_id = 0;
-            if (name.find(prefix) == 0 && GetFileNameDeviceId(name, file_device_id) &&
-                (device_id == kAnyDevice || file_device_id == device_id)) {
+            if (e.path().filename().string().find(prefix + std::to_string(device_id)) == 0) {
                 result.push_back(e.path().string());
             }
         }
@@ -738,12 +680,7 @@ std::vector<std::string> ResultDirLoggerFactory::SearchFilesByType(LoggerType ty
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            const std::string name = e.path().filename().string();
-            // The device id compared whole: a prefix match would give device 1 the files
-            // of devices 10-19 too.
-            int32_t file_device_id = 0;
-            if (name.find(prefix) == 0 && GetFileNameDeviceId(name, file_device_id) &&
-                (device_id == kAnyDevice || file_device_id == device_id)) {
+            if (e.path().filename().string().find(prefix + std::to_string(device_id)) == 0) {
                 result.push_back(e.path().string());
             }
         }
@@ -785,14 +722,12 @@ void LoggerFactory::ReopenAfterFork() {
     for (const auto& entry : loggers_) {
         const LoggerType type = std::get<0>(entry.first);
         switch (type) {
-            // Left to the parent, which finalizes them (see CloseTraceLoggers()).
-            // .kprops and .ktime are not among them: they are per process, read with
-            // the module binaries the child names by its own pid, so the child must
-            // not write into the parent's, where the two streams would also splice.
             case LOGGER_TYPE_METRICS_SAMPLING:
             case LOGGER_TYPE_METRICS_SAMPLING_TEMP:
             case LOGGER_TYPE_METRICS_QUERY:
             case LOGGER_TYPE_METRICS_QUERY_TEMP:
+            case LOGGER_TYPE_KPROPS:
+            case LOGGER_TYPE_KTIME:
                 continue;
             default:
                 if (entry.second) {

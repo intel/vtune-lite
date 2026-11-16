@@ -5,7 +5,7 @@
 // =============================================================
 //
 // Fuzzes the kernel properties (.kprops) and kernel times (.ktime) readers,
-// ReadKernelPropsRecord() (kernel_asm_writer.h) and ReadKernelTimeRecord(), as
+// ze_metrics.h ReadKernelPropsRecord() and ReadKernelTimeRecord(), as
 // ze_metrics.h ReadModuleAndKernelProps() and ComputeTimedMetrics() call them.
 
 #include <cstddef>

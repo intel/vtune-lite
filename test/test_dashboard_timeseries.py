@@ -6,8 +6,8 @@ from pathlib import Path
 import pandas as pd
 from bokeh.models import Button, Div, FileInput, Line, TextInput, VBar
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from vtune_lite_tools import perfdashboard as app
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "metrics"))
+import perfdashboard as app
 
 
 class TimeseriesTest(unittest.TestCase):

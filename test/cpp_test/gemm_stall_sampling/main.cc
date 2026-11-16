@@ -18,7 +18,6 @@
 //   2  one module, 6 kernels in the binary, 6 created, 6 launched
 //   3  three modules, 9 kernels total,      9 created, 9 launched
 //   4  one module, 6 kernels in the binary, 3 created, 2 launched
-//   5  one module, 3 kernels sharing one non-inlined function, 3 created, 3 launched
 //
 // Scenario 4 is the interesting one for attribution: it keeps three populations
 // deliberately different in size - kernels present in the module binary (6),
@@ -33,11 +32,6 @@
 // kernel has - a body interleaved with rows from the headers it calls into - and
 // it is what catches a tool that hands every kernel of a module the same source
 // lines: the mistake is invisible when each kernel's line table names one file.
-//
-// Scenario 5 reproduces shared functions being dropped: its three kernels call one
-// function that is not inlined, so the function's code lives outside every kernel, in
-// the module's Intel_Symbol_Table_Void_Program section (see kSharedModule). Stall
-// samples there are expected to be reported, not discarded.
 
 #include <math.h>
 #include <string.h>
@@ -63,39 +57,6 @@
 static const char* kSingleModule = "gemm_single.spv";
 static const char* kMultiModule = "gemm_multi.spv";
 static const char* kAuxModule = "gemm_aux.spv";
-
-// Scenario 5's module: GEMM_Shared1/2/3 calling four shared helpers (the call graph is
-// in gemm_shared.cl), one of which calls another and one of which no kernel calls.
-// gemm_shared_dot() does the whole inner loop, so nearly every stall sample lands in a
-// helper rather than in a kernel.
-//
-// A .spv cannot carry comments, so this is how gemm_shared.spv was generated (ocloc
-// 26.22.38646.6, IGC libigc.so.2.36.3), from gemm_shared.cl beside this file. The
-// source is checked in, unlike the other modules', because the stall report's Source
-// column names it. Run in this directory, so the debug info names the checked-in file:
-//
-//   ocloc compile -file gemm_shared.cl -spv_only -options "-g -cl-std=CL2.0" -output gemm_shared -output_no_suffix
-//
-// noinline alone is not enough: IGC still gives each kernel its own copy of the
-// helpers. What moves them into Intel_Symbol_Table_Void_Program is building the
-// module as a library, so kSharedModuleBuildFlags passes -library-compilation to
-// zeModuleCreate. To check the result offline (0xe20b is the device id, here a BMG):
-//
-//   ocloc compile -spirv_input -file gemm_shared.spv -device 0xe20b -options "-library-compilation" -output lib -output_no_suffix
-//   readelf -SW lib.bin   # lists .text.Intel_Symbol_Table_Void_Program
-//   readelf -sW lib.bin   # the four gemm_shared_*: GLOBAL FUNC in that section
-//   readelf -rW lib.bin   # .rel.text.<kernel>: types 2/3 (R_ZE_SYM_ADDR_32[_HI])
-//                         # against each direct callee; the void program's own
-//                         # .rel.text: gemm_shared_scale, from gemm_shared_scale_twice
-//
-// Without -library-compilation, readelf lists only the three .text.GEMM_Shared*
-// sections.
-static const char* kSharedModule = "gemm_shared.spv";
-static const char* kSharedModuleBuildFlags = "-library-compilation";
-
-// The pseudo-kernel holding a module's non-inlined shared functions (NEO:
-// Zebin::Elf::SectionNames::externalFunctions).
-static const char* kSharedFunctionsKernel = "Intel_Symbol_Table_Void_Program";
 
 // How a kernel is launched and what it should produce. Kept as data so adding a
 // kernel does not mean adding another branch to the launch path.
@@ -125,10 +86,6 @@ static const KernelSpec kGemmExtra = {"GEMM_Extra", 5.0f, false, false};
 // comes from GEMM_HELPER_SCALE in gemm_helper.h, so a wrong result here also means
 // the call was not made.
 static const KernelSpec kGemmCall = {"GEMM_Call", 7.0f, false, false};
-// Scenario 5: all three call gemm_shared_dot(), which lives outside them.
-static const KernelSpec kGemmShared1 = {"GEMM_Shared1", 1.0f, false, false};
-static const KernelSpec kGemmShared2 = {"GEMM_Shared2", 2.0f, false, false};
-static const KernelSpec kGemmShared3 = {"GEMM_Shared3", 3.0f, false, false};
 
 // A kernel that has been created and is ready to launch.
 struct LiveKernel {
@@ -156,11 +113,10 @@ static float Check(const std::vector<float>& a, float value) {
   return eps / a.size();
 }
 
-// Load a .spv next to the executable and create a module from it, with build_flags
-// (may be nullptr). Returns nullptr (after printing why) if the file is missing or the
-// driver rejects it.
+// Load a .spv next to the executable and create a module from it. Returns
+// nullptr (after printing why) if the file is missing or the driver rejects it.
 static ze_module_handle_t CreateModule(ze_context_handle_t context, ze_device_handle_t device,
-                                       const char* module_name, const char* build_flags) {
+                                       const char* module_name) {
   std::vector<uint8_t> binary = utils::LoadBinaryFile(utils::GetExecutablePath() + module_name);
   if (binary.size() == 0) {
     std::cout << "[ERROR] Unable to find module " << module_name
@@ -174,7 +130,7 @@ static ze_module_handle_t CreateModule(ze_context_handle_t context, ze_device_ha
                                  ZE_MODULE_FORMAT_IL_SPIRV,
                                  static_cast<uint32_t>(binary.size()),
                                  binary.data(),
-                                 build_flags,
+                                 nullptr,
                                  nullptr};
   ze_module_handle_t module = nullptr;
   ze_module_build_log_handle_t build_log = nullptr;
@@ -198,33 +154,6 @@ static ze_module_handle_t CreateModule(ze_context_handle_t context, ze_device_ha
     zeModuleBuildLogDestroy(build_log);
   }
   return module;
-}
-
-// Whether the module's binary holds a kSharedFunctionsKernel, i.e. whether the compiler
-// really moved a shared function out of the kernels. The driver lists it among the
-// module's kernel names. Scenario 5 reproduces nothing without it, so its absence is
-// an error rather than a quietly passing run.
-static bool HasSharedFunctionsKernel(ze_module_handle_t module, const char* module_name) {
-  uint32_t count = 0;
-  if (zeModuleGetKernelNames(module, &count, nullptr) != ZE_RESULT_SUCCESS) {
-    std::cout << "[ERROR] zeModuleGetKernelNames failed for " << module_name << std::endl;
-    return false;
-  }
-  std::vector<const char*> names(count, nullptr);
-  if (count > 0 &&
-      zeModuleGetKernelNames(module, &count, names.data()) != ZE_RESULT_SUCCESS) {
-    std::cout << "[ERROR] zeModuleGetKernelNames failed for " << module_name << std::endl;
-    return false;
-  }
-  for (uint32_t i = 0; i < count; ++i) {
-    if (names[i] != nullptr && strcmp(names[i], kSharedFunctionsKernel) == 0) {
-      return true;
-    }
-  }
-  std::cout << "[ERROR] " << module_name << " has no " << kSharedFunctionsKernel
-            << ": the compiler inlined or duplicated the shared function, so this scenario"
-               " cannot reproduce dropped shared-function samples" << std::endl;
-  return false;
 }
 
 // Create one kernel from an already-created module.
@@ -403,10 +332,6 @@ struct ScenarioPlan {
     std::vector<const KernelSpec*> create;
     // Kernels created but intentionally not launched.
     std::vector<const KernelSpec*> skip_launch;
-    // Passed to zeModuleCreate; nullptr for none.
-    const char* build_flags = nullptr;
-    // The module must hold a kSharedFunctionsKernel (see HasSharedFunctionsKernel).
-    bool needs_shared_functions = false;
   };
   std::vector<ModulePlan> modules;
 };
@@ -438,25 +363,14 @@ static ScenarioPlan GetScenarioPlan(int scenario) {
       // never created; GEMM_Tiled is created but never launched.
       return {"1 module, 6 kernels in binary, 3 created, 2 launched",
               {{kMultiModule, {&kGemm, &kGemmScaled, &kGemmTiled}, {&kGemmTiled}}}};
-    case 5:
-      // Three kernels calling one function that is in none of them, but in the
-      // module's Intel_Symbol_Table_Void_Program. Its samples must be reported too.
-      return {"1 module, 3 kernels sharing 1 non-inlined function, 3 created, 3 launched",
-              {{kSharedModule,
-                {&kGemmShared1, &kGemmShared2, &kGemmShared3},
-                {},
-                kSharedModuleBuildFlags,
-                true}}};
     default:
       return {nullptr, {}};
   }
 }
 
-static const int kNumScenarios = 5;
-
 static void PrintScenarios() {
   std::cout << "Scenarios:" << std::endl;
-  for (int i = 1; i <= kNumScenarios; ++i) {
+  for (int i = 1; i <= 4; ++i) {
     ScenarioPlan plan = GetScenarioPlan(i);
     std::cout << "  " << i << "  " << plan.description << std::endl;
   }
@@ -501,13 +415,8 @@ static bool RunScenario(int scenario, ze_device_handle_t device, ze_driver_handl
   bool setup_ok = true;
   for (size_t m = 0; m < plan.modules.size() && setup_ok; ++m) {
     const ScenarioPlan::ModulePlan& mp = plan.modules[m];
-    ze_module_handle_t module = CreateModule(context, device, mp.module, mp.build_flags);
+    ze_module_handle_t module = CreateModule(context, device, mp.module);
     if (module == nullptr) {
-      setup_ok = false;
-      break;
-    }
-    if (mp.needs_shared_functions && !HasSharedFunctionsKernel(module, mp.module)) {
-      zeModuleDestroy(module);
       setup_ok = false;
       break;
     }
@@ -572,7 +481,7 @@ static bool RunScenario(int scenario, ze_device_handle_t device, ze_driver_handl
 
 static void PrintUsage() {
   std::cout << "Usage: gemm_stall_sampling [options]" << std::endl
-            << "  --scenario N     scenario to run, 1-5 (default 1)" << std::endl
+            << "  --scenario N     scenario to run, 1-4 (default 1)" << std::endl
             << "  --size N         matrix dimension, N x N (default 256)" << std::endl
             << "  --iterations N   repeats of the whole scenario (default 4)" << std::endl
             << "  --list           list the scenarios and exit" << std::endl
@@ -633,9 +542,8 @@ int main(int argc, char* argv[]) {
     }
   }
 
-  if (scenario < 1 || scenario > static_cast<unsigned>(kNumScenarios)) {
-    std::cout << "[ERROR] --scenario must be 1-" << kNumScenarios << ", got " << scenario
-              << std::endl;
+  if (scenario < 1 || scenario > 4) {
+    std::cout << "[ERROR] --scenario must be 1-4, got " << scenario << std::endl;
     PrintScenarios();
     return 1;
   }

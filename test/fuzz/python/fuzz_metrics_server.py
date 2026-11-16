@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================
 #
-# Fuzzes the two non-CSV inputs of scripts/vtune_lite_tools/perfmetrics.py:
+# Fuzzes the two non-CSV inputs of scripts/metrics/analyzeperfmetrics.py:
 #   - a request to the localhost metrics server (PerfMetricsHTTPServer do_GET),
 #     ParseMetricsRequest(); the ids of an accepted request must convert with
 #     int(), and its instance with float(), as do_GET and the analyzers do
@@ -22,9 +22,9 @@ import matplotlib.pyplot  # noqa: F401  (pre-imported so only vtune-lite code is
 import pandas  # noqa: F401
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: F401
 
-fuzz_common.add_script_dir()
+fuzz_common.add_script_dir("metrics")
 with fuzz_common.instrument():
-    from vtune_lite_tools import perfmetrics as apm
+    import analyzeperfmetrics as apm
 
 
 def TestOneInput(data):

@@ -13,11 +13,9 @@
 #include <level_zero/ze_api.h>
 #include <level_zero/zet_api.h>
 #include <level_zero/layers/zel_tracing_api.h>
-#include <level_zero/zet_intel_gpu_metric.h>
 #include "ze_loader.h"
 
 #include <algorithm>
-#include <sstream>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -38,7 +36,6 @@
 #include "utils/vtune_lite_assert.h"
 #include "logger_factory.h"
 #include "unicontrol.h"
-#include "kernel_asm_writer.h"
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
@@ -250,8 +247,6 @@ struct ZeDeviceDescriptor {
   std::string metric_file_name_;
   std::ofstream metric_file_stream_;
   bool stall_sampling_;
-  uint32_t stall_sampling_ip_shift;
-  uint64_t stall_sampling_ip_mask;
 };
 
 // ---------------------------------------------------------------------------
@@ -367,6 +362,49 @@ inline SegmentStatus ReadMetricSegment(std::istream& in, uint8_t* buffer, uint64
     return SegmentStatus::kInvalid;
   }
   return SegmentStatus::kOk;
+}
+
+// ---------------------------------------------------------------------------
+// Kernel properties (.kprops): one field per line, quoted name, base address,
+// kernel command id, module id
+// ---------------------------------------------------------------------------
+
+// One record of a kernel properties file (.kprops), one field per line, as the
+// Level Zero and OpenCL collectors write them for the metric profiler:
+//   name_       the kernel name, without the quotes it is written with
+//   base_addr_  the kernel's GPU base address
+//   kernel_id_  the kernel command id
+//   module_id_  the module the kernel belongs to (0: no binary available)
+struct KernelPropsRecord {
+  std::string name_;
+  uint64_t base_addr_ = 0;
+  uint64_t kernel_id_ = 0;
+  uint32_t module_id_ = 0;
+};
+
+// Reads the next record of a .kprops file into record.
+//   in      the .kprops file
+//   record  receives the record
+// Returns true for a complete record of four lines; false at the end of the file or
+// on a truncated last record (an abnormal exit of the application), which is
+// dropped while the records before it are kept. Numbers that do not parse read as
+// 0 (strtoull), as the collectors only ever write numbers there.
+inline bool ReadKernelPropsRecord(std::istream& in, KernelPropsRecord& record) {
+  std::string field[4];
+  for (std::string& line : field) {
+    if (!std::getline(in, line)) {
+      return false;
+    }
+  }
+  record.name_ = field[0];
+  if (record.name_.size() >= 2 && record.name_.front() == '"' && record.name_.back() == '"') {
+    record.name_ = record.name_.substr(1, record.name_.size() - 2);
+  }
+  // strtoull: an address needs 64 bits, and long is 32-bit on Windows.
+  record.base_addr_ = std::strtoull(field[1].c_str(), nullptr, 0);
+  record.kernel_id_ = std::strtoull(field[2].c_str(), nullptr, 0);
+  record.module_id_ = static_cast<uint32_t>(std::strtoul(field[3].c_str(), nullptr, 0));
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -549,8 +587,6 @@ class ZeMetricProfiler {
       std::cerr << "[ERROR] Could not open the metric data file" << std::endl;
       return;
     }
-    std::cerr << "[INFO] Post-processing metric data is in progress. "
-              << "This may take a while, please do not interrupt." << std::endl;
     int did = -1;
     zet_metric_group_handle_t group = nullptr;
     std::vector<std::string> metric_names;
@@ -654,9 +690,8 @@ class ZeMetricProfiler {
         std::cerr << "[WARNING] Not able to calculate metrics" << std::endl;
       }
     }
-    std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
 
-    if (!metrics_logger->GetLogFileName().empty()) {
+    if (logger_factory->IsLegacy() && !metrics_logger->GetLogFileName().empty()) {
       std::cerr << "[INFO] Kernel metrics are stored in " << metrics_logger->GetLogFileName() << std::endl;
     }
   }
@@ -674,48 +709,6 @@ class ZeMetricProfiler {
     GetZeDevicesStringToSet(devices_to_sample_, devices_to_sample);
 
     EnumerateDevices(app_pid, dir);
-  }
-
-  void GetStallSamplingIPMask(ze_driver_handle_t driver, zet_metric_group_handle_t group, uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
-    if (vendorId != 0x8086) {
-      mask = UINT64_MAX;
-      shift = 0;
-      return;
-    }
-
-    //
-    // If level-zero driver supports zetIntelMetricTypeIpBitsExp, use it to get the IP mask and shift for stall sampling.
-    //
-    decltype(&zetIntelMetricTypeIpBitsExp) p_zetIntelMetricTypeIpBitsExp;
-    if (ZE_FUNC(zeDriverGetExtensionFunctionAddress)(driver, "zetIntelMetricTypeIpBitsExp", (void **)&p_zetIntelMetricTypeIpBitsExp) == ZE_RESULT_SUCCESS && p_zetIntelMetricTypeIpBitsExp != nullptr) {
-      uint32_t numAPIs = 0;
-      ze_result_t status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, nullptr);
-      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
-
-      std::vector<zet_intel_metric_type_ip_bits_exp_t> bits(numAPIs);
-      status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, bits.data());
-      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
-
-      for (uint32_t i = 0; i < numAPIs; i++) {
-        if (!strcmp(bits[i].calculationApiName, "zetMetricGroupCalculateMultipleMetricValuesExp")) {
-          mask = (bits[i].ipValidBits >= 64) ? UINT64_MAX : ((uint64_t(1) << bits[i].ipValidBits) - 1);
-          shift = bits[i].ipShiftLeftBitCount;
-          return;
-        }
-      }
-    }
-
-    shift = 3;
-
-    if (ipVersion >= 0x8c2c000) {
-      mask = UINT64_MAX;
-    }
-    else if (ipVersion >= 0x8c28000) {
-      mask = (uint64_t(1) << 48) - 1;
-    }
-    else {
-        mask = UINT32_MAX;
-    }
   }
 
   void EnumerateDevices(uint32_t app_pid, char *dir) {
@@ -763,8 +756,7 @@ class ZeMetricProfiler {
         desc->subdevice_id_ = -1;     // not a subdevice
         desc->num_sub_devices_ = sub_devices.size();
 
-        ze_device_ip_version_ext_t ip_version{ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT, nullptr};
-        ze_device_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2, &ip_version};
+        ze_device_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2, };
         ze_result_t status = ZE_FUNC(zeDeviceGetProperties)(device, &props);
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
         VTUNE_LITE_ASSERT(props.timerResolution != 0);
@@ -790,12 +782,6 @@ class ZeMetricProfiler {
           delete desc->metricsManager_;
           delete desc;
           continue;
-        }
-
-        if (stall_sampling) {
-          GetStallSamplingIPMask(driver, group, props.vendorId, ip_version.ipVersion,
-			         desc->stall_sampling_ip_mask,
-			         desc->stall_sampling_ip_shift);
         }
 
         zet_metric_group_properties_t metric_group_prop;
@@ -845,8 +831,6 @@ class ZeMetricProfiler {
           UniMemory::ExitIfOutOfMemory((void *)(sub_desc));
 
           sub_desc->stall_sampling_ = stall_sampling;
-          sub_desc->stall_sampling_ip_mask = desc->stall_sampling_ip_mask;
-          sub_desc->stall_sampling_ip_shift = desc->stall_sampling_ip_shift;
 
           sub_desc->device_ = sub_devices[j];
           sub_desc->device_id_ = global_dev_cnt;           // subdevice
@@ -956,43 +940,81 @@ class ZeMetricProfiler {
     return (iv1.metric_start < iv2.metric_start);
   }
 
-  // KernelProps, ModuleProps, DeviceModuleProps and ReadKernelPropsRecord() are in
-  // kernel_asm_writer.h. Here kernels_ are keyed by base address, to find a sample's kernel.
+  // 0: mangled name, which names the kernel's ".text.<mangled name>" section
+  // 1: kernel command id
+  // 2: code size (extent) of the section, 0 until the section is found
+  // 3: assembly listing
+  // 4: source locations of the instructions
+  // 5: view of the kernel's bytes in ModuleProps::native_binary_
+  // 6: defs and uses read from the listing
+  // 7: IGA refused to disassemble the kernel, so it is not retried
+  // 2 and 5 are filled when the search first reaches the kernel, 3, 4 and 6 when a sample
+  // is first attributed to it.
+  using KernelProps = std::tuple<std::string, uint64_t, uint64_t, std::string,
+                                 std::vector<SourceLocation>, KernelBinaryView, DefsAndUses,
+                                 bool>;
+
+  // native_binary_ is read once, when a kernel of the module first needs it, and shared by
+  // all its kernels. native_binary_loaded_ records that it was read, since a missing binary
+  // also reads back empty.
+  struct ModuleProps {
+    bool native_binary_loaded_ = false;
+    std::vector<uint8_t> native_binary_;
+    std::map<uint64_t, KernelProps> kernels_;
+  };
+
+  // One device's modules, keyed by (module id, pid): ids are only unique within a process,
+  // and the ranks of an MPI run share the data directory.
+  using DeviceModuleProps = std::map<std::pair<uint32_t, uint32_t>, ModuleProps>;
 
   // Reads every .kprops file of the device (one per traced process) into modules. A
   // duplicate base address within one (module, pid) keeps the first record.
+  //
+  // The collectors (ze_collector.h at zeKernelCreate, cl_collector.h) write one record per
+  // kernel to .kprops.<device_id>.<pid>.txt, and one binary per module. A record holds only
+  // what the application alone knows: mangled name, base address, command id and module
+  // id. Everything else is derived here from the module binary. The files are
+  // intermediates under VTUNE_LITE_DataDir, removed at exit, so they carry no version.
   DeviceModuleProps ReadModuleAndKernelProps(int32_t device_id) const {
     DeviceModuleProps props;
     // enumerate all kernel property files
     std::vector<std::string> props_file_paths = logger_factory_->SearchFilesByType(LOGGER_TYPE_KPROPS, device_id);
     for (const auto& props_file: props_file_paths) {
       // kernel properties file path: <data_dir>/.kprops.<device_id>.<pid>.txt
+      std::ifstream kpf = std::ifstream(props_file);
+      if (!kpf.is_open()) {
+        continue;
+      }
+
       // The pid of the process that wrote the file, from its name (logger_factory.h).
       const uint32_t pid = LoggerFactory::GetFileNamePid(props_file);
 
-      std::ifstream kpf(props_file);
+      // A truncated last record (abnormal exit) is dropped; the ones before it are kept.
       KernelPropsRecord record;
       while (ReadKernelPropsRecord(kpf, record)) {
+        std::string& kname = record.name_;
+        const uint64_t base_addr = record.base_addr_;
+        const uint64_t kernel_id = record.kernel_id_;
+        const uint32_t mod = record.module_id_;
+
         // Module 0 means the collector has no binary for the kernel (e.g. an OpenCL kernel,
         // or a module created before tracing started). No sample can be attributed to it,
         // so it is dropped.
-        if (record.module_id_ == 0) {
+        if (mod == 0) {
           std::cerr << "[ERROR] No module binary for kernel "
-                    << utils::Demangle(record.name_.c_str()) << " of process " << pid
+                    << utils::Demangle(kname.c_str()) << " of process " << pid
                     << ": its stall samples cannot be reported" << std::endl;
           continue;
         }
 
-        ModuleProps& module = props[{record.module_id_, pid}];
-        if (record.name_ == kSharedFunctionsKernelName && module.shared_functions_base_ == 0) {
-          module.shared_functions_base_ = record.base_addr_;
-        }
-
         // Everything but the name and id is filled in from the module binary during the
         // walk, for the kernels samples land in.
-        module.kernels_.insert(
-            {record.base_addr_, MakeKernelProps(std::move(record.name_), record.kernel_id_)});
+        props[{mod, pid}].kernels_.insert(
+            {base_addr, std::make_tuple(std::move(kname), kernel_id, uint64_t{0}, std::string(),
+                                        std::vector<SourceLocation>(), KernelBinaryView(),
+                                        DefsAndUses(), false)});
       }
+      kpf.close();
     }
 
     return props;
@@ -1002,156 +1024,25 @@ class ZeMetricProfiler {
   // entry. Empty if the file is missing or truncated (an abnormal exit).
   const std::vector<uint8_t>& GetModuleBinary(
       DeviceModuleProps::value_type& entry) const {
-    return ::GetModuleBinary(logger_factory_, data_dir_name_, entry);
-  }
-
-  // The module's shared functions, read from its binary on first use, or nullptr if it has
-  // none (or they cannot be read). Cheap after the first call.
-  const SharedFunctions* ModuleSharedFunctions(DeviceModuleProps::value_type& entry) const {
     ModuleProps& module = entry.second;
-    if (module.shared_functions_base_ == 0) {
-      return nullptr;
-    }
-    if (!module.shared_functions_loaded_) {
-      module.shared_functions_loaded_ = true;
-      const std::vector<uint8_t>& binary = GetModuleBinary(entry);
-      if (binary.empty() ||
-          ReadElf64Sections(binary.data(), binary.size(), module.sections_) != Elf64Status::kOk ||
-          !ReadSharedFunctions(module.sections_, module.shared_functions_)) {
-        module.sections_.clear();
-        module.shared_functions_ = SharedFunctions();
-      }
-    }
-    return module.shared_functions_.functions_.empty() ? nullptr : &module.shared_functions_;
-  }
-
-  // The module's shared functions as a kernel, or nullptr if it has none.
-  static KernelProps* SharedFunctionsKernel(ModuleProps& module) {
-    if (module.shared_functions_base_ == 0) {
-      return nullptr;
-    }
-    auto it = module.kernels_.find(module.shared_functions_base_);
-    return (it == module.kernels_.end()) ? nullptr : &it->second;
-  }
-
-  // Readies a kernel for its report rows and .asm file, once: its source locations, its
-  // disassembly and, if its module has shared functions, the ones it calls. A kernel IGA
-  // refuses is marked and not retried; it keeps its source locations, which need no
-  // disassembly. Also readies a kernel no sample reached (the shared functions shown in a
-  // caller's .asm), so its code is looked up here if the walk never did.
-  void PrepareKernel(DeviceModuleProps::value_type& entry, KernelProps& props) {
-    if (!std::get<3>(props).empty() || std::get<7>(props)) {
-      return;
-    }
-    const std::vector<uint8_t>& binary = GetModuleBinary(entry);
-    if (!std::get<2>(props) && !FindKernelBinary(binary, props)) {
-      std::get<7>(props) = true;
-      return;
+    if (module.native_binary_loaded_) {
+      return module.native_binary_;
     }
 
-    // Source locations, listing and defs (kernel_asm_writer.h); a kernel IGA refuses keeps
-    // its source locations, and its rows report source and counts only.
-    DisassembleKernel(binary, entry.first.second, props);
-
-    // The shared functions it calls: its relocations into the void program, then the
-    // calls among shared functions. Only for a module that has them. Needs no
-    // disassembly, so a kernel IGA refuses still lists them.
-    if (std::get<0>(props) != kSharedFunctionsKernelName) {
-      if (const SharedFunctions* shared = ModuleSharedFunctions(entry)) {
-        std::get<8>(props) =
-            FindSharedFunctionCalls(entry.second.sections_, std::get<0>(props), *shared);
-      }
-    }
-  }
-
-  // " [0x<start>-0x<end>)": where a shared function is in the void program.
-  static std::string FormatSharedRange(const SharedFunction& function) {
-    std::stringstream range;
-    range << " [0x" << std::hex << function.offset_ << "-0x"
-          << (function.offset_ + function.size_) << ")";
-    return range.str();
-  }
-
-  // The .asm sections of a kernel calling shared functions: a list of them after its
-  // header (one "//   <name> [0x<start>-0x<end>)" line each), and, after its own
-  // listing, each one's instructions, sliced out of the void program's listing. Both
-  // empty if it calls none.
-  void FormatSharedCalls(DeviceModuleProps::value_type& entry, const KernelProps& props,
-                         std::string& out_list, std::string& out_listings) {
-    out_list.clear();
-    out_listings.clear();
-    const std::vector<size_t>& callees = std::get<8>(props);
-    const SharedFunctions* shared = callees.empty() ? nullptr : ModuleSharedFunctions(entry);
-    KernelProps* void_program = SharedFunctionsKernel(entry.second);
-    if (shared == nullptr || void_program == nullptr) {
-      return;
-    }
-    // At most once per module, however many kernels call into it.
-    PrepareKernel(entry, *void_program);
-
-    out_list = "// Calls shared functions (" + std::string(kSharedFunctionsKernelName) +
-               ", kernel id " + std::to_string(std::get<1>(*void_program)) + "):\n";
-    for (const size_t index : callees) {
-      const SharedFunction& function = shared->functions_[index];
-      out_list += "//   " + function.name_ + FormatSharedRange(function) + "\n";
+    // Named as WriteOutModuleNativeBinary() (utils_ze.h) wrote it, with the traced
+    // process's pid.
+    const std::string path =
+        data_dir_name_ + "/" +
+        logger_factory_->GetModuleBinaryFileName(/* pid = */ entry.first.second,
+                                                 /* module_id = */ entry.first.first);
+    if (!ReadBackModuleNativeBinary(path, module.native_binary_)) {
+      // Discard a partial read.
+      module.native_binary_.clear();
     }
 
-    const DefsAndUses& defs = std::get<6>(*void_program);
-    const std::vector<SourceLocation>& locations = std::get<4>(*void_program);
-    for (const size_t index : callees) {
-      const SharedFunction& function = shared->functions_[index];
-      out_listings += "\n// Shared function " + utils::Demangle(function.name_.c_str()) +
-                      FormatSharedRange(function) + ", offsets in " +
-                      kSharedFunctionsKernelName + ":\n";
-      const auto end = defs.index_by_offset_.lower_bound(function.offset_ + function.size_);
-      bool any = false;
-      for (auto it = defs.index_by_offset_.lower_bound(function.offset_); it != end; ++it) {
-        const UsedBy& instruction = defs.instructions_[it->second];
-        out_listings += HexOffset(instruction.offset_) + "  " + instruction.text_;
-        const SourceLocation* location = FindSourceLocation(locations, instruction.offset_);
-        if (location != nullptr && !location->file_path_.empty() && location->line_ != 0) {
-          out_listings += "  // " + FormatSourceLocation(location);
-        }
-        out_listings += "\n";
-        any = true;
-      }
-      if (!any) {
-        out_listings += "// None (" + std::string(kSharedFunctionsKernelName) +
-                        " could not be disassembled)\n";
-      }
-    }
-  }
-
-  // The .asm section of the void program itself: each shared function with its range and
-  // the kernels found calling it, among those samples landed in. Empty for a kernel.
-  std::string FormatSharedFunctions(
-      DeviceModuleProps::value_type& entry, const KernelProps& props,
-      const std::vector<std::pair<DeviceModuleProps::iterator, KernelProps*>>& found) const {
-    if (std::get<0>(props) != kSharedFunctionsKernelName) {
-      return std::string();
-    }
-    const SharedFunctions* shared = ModuleSharedFunctions(entry);
-    if (shared == nullptr) {
-      return std::string();
-    }
-    std::vector<std::string> callers(shared->functions_.size());
-    for (const auto& [module, kernel] : found) {
-      if (&*module != &entry) {
-        continue;
-      }
-      for (const size_t index : std::get<8>(*kernel)) {
-        callers[index] += (callers[index].empty() ? "" : ", ") +
-                          utils::Demangle(std::get<0>(*kernel).c_str()) + " (kernel id " +
-                          std::to_string(std::get<1>(*kernel)) + ")";
-      }
-    }
-    std::string text = "// Shared functions, by offset (callers among the sampled kernels):\n";
-    for (size_t i = 0; i < shared->functions_.size(); ++i) {
-      const SharedFunction& function = shared->functions_[i];
-      text += "//   " + function.name_ + FormatSharedRange(function) + " called by: " +
-              (callers[i].empty() ? std::string("no sampled kernel") : callers[i]) + "\n";
-    }
-    return text;
+    // Set even on failure, so a missing binary is not looked for again.
+    module.native_binary_loaded_ = true;
+    return module.native_binary_;
   }
 
   // A CSV string cell (RFC 4180): quoted, with embedded quotes doubled. Every string cell
@@ -1189,7 +1080,8 @@ class ZeMetricProfiler {
   std::string FormatDependencies(const DefsAndUses& defs,
                                  const std::vector<SourceLocation>& locations,
                                  const UsedBy* instruction) const {
-    if (instruction == nullptr) {
+    // NA too when the defs were not computed (--stall-without-def-info).
+    if (instruction == nullptr || !defs.with_defs_) {
       return "NA";
     }
 
@@ -1211,6 +1103,102 @@ class ZeMetricProfiler {
       }
     }
     return cell.empty() ? "NA" : cell;
+  }
+
+  // Writes <device>.<pid>.<kernel id>.asm to disasm_dir: the IGA listing, the source
+  // locations and the defs of one disassembled kernel. A plain stream, since a per-kernel
+  // file does not fit a UniLogger's (type, device) naming.
+  bool WriteOutKernelAssembly(const std::string& disasm_dir, int32_t device_id, uint32_t pid,
+                              uint64_t kernel_id, const std::string& kname,
+                              const std::string& disassembly,
+                              const std::vector<SourceLocation>& locations,
+                              const KernelBinaryView& isa, const DefsAndUses& defs) const {
+    const std::string path =
+        logger_factory_->GetDisasmFileName(disasm_dir, device_id, pid, kernel_id, "asm");
+    std::ofstream file(path, std::ios::out | std::ios::trunc);
+    if (!file.is_open()) {
+      std::cerr << "[ERROR] Failed to open file for writing: " << path << std::endl;
+      return false;
+    }
+
+    file << "// Kernel: " << utils::Demangle(kname.c_str()) << "\n";
+    file << "// Mangled name: " << kname << "\n";
+    file << "// Device #" << device_id << ", pid " << pid << ", kernel id " << kernel_id
+         << "\n";
+    file << "// ISA: " << isa.size_ << " bytes of code in section " << isa.section_name_
+         << "\n\n";
+
+    // Empty when IGA refused the kernel, which it has already said.
+    file << "// Assembly\n";
+    if (disassembly.empty()) {
+      file << "// None\n";
+    } else {
+      file << disassembly;
+      if (disassembly.back() != '\n') {
+        file << "\n";
+      }
+    }
+
+    // By kernel offset, matching the report's Offset column. None without -g.
+    file << "\n// Source locations, by offset in the kernel:\n";
+    if (locations.empty()) {
+      file << "// None\n";
+    }
+    for (const SourceLocation& location : locations) {
+      // Line 0 (no statement) prints as NA; a column of 0 is omitted.
+      file << "// " << std::hex << location.range_offset_ << "-"
+           << (location.range_offset_ + location.range_size_) << std::dec << " "
+           << (location.file_path_.empty() ? "NA" : location.file_path_) << ":";
+      if (location.line_ == 0) {
+        file << "NA";
+      } else {
+        file << location.line_;
+      }
+      if (location.column_ != 0) {
+        file << ":" << location.column_;
+      }
+      if (!location.is_statement_) {
+        file << " [not a statement]";
+      }
+      file << "\n";
+    }
+
+    // "<offset> #<id> <- <offset> #<id>{<registers>}, ...": each instruction, then the
+    // producers of the values it reads. A live-in is "IN", a producer with no offset "NA".
+    // The listing's own def comments show the same; this is what the tool parsed.
+    file << "\n// Defs, by offset in the kernel:\n";
+    if (defs.Empty()) {
+      file << "// None\n";
+    } else if (!defs.with_defs_) {
+      file << "// Not computed: disabled with --stall-without-def-info\n";
+    } else {
+      for (const UsedBy& instruction : defs.instructions_) {
+        file << "// " << std::hex << instruction.offset_ << std::dec << " #" << instruction.id_;
+        const char* separator = " <- ";
+        for (const DefinedBy& def : instruction.defs_) {
+          file << separator;
+          separator = ", ";
+          if (def.live_in_) {
+            file << "IN";
+          } else if (def.offset_ == kNoInstructionOffset) {
+            file << "NA #" << def.id_;
+          } else {
+            file << std::hex << def.offset_ << std::dec << " #" << def.id_;
+          }
+          file << "{" << def.registers_ << "}";
+        }
+        file << "\n";
+      }
+    }
+
+    // Checked after close(), which flushes, so write errors such as a full disk show.
+    file.close();
+    if (!file.good()) {
+      std::cerr << "[ERROR] Error writing disassembly to: " << path << std::endl;
+      return false;
+    }
+
+    return true;
   }
 
   // The stall-sampling half of ComputeMetricsSampled: correlate one device's EU stall
@@ -1294,8 +1282,7 @@ class ZeMetricProfiler {
           uint32_t size = samples[i];
           for (uint32_t j = 0; j + metric_list.size() <= size; j += metric_list.size()) {
             uint64_t ip;
-            ip = (value[j + 0].value.ui64 << device->stall_sampling_ip_shift) &
-                 device->stall_sampling_ip_mask;
+            ip = (value[j + 0].value.ui64 << 3);
             if (ip == 0) {
               continue;
             }
@@ -1342,6 +1329,11 @@ class ZeMetricProfiler {
     // Fetched on the first .asm file, since fetching it creates the directory.
     std::string disasm_dir;
 
+    // IGA's dependency analysis, which fills the Dependency column, takes a long time for
+    // large and complex kernels, so --stall-without-def-info disables it. The rows then
+    // keep their Source and Instruction, with an NA Dependency.
+    const bool with_defs = utils::GetEnv("VTUNE_LITE_StallWithoutDefInfo") != "1";
+
     // The kernel the walk is on and its module. No kernel is current while current_props
     // is null; current_module and current_base are only valid otherwise. A base address
     // and a KernelProps pointer are kept instead of a map iterator so there is no
@@ -1352,9 +1344,6 @@ class ZeMetricProfiler {
 
     // The last source location found in the current kernel's locations, or null.
     const SourceLocation* current_source_location = nullptr;
-
-    // The kernels samples landed in, in the order found, for their .asm files.
-    std::vector<std::pair<DeviceModuleProps::iterator, KernelProps*>> found;
 
     for (auto [ip, stall] : eustalls) {
       // Samples come in ascending IP order, so most fall in the current kernel. Search only
@@ -1372,8 +1361,7 @@ class ZeMetricProfiler {
           // Highest base address first: within a module, kernels do not overlap, so the
           // nearest kernel at or below the IP is the only candidate.
           for (auto it = kernels.rbegin(); it != kernels.rend(); ++it) {
-            // mask the base address to only bits available in ip in metrics result
-            const uint64_t base_addr = (it->first &  device->stall_sampling_ip_mask);
+            const uint64_t base_addr = it->first;
             KernelProps& props = it->second;
 
             if (base_addr > ip) {
@@ -1384,7 +1372,12 @@ class ZeMetricProfiler {
             // there is no binary, no section or no code it stays 0, the kernel matches no
             // sample, and the lookup is repeated each time the search reaches it.
             if (!std::get<2>(props)) {
-              FindKernelBinary(GetModuleBinary(*mod), props);
+              const std::vector<uint8_t>& binary = GetModuleBinary(*mod);
+              if (!binary.empty() &&
+                  GetKernelBinary(binary.data(), binary.size(), std::get<0>(props),
+                                  std::get<5>(props))) {
+                std::get<2>(props) = std::get<5>(props).Size();
+              }
             }
 
             // Past this kernel's end: try the rest. An extent of 0 matches nothing, so a
@@ -1415,11 +1408,50 @@ class ZeMetricProfiler {
 
         KernelProps& props = *current_props;
 
-        // First time this kernel is found: ready it, and note it for its .asm file,
-        // written after the walk, once every kernel calling a shared function is known.
+        // First time this kernel is found: resolve its source and disassemble it, unless
+        // IGA already refused.
         if (std::get<3>(props).empty() && !std::get<7>(props)) {
-          PrepareKernel(*current_module, props);
-          found.push_back({current_module, &props});
+          // Source locations from the module's line information; none without -g. Needs
+          // no disassembly, so a kernel IGA refuses still has them.
+          const std::vector<uint8_t>& binary = GetModuleBinary(*current_module);
+          if (!ResolveAllKernelInstructions(binary.data(), binary.size(),
+                                            std::get<0>(props), std::get<4>(props))) {
+            std::get<4>(props).clear();
+          }
+
+          // Post-processing can take long on a large kernel; name the one in progress so
+          // the run does not look hung.
+          const std::string kname = utils::Demangle(std::get<0>(props).c_str());
+          std::cerr << "[INFO] Disassembling kernel " << kname << " of process "
+                    << current_module->first.second
+                    << (with_defs ? " with dependency info (skip it with "
+                                    "--stall-without-def-info)"
+                                  : " without dependency info")
+                    << std::endl;
+
+          // Without register-level deps; see DisassembleKernelInstructions() for costs.
+          if (DisassembleKernelInstructions(std::get<5>(props), std::get<3>(props),
+                                            /* with_deps = */ false, with_defs)) {
+            // Parse the listing (and its defs, if any) into records looked up by offset.
+            ConstructDefsAndUses(std::get<3>(props), std::get<6>(props));
+          } else {
+            // Drop any partial listing and mark the kernel so it is not retried. Its rows
+            // report source and counts only.
+            std::get<3>(props).clear();
+            std::get<7>(props) = true;
+            std::cerr << "[ERROR] Unable to disassemble kernel " << kname << " of process "
+                      << current_module->first.second << std::endl;
+          }
+
+          // Write the kernel's .asm file, creating the directory on the first one.
+          if (disasm_dir.empty()) {
+            disasm_dir = logger_factory_->GetDisasmDirPath();
+          }
+          WriteOutKernelAssembly(disasm_dir, device->device_id_,
+                                 current_module->first.second,
+                                 std::get<1>(props), std::get<0>(props),
+                                 std::get<3>(props), std::get<4>(props),
+                                 std::get<5>(props), std::get<6>(props));
         }
 
         // Open a self-contained section for the new kernel: its demangled name, pid and
@@ -1464,25 +1496,6 @@ class ZeMetricProfiler {
       metric_logger->Log(row);
     }
 
-    // One .asm file per kernel samples landed in, the directory created on the first.
-    if (!found.empty()) {
-      disasm_dir = logger_factory_->GetDisasmDirPath();
-    }
-    for (const auto& [module, kernel] : found) {
-      std::string prologue;
-      std::string epilogue;
-      FormatSharedCalls(*module, *kernel, prologue, epilogue);
-      if (prologue.empty()) {
-        prologue = FormatSharedFunctions(*module, *kernel, found);
-      }
-      // And its binary beside it, for a viewer to read the debug information from.
-      if (WriteOutKernelAssembly(logger_factory_, disasm_dir, device->device_id_,
-                                 module->first.second, *kernel, prologue, epilogue)) {
-        WriteOutKernelBinary(logger_factory_, disasm_dir, device->device_id_,
-                             module->first.second, std::get<1>(*kernel), module->second);
-      }
-    }
-
     return true;
   }
 
@@ -1521,16 +1534,15 @@ class ZeMetricProfiler {
         uint64_t elapsed;
 
         kstart = info.metric_start & device->device_timer_mask_;
-        kend = info.metric_end & device->device_timer_mask_;
-
-        if (device->device_timer_mask_ == std::numeric_limits<uint64_t>::max() || kstart < kend) {
-          elapsed = static_cast<double>(kend - kstart) * device_ns_per_cycle;
-        } else { // Timer Overflow
-          elapsed = static_cast<double>(device->device_timer_mask_ - kstart + 1 + kend) * device_ns_per_cycle;
-        }
-
         kstart = static_cast<double>(kstart) * device_ns_per_cycle;
-        kend = kstart + elapsed;
+
+        kend = info.metric_end & device->device_timer_mask_;
+        kend = static_cast<double>(kend) * device_ns_per_cycle;
+
+        while (kend <= kstart) {
+          kend += static_cast<double>(device->device_timer_mask_ + 1UL) * device_ns_per_cycle;
+        }
+        elapsed = kend - kstart;
 
         info.metric_start = info.metric_start & device->metric_timer_mask_;
         info.metric_start = static_cast<double>(info.metric_start) * metric_ns_per_cycle;
@@ -1730,12 +1742,6 @@ class ZeMetricProfiler {
     UniMemory::ExitIfOutOfMemory((void *)raw_metrics);
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
-    // A --result-dir run has a file per device, a legacy run one for all of them.
-    std::set<std::string> metric_files;
-
-    // Post-processing can take long on large workloads; say so once, for all devices.
-    std::cerr << "[INFO] Post-processing metric data is in progress. "
-              << "This may take a while, please do not interrupt." << std::endl;
 
     for (auto [handle, device] : device_descriptors_) {
       if (device->parent_device_ != nullptr) {
@@ -1754,14 +1760,10 @@ class ZeMetricProfiler {
         ComputeTimedMetrics(device, metric_logger, raw_metrics);
       }
       metric_logger->Flush();
-      if (metric_logger->IsLogToFile() && !metric_logger->IsEmpty()) {
-        metric_files.insert(metric_logger->GetLogFileName());
-      }
     }
     free (raw_metrics);
-    std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
-    for (const auto& file : metric_files) {
-      std::cerr << "[INFO] Device metrics are stored in " << file << std::endl;
+    if (logger_factory_->IsLegacy() && metric_logger && !metric_logger->GetLogFileName().empty()) {
+      std::cerr << "[INFO] Device metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
     }
   }
 

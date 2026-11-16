@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================
 #
-# Fuzzes scripts/vtune_lite_tools/summary/summary.py read_summary_tar(): tarfile.open on an
+# Fuzzes scripts/summary/summary.py read_summary_tar(): tarfile.open on an
 # untrusted archive, and the timing-summary parser run over every member. Half
 # of the inputs are used as the archive itself; the other half become the
 # contents of the members of a well-formed archive, so the summary parser is
@@ -19,9 +19,9 @@ import lzma
 import atheris
 import fuzz_common
 
-fuzz_common.add_script_dir()
+fuzz_common.add_script_dir("summary")
 with fuzz_common.instrument():
-    from vtune_lite_tools.summary import summary
+    import summary
 
 EXPECTED = (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, OSError, lzma.LZMAError,
             UnicodeDecodeError)

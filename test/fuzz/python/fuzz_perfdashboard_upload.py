@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================
 #
-# Fuzzes the CSV upload of the counter dashboard, scripts/vtune_lite_tools/perfdashboard.py
+# Fuzzes the CSV upload of the counter dashboard, scripts/metrics/perfdashboard.py
 # upload_csv_input1(): the browser sends the file base64-encoded and the Bokeh
 # callback reads it (read_metrics), maps its counter columns and indexes its kernel
 # instances. An exception escaping the callback leaves the dashboard half-updated.
@@ -22,9 +22,9 @@ import bokeh.plotting  # noqa: F401  (pre-imported so only vtune-lite code is in
 import bokeh.models  # noqa: F401
 import bokeh.layouts  # noqa: F401
 
-fuzz_common.add_script_dir()
+fuzz_common.add_script_dir("metrics")
 with fuzz_common.instrument():
-    from vtune_lite_tools import perfdashboard as pd_app
+    import perfdashboard as pd_app
 
 
 def TestOneInput(data):

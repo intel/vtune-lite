@@ -97,7 +97,7 @@ static uint32_t mpi_rank = INIT_MPI_RANK_VAL(rank);
 
 static std::string pmi_hostname = GetHostName();
 
-// A kernel instance's metrics link, read by vtune-lite-perfmetrics (scripts/vtune_lite_tools). Ids only, no kernel name:
+// A kernel instance's metrics link, read by scripts/metrics. Ids only, no kernel name:
 // a name is long and several kernels can share one (Triton autotune), while
 // pid + kernel id is unique. Same local host, so plain http.
 static std::string MetricsLink(uint32_t device_id, uint32_t pid, uint64_t kernel_id, uint64_t instance_id) {
@@ -987,7 +987,9 @@ class TraceBuffer {
         for (int i = 0; i < num_device_timestamps_cahced_; i++) {
           ts.insert({0, i});
         }
-        it = recent_device_timestamps_.insert({{device, engine_ordinal, engine_index}, std::move(rdt)}).first;
+        recent_device_timestamps_.insert({{device, engine_ordinal, engine_index}, std::move(rdt)});
+
+        it = recent_device_timestamps_.find({device, engine_ordinal, engine_index});
       }
 
       return it->second;
@@ -1494,7 +1496,9 @@ class ClTraceBuffer {
         for (int i = 0; i < num_device_timestamps_cahced_; i++) {
           ts.insert({0, i});
         }
-        it = recent_device_timestamps_.insert({{device, queue}, std::move(rdt)}).first;
+        recent_device_timestamps_.insert({{device, queue}, std::move(rdt)});
+
+        it = recent_device_timestamps_.find({device, queue});
       }
 
       return it->second;

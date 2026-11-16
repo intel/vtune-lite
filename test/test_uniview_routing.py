@@ -8,8 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from vtune_lite_tools import perfmetrics
-from vtune_lite_tools import view as uniview
+import uniview
 
 
 class RoutingTest(unittest.TestCase):
@@ -23,7 +22,7 @@ class RoutingTest(unittest.TestCase):
             log.assert_called_once_with(404, '-')
 
     def test_dashboard_is_opt_in(self):
-        base = ["vtune-lite-view", "-t", "trace.json", "-m", "metrics.csv"]
+        base = ["uniview.py", "-t", "trace.json", "-m", "metrics.csv"]
         with patch.object(sys, "argv", base):
             self.assertFalse(uniview.ParseArguments().dashboard)
         with patch.object(sys, "argv", base + ["--dashboard"]):
@@ -39,10 +38,10 @@ class RoutingTest(unittest.TestCase):
         trace.write_text(json.dumps({"traceEvents": [{"args": {"metrics": link}}]}))
         metrics = root / "metrics.csv"
         metrics.write_text(metrics_header + "\nkernel,100,1\n")
-        argv = ["vtune-lite-view", "-t", str(trace), "-m", str(metrics)] + options
+        argv = ["uniview.py", "-t", str(trace), "-m", str(metrics)] + options
         with patch.object(sys, "argv", argv), patch.object(uniview, "LoadTrace"), patch.object(
-            perfmetrics, "require_dependencies"
-        ), patch.object(perfmetrics, "main") as run, patch.object(perfmetrics, "ParseArguments") as parse:
+            uniview.apm, "main"
+        ) as run, patch.object(uniview.apm, "ParseArguments") as parse:
             self.assertIsNone(uniview.main())
         run.assert_called_once_with(parse.return_value)
         return parse.call_args[0][0], str(metrics)

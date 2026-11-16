@@ -21,7 +21,7 @@ skips:
   # shipped and never run with -O, so the asserts are always active there.
   - B101
   # B404 / B603 / B607: subprocess. The test harness, the build scripts and
-  # the analysis scripts (roofline.py, vtune_lite_tools/perfmetrics.py, perfdashboard.py)
+  # the analysis scripts (roofline.py, analyzeperfmetrics.py, perfdashboard.py)
   # spawn processes by design. Arguments are always passed as lists, never a
   # shell string (B602 stays enabled). Executables are the build tree's own
   # binaries, tools from the oneAPI environment, or -- for roofline.py's
