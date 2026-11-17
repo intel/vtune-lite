@@ -15,6 +15,11 @@ logins refer to the development repository.
 
 | Merged | PR | Author | Security-relevant files | Coverage |
 | ------ | -- | ------ | ----------------------- | -------- |
+| 2026-11-15 | #41 [UNITRACEI-271] do not trace the collector's own API calls during FlushData() | @ylachman | `scripts/gen_tracing_callbacks.py`, `src/levelzero/ze_collector.h`, `src/opencl/cl_collector.h`, `src/unicontrol.h` | plan |
+| 2026-11-12 | #72 [UNITRACEI-283] Kernel disassembler: map the second Xe3p core family (0x2301) to IGA_XE3P_XPC | @bdotan1976 | `src/utils/kernel_disassembler.h` | **untraced** |
+| 2026-11-11 | #62 [UNITRACEI-258] Put --result-dir output of each compute node in a <hostname> subfolder | @ElroiIzaks | `.github/workflows/build_and_test.yml`, `src/utils/logger_factory.cc`, `src/utils/logger_factory.h`, `src/utils/utils_host.h` | **untraced** |
+| 2026-11-10 | #33 [UNITRACEI-277] Handle zeEventCounterBasedCreate | @gzadica1 | `scripts/gen_tracing_callbacks.py`, `src/levelzero/ze_collector.h` | **untraced** |
+| 2026-11-10 | #20 [UNITRACEI-0] vtune-lite test keeps asm output outside of test/output. | @Sarbojit2019 | `.github/workflows/build_and_test.yml`, `src/utils/logger_factory.cc`, `src/utils/logger_factory.h` | **untraced** |
 | 2026-11-09 | #61 [UNITRACEI-285] Fix the Coverity findings in the launcher and loggers | @bdotan1976 | `src/chromelogger.h`, `src/levelzero/ze_collector.h`, `src/tracer.h` | **untraced** |
 | 2026-11-08 | #45 [UNITRACEI-262] Spell the product name VTune Lite in prose | @bdotan1976 | `doc/secure_deployment.md`, `doc/vulnerability_handling.md` | none - product name capitalization in prose only |
 | 2026-11-08 | #44 [UNITRACEI-216] Add the publication year to the Intel copyright notices | @bdotan1976 | `.github/scripts/check_hardening.sh`, `.github/scripts/check_security_validation_plan.py`, `.github/scripts/security_validation_nightly.py`, `.github/scripts/submit_dependencies.py` (+51) | none - copyright year added to the notices, no code change |

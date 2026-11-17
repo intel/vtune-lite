@@ -1372,15 +1372,28 @@ class ZeCollector;
 // Global collector pointer for extension API wrappers
 static ZeCollector* s_global_ze_collector_ = nullptr;
 
-// Recursion guard for extension API wrappers.
-// Extension APIs are intercepted via zeDriverGetExtensionFunctionAddress and do
-// not go through the Level Zero tracing layer (zelTracer), so L0's built-in
-// ZE_HANDLE_TRACER_RECURSION guard (tracing_layer::tracingInProgress) does not
-// apply. This flag prevents zelTracer callbacks from re-entering when L0 APIs
-// are called from within extension API wrapper callbacks.
-// This could be replaced by ZE_HANDLE_TRACER_RECURSION if Level Zero exposes
-// access to tracing_layer::tracingInProgress via a public API.
+// Recursion guard. When set on a thread, every generated tracing callback
+// returns immediately, so L0 calls made by the collector itself are not traced.
+// Needed where L0's own ZE_HANDLE_TRACER_RECURSION does not apply: extension
+// API wrappers (they bypass the tracing layer) and FlushData() when it runs
+// outside any callback (session-stop watcher, __itt_detach(), teardown).
+// Could be replaced by ZE_HANDLE_TRACER_RECURSION if L0 exposes
+// tracing_layer::tracingInProgress publicly.
 static thread_local bool s_extension_api_tracing_in_progress_ = false;
+
+// Sets the guard for the enclosing scope and restores the previous value.
+class ZeScopedTracingReentrancyGuard {
+ public:
+  ZeScopedTracingReentrancyGuard() : saved_(s_extension_api_tracing_in_progress_) {
+    s_extension_api_tracing_in_progress_ = true;
+  }
+  ~ZeScopedTracingReentrancyGuard() { s_extension_api_tracing_in_progress_ = saved_; }
+  ZeScopedTracingReentrancyGuard(const ZeScopedTracingReentrancyGuard&) = delete;
+  ZeScopedTracingReentrancyGuard& operator=(const ZeScopedTracingReentrancyGuard&) = delete;
+
+ private:
+  bool saved_;
+};
 
 static void SetGlobalZeCollector(ZeCollector* collector) {
   if (collector != nullptr && s_global_ze_collector_ != nullptr) {
@@ -1512,6 +1525,10 @@ class ZeCollector {
   ZeCollector& operator=(const ZeCollector& that) = delete;
 
   void FlushData() {
+    // May run outside any tracing callback; a traced zeEventQueryStatus would
+    // re-lock global_device_submissions_mutex_ on this thread.
+    const ZeScopedTracingReentrancyGuard reentrancy_guard;
+
     ProcessAllCommandsSubmitted(nullptr);
 
     global_device_submissions_mutex_.lock();
@@ -2587,6 +2604,8 @@ class ZeCollector {
     std::shared_ptr<UniLogger> metric_logger = nullptr;
     std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
 
+    std::cerr << "[INFO] Post-processing metric data is in progress. "
+              << "This may take a while, please do not interrupt." << std::endl;
     while (1) {
       if (global_kernel_profiles_.empty()) {
         break;  // done
@@ -2710,6 +2729,7 @@ class ZeCollector {
         writer->Flush();
       }
     }
+    std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
 
     // In legacy mode all devices share the one metrics and the one kernel info file.
     if (logger_factory_->IsLegacy()) {
@@ -3132,22 +3152,26 @@ class ZeCollector {
     event_cache_.ReleaseEvent(desc.timestamp_event_to_signal_);
     desc.timestamp_event_to_signal_ = nullptr;
 
-    if (desc.pending_graph_capture_ != nullptr) {
+    {
+      // The graph capture state of a command list is read and written under graphs_mutex_
+      // everywhere else.
       const std::lock_guard<std::shared_mutex> graph_lock(graphs_mutex_);
-      auto* pending = desc.pending_graph_capture_;
-      for (auto& [handle, list] : command_lists_) {
-        if (list->graph_capture_target_ == pending) {
-          list->graph_capturing_ = false;
-          list->graph_capture_target_ = nullptr;
-          list->pending_graph_capture_ = nullptr;
+      if (desc.pending_graph_capture_ != nullptr) {
+        auto* pending = desc.pending_graph_capture_;
+        for (auto& [handle, list] : command_lists_) {
+          if (list->graph_capture_target_ == pending) {
+            list->graph_capturing_ = false;
+            list->graph_capture_target_ = nullptr;
+            list->pending_graph_capture_ = nullptr;
+          }
         }
+        ReleaseGraphResources(*pending);
+        delete pending;
+        desc.pending_graph_capture_ = nullptr;
       }
-      ReleaseGraphResources(*pending);
-      delete pending;
-      desc.pending_graph_capture_ = nullptr;
+      desc.graph_capturing_ = false;
+      desc.graph_capture_target_ = nullptr;
     }
-    desc.graph_capturing_ = false;
-    desc.graph_capture_target_ = nullptr;
     return true;
   }
 
@@ -6096,8 +6120,11 @@ typedef struct _zex_kernel_register_file_size_exp_t {
 
       // for stall sampling
       uint64_t base_addr = 0;
-      if (collector->options_.stall_sampling && (ZexKernelGetBaseAddress != nullptr) && (ZexKernelGetBaseAddress(kernel, &base_addr) == ZE_RESULT_SUCCESS)) {
-        base_addr &= 0xFFFFFFFF;
+      if (collector->options_.stall_sampling && (ZexKernelGetBaseAddress != nullptr)) {
+        if (ZexKernelGetBaseAddress(kernel, &base_addr) != ZE_RESULT_SUCCESS) {
+          // Should we warn here?
+          base_addr = 0;
+        }
       }
 
       desc.base_addr_ = base_addr;

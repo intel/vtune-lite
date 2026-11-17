@@ -8,6 +8,8 @@
 #include <iostream>
 #ifdef _WIN32
 #include <windows.h>
+#else /* _WIN32 */
+#include <unistd.h>
 #endif /* _WIN32 */
 
 using namespace sycl;
@@ -19,13 +21,26 @@ int main(int argc, char *argv[]) {
         session = session_env;
     }
 #ifndef _WIN32
+    // The launcher is found from the preloaded collector library: next to it in the
+    // build tree, or in ../bin when the installed layout (lib/ + bin/) is in use.
     auto preload_env = std::getenv("LD_PRELOAD");
     if (preload_env != nullptr) {
-        vtune_lite_path = preload_env;
-        auto pos = vtune_lite_path.find("libvtune_lite_tool");
+        std::string lib_path = preload_env;
+        auto pos = lib_path.find("libvtune_lite_tool");
         if (pos != std::string::npos) {
-            vtune_lite_path.replace(pos, sizeof("libvtune_lite_tool.so"), "vtune-lite"); 
             unsetenv("LD_PRELOAD");
+            auto dir_end = lib_path.find_last_of('/');
+            std::string lib_dir = dir_end == std::string::npos ? "." : lib_path.substr(0, dir_end);
+            for (const auto& candidate : {lib_dir + "/vtune-lite", lib_dir + "/../bin/vtune-lite"}) {
+                if (::access(candidate.c_str(), X_OK) == 0) {  // not sycl::access
+                    vtune_lite_path = candidate;
+                    break;
+                }
+            }
+            if (vtune_lite_path.empty()) {
+                std::cerr << "[ERROR] vtune-lite executable not found next to or in ../bin of "
+                          << lib_path << std::endl;
+            }
         }
     }
 #else /* _WIN32 */

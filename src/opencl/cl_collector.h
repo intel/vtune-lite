@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -384,6 +385,10 @@ class ClCollector {
   }
 
   void FlushData() {
+    // May run outside any tracing callback (session-stop watcher, __itt_detach(),
+    // teardown). ProcessKernelInstances() holds lock_ while calling clGetEventInfo;
+    // if that call were traced, the exit callback would relock lock_ on this thread.
+    const ClScopedTracingReentrancyGuard reentrancy_guard;
     ProcessKernelInstances();
     DumpKernelProfiles();
   }
@@ -840,8 +845,10 @@ class ClCollector {
               status = clGetDeviceInfo(subdev, CL_DEVICE_NAME, 0, NULL, &name_size);
               if (status == CL_SUCCESS) {
                 std::string str_dev_name(name_size+1, '\0');
-                status = clGetDeviceInfo(subdev, CL_DEVICE_NAME, name_size, (void*)str_dev_name.c_str(), NULL);
+                status = clGetDeviceInfo(subdev, CL_DEVICE_NAME, name_size, str_dev_name.data(), NULL);
                 if (status == CL_SUCCESS) {
+                  // drop trailing NULs so they don't end up in trace output
+                  str_dev_name.resize(std::strlen(str_dev_name.c_str()));
                   GetDevicesNameMap().insert({subdev, std::make_pair(device_id, std::move(str_dev_name))});
                 }
               }
@@ -859,8 +866,10 @@ class ClCollector {
         status = clGetDeviceInfo(dev, CL_DEVICE_NAME, 0, NULL, &name_size);
         if (status == CL_SUCCESS) {
           std::string str_dev_name(name_size+1, '\0');
-          status = clGetDeviceInfo(dev, CL_DEVICE_NAME, name_size, (void*)str_dev_name.c_str(), NULL);
+          status = clGetDeviceInfo(dev, CL_DEVICE_NAME, name_size, str_dev_name.data(), NULL);
           if (status == CL_SUCCESS) {
+            // drop trailing NULs so they don't end up in trace output
+            str_dev_name.resize(std::strlen(str_dev_name.c_str()));
             GetDevicesNameMap().insert({dev, std::make_pair(device_id, std::move(str_dev_name))});
           }
         }
@@ -2186,6 +2195,18 @@ class ClCollector {
   inline static thread_local int trace_nesting_level_ = -1; // in case an extension is called within an OCL call
   inline static thread_local uint64_t trace_start_time_[max_trace_nesting_level_] = {0}; // start time of traced API
   inline static thread_local bool trace_now_ = false; // prevent recursive tracing
+
+  // Sets trace_now_ for the enclosing scope and restores the previous value.
+  class ClScopedTracingReentrancyGuard {
+   public:
+    ClScopedTracingReentrancyGuard() : saved_(trace_now_) { trace_now_ = true; }
+    ~ClScopedTracingReentrancyGuard() { trace_now_ = saved_; }
+    ClScopedTracingReentrancyGuard(const ClScopedTracingReentrancyGuard&) = delete;
+    ClScopedTracingReentrancyGuard& operator=(const ClScopedTracingReentrancyGuard&) = delete;
+
+   private:
+    bool saved_;
+  };
 
   cl_device_id device_ = nullptr;
   LoggerFactory* logger_factory_ = nullptr;
