@@ -72,9 +72,9 @@ enum LoggerType {
 #ifdef _WIN32
 // The parent's view of a child's query metrics: the raw .q file and the two reports.
 struct RawMetricFiles {
-    std::string temp;
-    std::string metrics;
-    std::string kernelinfo;
+    std::string temp_;
+    std::string metrics_;
+    std::string kernel_info_;
 };
 #endif // _WIN32
 

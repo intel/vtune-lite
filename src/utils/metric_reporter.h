@@ -16,15 +16,15 @@
 
 // A kernel's name in parts. The kernel and its shape are fixed for a kernel id; the
 // launch shape can change from one launch (kernel instance) to the next:
-//   compute  shape "SIMD16 {64; 8; 1}": SIMD width and group size, only the group size
-//            if the SIMD width is unknown; launch_shape "{56; 1; 1}": group count
-//   memory   shape ""; launch_shape "128000000": bytes, "" if there are none
-//   other    shape ""; launch_shape ""
+//   compute  shape_ "SIMD16 {64; 8; 1}": SIMD width and group size, only the group size
+//            if the SIMD width is unknown; launch_shape_ "{56; 1; 1}": group count
+//   memory   shape_ ""; launch_shape_ "128000000": bytes, "" if there are none
+//   other    shape_ ""; launch_shape_ ""
 // None of them is quoted.
 struct KernelNameParts {
-  std::string kernel;
-  std::string shape;
-  std::string launch_shape;
+  std::string kernel_;
+  std::string shape_;
+  std::string launch_shape_;
 };
 
 // The shape fields of KernelNameParts: dims is "{x; y; z}", simd_prefix "SIMD16 ",
@@ -46,8 +46,8 @@ inline std::string KernelTimeRecordText(int32_t subdevice_id, uint64_t instance_
                                         const KernelNameParts& name) {
   return std::to_string(subdevice_id) + "\n" + std::to_string(instance_id) + "\n" +
          std::to_string(kernel_id) + "\n" + std::to_string(start) + "\n" +
-         std::to_string(end) + "\n" + name.kernel + "\n" + name.shape + "\n" +
-         name.launch_shape + "\n";
+         std::to_string(end) + "\n" + name.kernel_ + "\n" + name.shape_ + "\n" +
+         name.launch_shape_ + "\n";
 }
 
 // A CSV string cell (RFC 4180): quoted, with embedded quotes doubled. Every string cell
@@ -68,20 +68,20 @@ inline std::string QuoteField(const std::string& value) {
 // it: "name[SIMD16 {56; 1; 1} {64; 8; 1}]", "name[128000000]" or "name". A compute kernel's
 // shape is "[SIMD<n> ]{group size}", and its group count goes before the group size.
 inline std::string FullKernelName(const KernelNameParts& parts) {
-  const std::string& shape = parts.shape;
-  const std::string& launch = parts.launch_shape;
+  const std::string& shape = parts.shape_;
+  const std::string& launch = parts.launch_shape_;
   if (launch.empty()) {
-    return parts.kernel;
+    return parts.kernel_;
   }
   if (launch[0] != '{') {  // memory: the size
-    return parts.kernel + "[" + launch + "]";
+    return parts.kernel_ + "[" + launch + "]";
   }
   const size_t group_size = shape.find('{');
   if (group_size == 0 || group_size == std::string::npos) {
     // No SIMD width: no "[" either, as the collector has always written it
-    return parts.kernel + " " + launch + " " + shape + "]";
+    return parts.kernel_ + " " + launch + " " + shape + "]";
   }
-  return parts.kernel + "[" + shape.substr(0, group_size) + launch + " " +
+  return parts.kernel_ + "[" + shape.substr(0, group_size) + launch + " " +
          shape.substr(group_size) + "]";
 }
 
@@ -122,7 +122,7 @@ class MetricReporter {
   MetricReporter(std::shared_ptr<UniLogger> metrics, std::shared_ptr<UniLogger> kernel_info,
                  Layout layout)
       : metrics_(std::move(metrics)), kernel_info_(std::move(kernel_info)),
-        text_(layout == Layout::kInstances ? kInstancesText : kStallsText), sep_(text_.sep),
+        text_(layout == Layout::kInstances ? kInstancesText : kStallsText), sep_(text_.sep_),
         split_(metrics_->IsLogToFile()) {}
 
   // Starts a device's part of a legacy report, where all devices share the files: the
@@ -143,8 +143,8 @@ class MetricReporter {
                      const std::string& columns, const std::string& console_name = "") {
     const std::string id = std::to_string(kernel_id);
     const std::string gid = std::to_string(instance_id);
-    BeginKernel(id, id + sep_ + QuoteField(parts.kernel) + sep_ + QuoteField(parts.shape),
-                gid + sep_ + id + sep_ + QuoteField(parts.launch_shape),
+    BeginKernel(id, id + sep_ + QuoteField(parts.kernel_) + sep_ + QuoteField(parts.shape_),
+                gid + sep_ + id + sep_ + QuoteField(parts.launch_shape_),
                 QuoteField(console_name.empty() ? FullKernelName(parts) : console_name) + sep_ + gid,
                 columns);
   }
@@ -181,12 +181,12 @@ class MetricReporter {
     key_ = key;
     if (!split_) {
       // The leading newline puts a blank line before every section.
-      metrics_->Log("\n" + std::string(text_.label) + "\n" + identity + "\n" + columns + "\n");
+      metrics_->Log("\n" + std::string(text_.label_) + "\n" + identity + "\n" + columns + "\n");
       return;
     }
 
     if (info_keys_.empty()) {  // the device's first kernel
-      kernel_info_->Log(std::string(text_.info_header) + "\n");
+      kernel_info_->Log(std::string(text_.info_header_) + "\n");
     }
     if (info_keys_.insert(info_key).second) {
       kernel_info_->Log(info_row + "\n");
@@ -194,7 +194,7 @@ class MetricReporter {
 
     // Rewritten only if a kernel's columns differ, e.g. query's optional SubDeviceId.
     if (columns != columns_) {
-      metrics_->Log(text_.key_header + sep_ + columns + "\n");
+      metrics_->Log(text_.key_header_ + sep_ + columns + "\n");
       columns_ = columns;
     }
   }
@@ -203,10 +203,10 @@ class MetricReporter {
   std::shared_ptr<UniLogger> kernel_info_;
   // A layout's fixed text (see the class comment).
   struct LayoutText {
-    const char* sep;
-    const char* info_header;
-    const char* key_header;
-    const char* label;
+    const char* sep_;
+    const char* info_header_;
+    const char* key_header_;
+    const char* label_;
   };
   static constexpr LayoutText kInstancesText{", ", "KernelId, Kernel, Shape",
                                              "GlobalInstanceId, KernelId, LaunchShape",
@@ -215,7 +215,7 @@ class MetricReporter {
                                           "Kernel,Pid,KernelId"};
 
   const LayoutText& text_;
-  const std::string sep_;  // text_.sep, as a string to concatenate with
+  const std::string sep_;  // text_.sep_, as a string to concatenate with
   // False only when the metrics go to the console (legacy mode without an output file;
   // UniLogger writes to stderr). Both loggers then share it, where two interleaved
   // tables could not be joined, so each kernel is a section of the one stream instead.

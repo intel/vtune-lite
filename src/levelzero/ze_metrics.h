@@ -316,11 +316,11 @@ inline bool ReadMetricQueryRecord(std::istream& in, MetricQueryRecord& record) {
   if (in.gcount() != sizeof(int32_t)) {
     return false;
   }
-  if (!ReadMetricQueryString(in, record.name_.kernel) ||
+  if (!ReadMetricQueryString(in, record.name_.kernel_) ||
       !ReadMetricQueryUint64(in, record.instance_id_) ||
       !ReadMetricQueryUint64(in, record.kernel_id_) ||
-      !ReadMetricQueryString(in, record.name_.shape) ||
-      !ReadMetricQueryString(in, record.name_.launch_shape) ||
+      !ReadMetricQueryString(in, record.name_.shape_) ||
+      !ReadMetricQueryString(in, record.name_.launch_shape_) ||
       !ReadMetricQueryUint64(in, data_size)) {
     return false;
   }
@@ -452,8 +452,8 @@ inline bool ReadKernelTimeRecord(std::istream& in, KernelTimeRecord& record) {
       return false;
     }
   }
-  if (!std::getline(in, record.name_.kernel) || !std::getline(in, record.name_.shape) ||
-      !std::getline(in, record.name_.launch_shape)) {
+  if (!std::getline(in, record.name_.kernel_) || !std::getline(in, record.name_.shape_) ||
+      !std::getline(in, record.name_.launch_shape_)) {
     return false;
   }
   record.subdevice_id_ = std::strtol(field[0].c_str(), nullptr, 0);
@@ -599,9 +599,9 @@ class ZeMetricProfiler {
 
     LoggerFactory* logger_factory = LoggerFactory::Create();
     RawMetricFiles metrics_files = logger_factory->SearchRawMetricFiles(pid);
-    std::string metrics_file_name = metrics_files.temp;
-    std::shared_ptr<UniLogger> metrics_logger = std::make_shared<UniLogger>(metrics_files.metrics);
-    std::shared_ptr<UniLogger> kernel_info_logger = std::make_shared<UniLogger>(metrics_files.kernelinfo);
+    std::string metrics_file_name = metrics_files.temp_;
+    std::shared_ptr<UniLogger> metrics_logger = std::make_shared<UniLogger>(metrics_files.metrics_);
+    std::shared_ptr<UniLogger> kernel_info_logger = std::make_shared<UniLogger>(metrics_files.kernel_info_);
     MetricReporter writer(metrics_logger, kernel_info_logger, MetricReporter::Layout::kInstances);
 
     // raw metrics are in <VTUNE_LITE_DataDir>/.metrics.<pid>.q
@@ -1535,7 +1535,7 @@ class ZeMetricProfiler {
         info.metric_end = info.metric_start + elapsed;
 
         info.name = std::move(record.name_);
-        if ((info.metric_start != 0) && (info.metric_end != 0) && (!info.name.kernel.empty())) {
+        if ((info.metric_start != 0) && (info.metric_end != 0) && (!info.name.kernel_.empty())) {
           kinfo.push_back(std::move(info));
         }
       }

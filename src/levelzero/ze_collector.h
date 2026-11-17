@@ -1200,17 +1200,17 @@ inline bool GetZeKernelCommandNameParts(uint64_t id, const ze_group_count_t& gro
   auto it = kernel_command_properties_->find(id);
   const bool found = (it != kernel_command_properties_->end());
   if (found) {
-    parts.kernel = utils::Demangle(it->second.name_.c_str());
-    parts.shape.clear();
-    parts.launch_shape.clear();
+    parts.kernel_ = utils::Demangle(it->second.name_.c_str());
+    parts.shape_.clear();
+    parts.launch_shape_.clear();
     if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
       const ZeKernelGroupSize& gs = it->second.group_size_;
-      parts.shape = SimdPrefix(it->second.simd_width_) + DimsField(gs.x, gs.y, gs.z);
-      parts.launch_shape = DimsField(group_count.groupCountX, group_count.groupCountY,
+      parts.shape_ = SimdPrefix(it->second.simd_width_) + DimsField(gs.x, gs.y, gs.z);
+      parts.launch_shape_ = DimsField(group_count.groupCountX, group_count.groupCountY,
                                      group_count.groupCountZ);
     }
     else if ((it->second.type_ == KERNEL_COMMAND_TYPE_MEMORY) && (size > 0)) {
-      parts.launch_shape = std::to_string(size);
+      parts.launch_shape_ = std::to_string(size);
     }
   }
   kernel_command_properties_mutex_.unlock_shared();
@@ -1225,7 +1225,7 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
   if (!GetZeKernelCommandNameParts(id, group_count, size, parts)) {
     return std::string();
   }
-  return QuoteField(detailed ? FullKernelName(parts) : parts.kernel);
+  return QuoteField(detailed ? FullKernelName(parts) : parts.kernel_);
 }
 
 inline std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size, bool detailed = true) {
@@ -2568,11 +2568,11 @@ class ZeCollector {
           mf.write(str.c_str(), str_size);
         };
         mf.write(reinterpret_cast<char *>(&did), sizeof(int32_t));
-        write_string(kname_parts.kernel);
+        write_string(kname_parts.kernel_);
         mf.write(reinterpret_cast<char *>(&(it->second.instance_id_)), sizeof(uint64_t));
         mf.write(reinterpret_cast<char *>(&(it->second.kernel_command_id_)), sizeof(uint64_t));
-        write_string(kname_parts.shape);
-        write_string(kname_parts.launch_shape);
+        write_string(kname_parts.shape_);
+        write_string(kname_parts.launch_shape_);
         uint64_t metrics_size =  it->second.metrics_->size();
         mf.write(reinterpret_cast<char *>(&(metrics_size)), sizeof(uint64_t));
         mf.write(reinterpret_cast<char *>(it->second.metrics_->data()), it->second.metrics_->size());

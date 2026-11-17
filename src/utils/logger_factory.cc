@@ -448,9 +448,9 @@ std::string LegacyLoggerFactory::GenerateLogFileName(LoggerType type, int32_t de
 // For windows - father process need to find .q file that was created by child process
 RawMetricFiles LegacyLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
     RawMetricFiles result;
-    result.temp = GetDataDirPath() + "/.metrics." + std::to_string(pid) + ".q";
-    result.metrics = GetMetricsFileName(log_file_, pid);
-    result.kernelinfo = GetMetricsFileName(log_file_, pid, "kernelinfo");
+    result.temp_ = GetDataDirPath() + "/.metrics." + std::to_string(pid) + ".q";
+    result.metrics_ = GetMetricsFileName(log_file_, pid);
+    result.kernel_info_ = GetMetricsFileName(log_file_, pid, "kernelinfo");
     return result;
 }
 #endif // _WIN32
@@ -658,9 +658,9 @@ RawMetricFiles ResultDirLoggerFactory::SearchRawMetricFiles(uint32_t pid) const 
     }
     CXX_STD_FILESYSTEM_NAMESPACE::path metrics_path = child_path / "metrics";
     CreateDirectory(metrics_path.string());
-    result.temp = temp_file;
-    result.metrics = (metrics_path / "metrics.csv").string();
-    result.kernelinfo = (metrics_path / "kernelinfo.csv").string();
+    result.temp_ = temp_file;
+    result.metrics_ = (metrics_path / "metrics.csv").string();
+    result.kernel_info_ = (metrics_path / "kernelinfo.csv").string();
     return result;
 }
 #endif // _WIN32

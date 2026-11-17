@@ -301,15 +301,15 @@ inline std::string FormatFloat(float value, int precision = 2) {
 inline void GetClKernelNameParts(const ClKernelProps* props, KernelNameParts& parts) {
   VTUNE_LITE_ASSERT(props != nullptr);
 
-  parts.kernel = props->name;
-  parts.shape.clear();
-  parts.launch_shape.clear();
+  parts.kernel_ = props->name;
+  parts.shape_.clear();
+  parts.launch_shape_.clear();
   if (props->simd_width > 0) {
-    parts.shape = SimdPrefix(props->simd_width) +
+    parts.shape_ = SimdPrefix(props->simd_width) +
                   DimsField(props->local_size[0], props->local_size[1], props->local_size[2]);
-    parts.launch_shape = DimsField(props->global_size[0], props->global_size[1], props->global_size[2]);
+    parts.launch_shape_ = DimsField(props->global_size[0], props->global_size[1], props->global_size[2]);
   } else if (props->bytes_transferred > 0) {
-    parts.launch_shape = std::to_string(props->bytes_transferred);
+    parts.launch_shape_ = std::to_string(props->bytes_transferred);
   }
 }
 
