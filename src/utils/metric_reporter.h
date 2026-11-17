@@ -6,11 +6,14 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "utils/unilogger.h"
 
@@ -107,9 +110,14 @@ inline void PrintReportFiles(const char* what, const std::shared_ptr<UniLogger>&
 //
 // The two layouts vtune-lite writes:
 //   kInstances  query and time-based sampling, a section per kernel instance
-//               kernel info: KernelId, Kernel, Shape
-//               metrics:     GlobalInstanceId, KernelId, LaunchShape, <columns>
+//               kernel info: KernelInfoId, Kernel
+//               metrics:     GlobalInstanceId, KernelInfoId, <columns>
 //               console:     Kernel, GlobalInstanceId
+//               A kernel launched with another launch shape (group count, or size of a
+//               memory command) is another kernel here: each kernel id and launch shape
+//               gets its own KernelInfoId, with the full name (FullKernelName()).
+//               KernelInfoIds are unique in the process, so across the devices of a
+//               legacy report too.
 //   kStalls     stall sampling, a section per kernel
 //               kernel info: Kernel,Pid,KernelId
 //               metrics:     Pid,KernelId,<columns>
@@ -134,6 +142,7 @@ class MetricReporter {
       kernel_info_->Log(banner);
     }
     info_keys_.clear();
+    kernel_info_ids_.clear();
     columns_.clear();
   }
 
@@ -141,11 +150,15 @@ class MetricReporter {
   // full kernel name on the console.
   void BeginInstance(const KernelNameParts& parts, uint64_t kernel_id, uint64_t instance_id,
                      const std::string& columns, const std::string& console_name = "") {
-    const std::string id = std::to_string(kernel_id);
     const std::string gid = std::to_string(instance_id);
-    BeginKernel(id, id + sep_ + QuoteField(parts.kernel_) + sep_ + QuoteField(parts.shape_),
-                gid + sep_ + id + sep_ + QuoteField(parts.launch_shape_),
-                QuoteField(console_name.empty() ? FullKernelName(parts) : console_name) + sep_ + gid,
+    const std::string identity =
+        QuoteField(console_name.empty() ? FullKernelName(parts) : console_name) + sep_ + gid;
+    if (!split_) {  // the console has no kernel info table, so no KernelInfoId
+      BeginKernel("", "", "", identity, columns);
+      return;
+    }
+    const std::string id = std::to_string(KernelInfoId(kernel_id, parts.launch_shape_));
+    BeginKernel(id, id + sep_ + QuoteField(FullKernelName(parts)), gid + sep_ + id, identity,
                 columns);
   }
 
@@ -199,6 +212,17 @@ class MetricReporter {
     }
   }
 
+  // The KernelInfoId of a kernel launched with launch_shape: the one it got earlier on
+  // this device, or the next unused one.
+  uint64_t KernelInfoId(uint64_t kernel_id, const std::string& launch_shape) {
+    const auto [it, inserted] =
+        kernel_info_ids_.try_emplace(std::make_pair(kernel_id, launch_shape), 0);
+    if (inserted) {
+      it->second = next_kernel_info_id_++;
+    }
+    return it->second;
+  }
+
   std::shared_ptr<UniLogger> metrics_;
   std::shared_ptr<UniLogger> kernel_info_;
   // A layout's fixed text (see the class comment).
@@ -208,8 +232,8 @@ class MetricReporter {
     const char* key_header_;
     const char* label_;
   };
-  static constexpr LayoutText kInstancesText{", ", "KernelId, Kernel, Shape",
-                                             "GlobalInstanceId, KernelId, LaunchShape",
+  static constexpr LayoutText kInstancesText{", ", "KernelInfoId, Kernel",
+                                             "GlobalInstanceId, KernelInfoId",
                                              "Kernel, GlobalInstanceId"};
   static constexpr LayoutText kStallsText{",", "Kernel,Pid,KernelId", "Pid,KernelId",
                                           "Kernel,Pid,KernelId"};
@@ -221,6 +245,11 @@ class MetricReporter {
   // tables could not be joined, so each kernel is a section of the one stream instead.
   const bool split_;
   std::unordered_set<std::string> info_keys_;
+  // kInstances: (kernel id, launch shape) to its KernelInfoId, for the current device.
+  std::map<std::pair<uint64_t, std::string>, uint64_t> kernel_info_ids_;
+  // Shared by every reporter of the process: in legacy mode each device has its own
+  // reporter, all writing to the one kernel info file, so the ids must not restart.
+  static inline std::atomic<uint64_t> next_kernel_info_id_{0};
   std::string columns_;
   std::string key_;
 };

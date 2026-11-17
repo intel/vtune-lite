@@ -267,11 +267,11 @@ def ParseArguments(argv):
 # Written to a file, the report is instead split in two tables joined by key columns:
 # the metrics file has one flat table led by the key, and its kernel info file
 # (KernelInfoPath) a row per kernel:
-#     metrics                                     kernel info
-#     Pid,KernelId,Source,...                     Kernel,Pid,KernelId          stall sampling
-#     GlobalInstanceId, KernelId, LaunchShape, ...  KernelId, Kernel, Shape    query, time-based
-# For query and time-based sampling the kernel's full name is rebuilt from its parts
-# (FullKernelName) and the frame is the one the sectioned format gives.
+#     metrics                              kernel info
+#     Pid,KernelId,Source,...              Kernel,Pid,KernelId      stall sampling
+#     GlobalInstanceId, KernelInfoId, ...  KernelInfoId, Kernel     query, time-based
+# For query and time-based sampling the kernel info row has the kernel's full name (one
+# row per kernel and launch shape), and the frame is the one the sectioned format gives.
 
 # A stall section's identity, copied onto its rows. Pid and KernelId also name the
 # kernel's <device>.<pid>.<kernel id>.asm file.
@@ -282,11 +282,11 @@ STALL_REQUIRED_COLUMNS = ["Source", "Offset", "Instruction", "Dependency"]
 # The first column of every label line, and of no other line.
 BLOCK_LABEL_FIRST_COLUMN = "Kernel"
 # The first column of a query or time-based kernel info file's header.
-TIMED_KERNEL_INFO_FIRST_COLUMN = "KernelId"
+TIMED_KERNEL_INFO_FIRST_COLUMN = "KernelInfoId"
 
 # The key columns leading a split metrics table, and the stall one's first non-key column.
 STALL_KEY_COLUMNS = STALL_IDENTITY_COLUMNS[1:]
-TIMED_KEY_COLUMNS = ["GlobalInstanceId", "KernelId", "LaunchShape"]
+TIMED_KEY_COLUMNS = ["GlobalInstanceId", "KernelInfoId"]
 STALL_FIRST_COLUMN = "Source"
 
 # Stall columns that are not metrics; every column after Dependency is one.
@@ -340,25 +340,8 @@ def KernelInfoPath(metrics_path):
 
     return path.with_name(head + "kernelinfo" + tail)
 
-def FullKernelName(kernel, shape, launch_shape):
-    """A kernel's full name, as vtune-lite's sectioned format has it, from its parts.
-
-    kernel and shape come from the kernel info file, launch_shape from the metrics row:
-    "name[SIMD16 {56; 1; 1} {64; 8; 1}]" (SIMD width and group size, group count),
-    "name[128000000]" (a memory command's size) or "name".
-    """
-    if (launch_shape.startswith("{")):		# compute: the group count goes before the group size
-        space = shape.find(" ")
-        if ((shape != "") and (not shape.startswith("{")) and (space >= 0)):
-            return f"{kernel}[{shape[:space]} {launch_shape}{shape[space:]}]"
-        return f"{kernel} {launch_shape} {shape}]"	# no SIMD width
-    if (launch_shape != ""):
-        return f"{kernel}[{launch_shape}]"
-
-    return kernel
-
 def KernelInfoKey(kind, info_row):
-    """The key of a kernel info row: Pid, KernelId for stall sampling, else KernelId."""
+    """The key of a kernel info row: Pid, KernelId for stall sampling, else KernelInfoId."""
     return tuple(info_row[1:3]) if (kind == "stall") else (info_row[0],)
 
 def MetricsRowKey(kind, row):
@@ -404,7 +387,8 @@ def ReadKernelInfo(metrics_path, device, kind = "stall"):
                 continue
             for fields in csv.reader([line], skipinitialspace = True):
                 fields = NormalizeFields(fields)
-                if ((len(fields) < 3) or IsBlockLabel(fields)
+                # A stall row is Kernel,Pid,KernelId; a timed one KernelInfoId, Kernel.
+                if ((len(fields) < (3 if (kind == "stall") else 2)) or IsBlockLabel(fields)
                         or (fields[0] == TIMED_KERNEL_INFO_FIRST_COLUMN)):
                     continue
                 names[KernelInfoKey(kind, fields)] = fields
@@ -417,7 +401,7 @@ def ReadSplitRows(inputfile, header, last, kind, device):
 
     The kernel's name, from device's section of the kernel info file, leads every row and
     "Kernel" the columns. For a query or time-based table the name is the full one
-    (FullKernelName) and KernelId and LaunchShape are dropped, leaving the columns
+    the one in the kernel info row and KernelInfoId is dropped, leaving the columns
     Kernel, GlobalInstanceId, ... the sectioned format has.
     A repeated header with other columns (query's optional SubDeviceId) starts a new chunk.
     """
@@ -430,11 +414,11 @@ def ReadSplitRows(inputfile, header, last, kind, device):
         info = infos.get(MetricsRowKey(kind, fields))
         if (info is None):
             return "unknown"
-        return info[0] if (kind == "stall") else FullKernelName(info[1], info[2], fields[2])
+        return info[0] if (kind == "stall") else info[1]
 
     def Kept(fields):
-        """The fields of a header or row the frame keeps: all but KernelId, LaunchShape of a timed one."""
-        return fields if (kind == "stall") else fields[0:1] + fields[3:]
+        """The fields of a header or row the frame keeps: all but KernelInfoId of a timed one."""
+        return fields if (kind == "stall") else fields[0:1] + fields[2:]
 
     chunks = []
     header_fields = None

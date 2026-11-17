@@ -643,29 +643,27 @@ Performance metrics data are stored in **perfquery.\<pid\>.csv** file.
 
 ![Metric Query!](/doc/images/metric-query.png)
 
-The report is split in two files in the same directory. The kernel info file (**kernelinfo** in place of **metrics** in the metrics file name) has one row per kernel, with its kernel id, its name and its shape:
+The report is split in two files in the same directory. The kernel info file (**kernelinfo** in place of **metrics** in the metrics file name) has one row per kernel, with its kernel info id and its full name, as the console shows it: the SIMD width, the group count and the group size of a compute kernel, the size in bytes of a memory command. A kernel launched with another group count (or a memory command of another size) is another kernel here, with its own row:
 
 ```sh
-KernelId, Kernel, Shape
-12, "GEMM", "SIMD32 {128; 1; 1}"
+KernelInfoId, Kernel
+0, "GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]"
+1, "GEMM[SIMD32 {4096; 1; 1} {128; 1; 1}]"
 ```
 
-The metrics file has the metric data, one row per kernel instance, led by the instance's global instance id, the kernel id and the shape of that launch:
+The metrics file has the metric data, one row per kernel instance, led by the instance's global instance id and its kernel info id:
 
 ```sh
-GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-4, 12, "{8192; 1; 1}", 41360937, 74196135, 1793, 82.172699, 17.319138
-5, 12, "{8192; 1; 1}", 41425831, 74306291, 1794, 82.201385, 17.290176
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+4, 0, 41360937, 74196135, 1793, 82.172699, 17.319138
+5, 0, 41425831, 74306291, 1794, 82.201385, 17.290176
+6, 1, 20734417, 37193307, 1793, 81.921303, 17.587211
 ```
 
 | Column | Meaning |
 |--------|---------|
 | GlobalInstanceId | Uniquely identifies a kernel dispatch on a device in the process |
-| KernelId | The kernel, as in the kernel info file. A kernel launched many times has one kernel info row |
-| Shape | What is fixed for the kernel id: the SIMD width and the group size of a compute kernel, empty for a memory or other command |
-| LaunchShape | What can change from launch to launch: the group count of a compute kernel, the size in bytes of a memory command, empty otherwise |
-
-The kernel's full name, as the console shows it, is the name with both shapes: **"GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]"** (SIMD width, group count, group size).
+| KernelInfoId | The kernel, as in the kernel info file. Unique in the process, also across the devices of one file |
 
 When the metrics are written to the console rather than to a file, the two are combined in one section per kernel instance: the **Kernel, GlobalInstanceId** line and the kernel's full name and global instance id, then the metric data without the key columns.
 
@@ -685,13 +683,13 @@ Performance metrics data are stored in **perfmetrics.\<pid\>.csv** file.
 The report has the same format as the **--metric-query [-q]** one, with one row per sample in the metrics file:
 
 ```sh
-GlobalInstanceId, KernelId, LaunchShape, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-1, 7, "{2; 2048; 1}", 26666, 31998, 1199, 99.906242, 0.000000
-1, 7, "{2; 2048; 1}", 26666, 31998, 1199, 90.833801, 0.000000
-1, 7, "{2; 2048; 1}", 26666, 31998, 1199, 0.000000, 0.000000
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+1, 2, 26666, 31998, 1199, 99.906242, 0.000000
+1, 2, 26666, 31998, 1199, 90.833801, 0.000000
+1, 2, 26666, 31998, 1199, 0.000000, 0.000000
 ```
 
-With **--idle-sampling**, samples taken between kernels have kernel id 0, named **"NoKernel"** in the kernel info file; each gap has its own global instance id. On the console a gap's section is named after the kernel that follows it, **"NoKernel(Before ...)"**.
+With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file; each gap has its own global instance id. On the console a gap's section is named after the kernel that follows it, **"NoKernel(Before ...)"**.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option, for example:
 

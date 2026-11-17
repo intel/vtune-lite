@@ -338,20 +338,6 @@ def banner_device(fields):
     return int(match.group(1)) if match else 0
 
 
-def full_kernel_name(kernel, shape, launch_shape):
-    """A kernel's full name, as the sectioned report has it, from its parts: kernel and shape
-    from the kernel info file, launch_shape from the metrics row. "name[SIMD16 {56; 1; 1} {64; 8; 1}]"
-    (SIMD width and group size, group count), "name[128000000]" (a memory command) or "name"."""
-    if launch_shape.startswith("{"):    # compute: the group count goes before the group size
-        space = shape.find(" ")
-        if shape and not shape.startswith("{") and space >= 0:
-            return f"{kernel}[{shape[:space]} {launch_shape}{shape[space:]}]"
-        return f"{kernel} {launch_shape} {shape}]"    # no SIMD width
-    if launch_shape:
-        return f"{kernel}[{launch_shape}]"
-    return kernel
-
-
 def kernel_info_path(metrics_path):
     """The kernel info file beside a metrics file: the last "metrics" in its name becomes "kernelinfo"."""
     path = Path(metrics_path)
@@ -362,8 +348,8 @@ def kernel_info_path(metrics_path):
 
 
 def read_kernel_info(metrics_path):
-    """{device: {kernel id: (kernel, shape)}} from the kernel info file beside metrics_path,
-    whose rows are KernelId, Kernel, Shape.
+    """{device: {kernel info id: full kernel name}} from the kernel info file beside
+    metrics_path, whose rows are KernelInfoId, Kernel: one per kernel and launch shape.
 
     Kernels are device specific, so each banner section has its own map; rows before any
     banner are device None. Returns None if there is no kernel info file.
@@ -380,8 +366,8 @@ def read_kernel_info(metrics_path):
             if device is not None:
                 names = sections.setdefault(device, {})
                 continue
-            if len(fields) == 3 and fields[0].strip() != 'KernelId':
-                names[fields[0].strip()] = (fields[1], fields[2].strip())
+            if len(fields) == 2 and fields[0].strip() != 'KernelInfoId':
+                names[fields[0].strip()] = fields[1]
     return sections
 
 
@@ -399,9 +385,9 @@ def is_split_profile(rows):
 def split_to_frame(file_name, rows):
     """Read a split metrics report into the frame file_to_json makes of the sectioned report.
 
-    The metrics rows are GlobalInstanceId, KernelId, LaunchShape, <counters>. They are joined
-    to the kernel info file on (device, KernelId) for the kernel's full name, and KernelId and
-    LaunchShape are dropped, leaving Kernel, GlobalInstanceId, <counters>."""
+    The metrics rows are GlobalInstanceId, KernelInfoId, <counters>. They are joined to the
+    kernel info file on KernelInfoId for the kernel's full name, and KernelInfoId is dropped,
+    leaving Kernel, GlobalInstanceId, <counters>."""
     sections = read_kernel_info(file_name)
     if sections is None:
         print(f"Warning: no kernel info file for {file_name}, kernel names are unknown.")
@@ -414,13 +400,10 @@ def split_to_frame(file_name, rows):
 
     def flush():
         if columns is not None and data:
-            frames.append(pd.DataFrame(data, columns=['Kernel'] + columns[0:1] + columns[3:]))
+            frames.append(pd.DataFrame(data, columns=['Kernel'] + columns[0:1] + columns[2:]))
 
     def name(fields):
-        info = names.get(fields[1].strip())
-        if info is None:
-            return 'unknown'
-        return full_kernel_name(info[0], info[1], fields[2].strip())
+        return names.get(fields[1].strip(), 'unknown')
 
     reading = False
     for fields in rows:
@@ -439,8 +422,8 @@ def split_to_frame(file_name, rows):
                 data = []
             continue
         # Rows of the wrong width - a truncated last line - are skipped rather than padded.
-        if columns is not None and len(columns) > 3 and len(fields) == len(columns):
-            data.append([name(fields)] + fields[0:1] + fields[3:])
+        if columns is not None and len(columns) > 2 and len(fields) == len(columns):
+            data.append([name(fields)] + fields[0:1] + fields[2:])
     flush()
 
     if not frames:
