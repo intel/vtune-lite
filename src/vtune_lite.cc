@@ -419,6 +419,10 @@ inline constexpr CliOption kCliOptions[] = {
         "Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs",
         OnStallSampling)
       .Conflicts("--metric-query,--metric-sampling"),
+  Opt::Bool("--capture-source", nullptr, "metrics",
+       "Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling",
+       "VTUNE_LITE_CaptureSource")
+      .Requires("--stall-sampling"),
   Opt::Value("--group", "-g", "enum", "metrics", "metric-group",
         "Hardware metric group (ComputeBasic by default)", "VTUNE_LITE_MetricGroup", nullptr, "ComputeBasic")
       .ChoicesFrom("metric-groups").Requires("--metric-query,--metric-sampling,--stall-sampling"),
@@ -513,6 +517,10 @@ inline constexpr CliOption kCliOptions[] = {
        "VTUNE_LITE_StartPaused", /*hidden=*/true),
   Opt::Value("--reset-event-on-device", nullptr, "enum", "session", "0/1",
         "Internal: reset events on device", "VTUNE_LITE_ResetEventOnDevice", IsZeroOrOne,
+        /*def=*/nullptr, /*choices=*/"0,1", /*hidden=*/true),
+  Opt::Value("--counter-based-events", nullptr, "enum", "session", "0/1",
+        "Internal: time commands on in-order immediate command lists with counter-based events (default 1)",
+        "VTUNE_LITE_CounterBasedEvents", IsZeroOrOne,
         /*def=*/nullptr, /*choices=*/"0,1", /*hidden=*/true),
   Opt::Bool("--system-time", nullptr, "misc", "Internal: use system time", "VTUNE_LITE_SystemTime", /*hidden=*/true),
   Opt::Action("--print-options-schema", "misc", "Print the option schema as JSON and exit", OnPrintOptionsSchema, /*hidden=*/true),
@@ -648,6 +656,15 @@ static int FinalizeParse(ArgParseState& st) {
       utils::SetEnv("VTUNE_LITE_MetricGroup", "EuStallSampling");
     }
     utils::SetEnv("VTUNE_LITE_KernelMetrics", "1");
+  }
+
+  // The sources are copied from the line tables of the sampled kernels while the stall
+  // report is written (SourceCapture), so there is nothing to copy without stall sampling.
+  if (utils::GetEnv("VTUNE_LITE_CaptureSource") == "1" &&
+      (utils::GetEnv("VTUNE_LITE_KernelMetrics") != "1" ||
+       utils::GetEnv("VTUNE_LITE_MetricGroup") != "EuStallSampling")) {
+    std::cerr << "[ERROR] --capture-source requires --stall-sampling" << std::endl;
+    return kParseErrorReported;
   }
 
   if (st.stall_sampling_ || st.metric_sampling_) {

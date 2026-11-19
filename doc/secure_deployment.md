@@ -1,6 +1,6 @@
 # Secure deployment and configuration
 
-VTune Lite is a developer tool: it launches an application you choose, loads a
+Intel® VTune™ Lite is a developer tool: it launches an application you choose, loads a
 collector library into that application's process, and writes the trace and
 metric data it gathers to files you choose. This page describes the security
 properties of that design, the defaults, and the settings that widen the

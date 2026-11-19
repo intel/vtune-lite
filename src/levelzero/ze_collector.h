@@ -1530,8 +1530,9 @@ class ZeCollector {
   }
 
   ZeCollector(const ZeCollector& that) = delete;
-
   ZeCollector& operator=(const ZeCollector& that) = delete;
+  ZeCollector(ZeCollector&&) = delete;
+  ZeCollector& operator=(ZeCollector&&) = delete;
 
   void FlushData() {
     // May run outside any tracing callback; a traced zeEventQueryStatus would
@@ -2029,6 +2030,7 @@ class ZeCollector {
       logger_device_timeline_ = logger_factory_->GetLogger(LOGGER_TYPE_TRACE_DEVICE_TIMELINE);
     }
     EnumerateAndSetupDevices();
+    counter_based_event_devices_ = CounterBasedEventDevices();
     InitializeKernelCommandProperties();
   }
 
@@ -2071,6 +2073,69 @@ class ZeCollector {
       kernel_command_properties_->insert({desc2.id_, std::move(desc2)});
     }
     kernel_command_properties_mutex_.unlock();
+  }
+
+  // Commands appended to in-order immediate command lists, directly or captured
+  // into a graph, are timed with counter-based events (DEVICE_TIMESTAMP |
+  // GRAPH_EXTERNAL). Their timestamps are read cheaply from the host, while
+  // regular events can live in device memory and cost microseconds per read,
+  // stalling the next submission or graph replay (UNITRACEI-256).
+  // Graph capture and GRAPH_EXTERNAL are Level Zero 1.17. Drivers built before
+  // GRAPH_EXTERNAL was honored in graphs (compute-runtime, September 2026) accept
+  // the flag but ignore it: the host then reads graph-internal events, which
+  // loses records, and some older drivers hang. So the device's driver must
+  // report Level Zero 1.17 and be an Intel GPU driver of at least build 40092,
+  // the first build verified to work. The decision is per device: another
+  // Level Zero driver on the host (e.g. an NPU driver) must not disable it.
+  // VTUNE_LITE_CounterBasedEvents=0 keeps regular events.
+  // Must be called after EnumerateAndSetupDevices().
+  std::set<ze_device_handle_t> CounterBasedEventDevices() {
+    // Intel GPU driver: driverVersion is 0x01030000 + the compute-runtime build number.
+    constexpr uint32_t kIntelGpuDriverVersionBase = 0x01030000;
+    constexpr uint32_t kMinIntelGpuDriverBuild = 40092;
+    constexpr uint32_t kIntelVendorId = 0x8086;
+
+    std::set<ze_device_handle_t> supported;
+    if (utils::GetEnv("VTUNE_LITE_CounterBasedEvents") == "0") {
+      return supported;
+    }
+    if (!ZE_HAVE_FUNC(zeEventCounterBasedCreate) || !ZE_HAVE_FUNC(zeDriverGetApiVersion) ||
+        !ZE_HAVE_FUNC(zeDriverGetProperties)) {
+      return supported;
+    }
+
+    std::map<ze_driver_handle_t, bool> driver_supported;
+    auto is_driver_supported = [&](ze_driver_handle_t driver) {
+      auto it = driver_supported.find(driver);
+      if (it != driver_supported.end()) {
+        return it->second;
+      }
+      bool ok = false;
+      ze_api_version_t version;
+      ze_driver_properties_t properties{ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES};
+      if (ZE_FUNC(zeDriverGetApiVersion)(driver, &version) == ZE_RESULT_SUCCESS &&
+          static_cast<uint32_t>(version) >= static_cast<uint32_t>(ZE_MAKE_VERSION(1, 17)) &&
+          ZE_FUNC(zeDriverGetProperties)(driver, &properties) == ZE_RESULT_SUCCESS &&
+          properties.driverVersion >= kIntelGpuDriverVersionBase + kMinIntelGpuDriverBuild) {
+        ok = true;
+      }
+      driver_supported[driver] = ok;
+      return ok;
+    };
+
+    devices_mutex_.lock_shared();
+    for (auto& [device, desc] : *devices_) {
+      ze_device_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES};
+      if (ZE_FUNC(zeDeviceGetProperties)(device, &props) != ZE_RESULT_SUCCESS ||
+          props.type != ZE_DEVICE_TYPE_GPU || props.vendorId != kIntelVendorId) {
+        continue;
+      }
+      if (desc.driver_ != nullptr && is_driver_supported(desc.driver_)) {
+        supported.insert(device);
+      }
+    }
+    devices_mutex_.unlock_shared();
+    return supported;
   }
 
   void EnumerateAndSetupDevices() {
@@ -3647,6 +3712,8 @@ class ZeCollector {
     ze_context_handle_t context = nullptr;
     ze_device_handle_t device = nullptr;
     bool in_order = false;
+    bool immediate = false;
+    bool implicit_scaling = false;
 
     ze_instance_data.query_ = nullptr;
     ze_instance_data.in_order_counter_event_ = nullptr;
@@ -3677,6 +3744,8 @@ class ZeCollector {
       context = it->second->context_;
       device = it->second->device_;
       in_order = it->second->in_order_;
+      immediate = it->second->immediate_;
+      implicit_scaling = it->second->implicit_scaling_;
     }
 
     collector->command_lists_mutex_.unlock_shared();
@@ -3694,15 +3763,34 @@ class ZeCollector {
       collector->CheckAndApplyForkTransition(command_list, num_wait_events, wait_events);
     }
 
+    // Commands on in-order immediate lists, whether executed directly or captured
+    // into a graph, get a counter-based event (see CounterBasedEventDevices).
+    // Such events require an in-order list. Regular command lists keep regular
+    // events, as does implicit scaling with per-tile timestamps, which needs
+    // zeEventQueryTimestampsExp.
+    bool use_counter_based_event = in_order && immediate &&
+                                   collector->counter_based_event_devices_.count(device) != 0 &&
+                                   !(implicit_scaling && collector->options_.kernels_per_tile);
+    auto get_timing_event = [&]() {
+      ze_event_handle_t event = nullptr;
+      if (use_counter_based_event) {
+        event = collector->event_cache_.GetCounterBasedEvent(context, device);
+      }
+      if (event == nullptr) {
+        event = collector->event_cache_.GetEvent(context);
+      }
+      return event;
+    };
+
     if (signal_event == nullptr) {
-      signal_event = collector->event_cache_.GetEvent(context);
+      signal_event = get_timing_event();
       VTUNE_LITE_ASSERT(signal_event != nullptr);
     } else {
       collector->events_mutex_.lock();
       if (collector->counter_based_events_.find(signal_event) != collector->counter_based_events_.end()) {
         if (in_order) {
           ze_instance_data.in_order_counter_event_ = signal_event;
-          signal_event = collector->event_cache_.GetEvent(context);
+          signal_event = get_timing_event();
         } else {
           // This is an error that should never happen since counter based events can be
           // used only in in-order command lists.
@@ -3821,12 +3909,17 @@ class ZeCollector {
       desc->index_timestamps_on_commands_completion_ = nullptr;
       desc->index_timestamps_on_event_reset_ = nullptr;
 
-      // Read graph capture state before releasing the lock
+      // Read the command-list state before releasing the lock: the map entry may be
+      // erased by another thread once the lock is gone, so it->second is not touched
+      // again until the lock is re-taken.
       bool graph_capturing = it->second->graph_capturing_;
+      bool in_order = it->second->in_order_;
+      bool immediate = it->second->immediate_;
+      ze_device_handle_t device = it->second->device_;
 
       command_lists_mutex_.unlock_shared();
 
-      if (ze_instance_data.in_order_counter_event_ && it->second->in_order_) {
+      if (ze_instance_data.in_order_counter_event_ && in_order) {
         ze_result_t status = ZE_FUNC(zeCommandListAppendSignalEvent)(command_list, ze_instance_data.in_order_counter_event_);
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
       }
@@ -3839,7 +3932,7 @@ class ZeCollector {
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
         desc_query->metric_query_event_ = metric_query_event;
         desc_query->metric_query_ = query;
-        desc_query->device_ = it->second->device_;
+        desc_query->device_ = device;
       }
 
       uint64_t host_timestamp = ze_instance_data.timestamp_host;
@@ -3848,7 +3941,7 @@ class ZeCollector {
       // target is re-read under the locks in StoreCommandInGraph (capture may
       // have ended since graph_capturing was read).
       if (graph_capturing && StoreCommandInGraph(command_list, desc, desc_query, host_timestamp, event_to_signal)) {
-      } else if (it->second->immediate_) {
+      } else if (immediate) {
         desc->immediate_ = true;
         desc->instance_id_ = UniKernelInstanceId::GetKernelInstanceId();
         desc->append_time_ = host_timestamp;
@@ -3956,8 +4049,13 @@ class ZeCollector {
       desc->device_ = it->second->device_;
       ze_context_handle_t context = it->second->context_;
 
-      // Read graph capture state before releasing the lock
+      // Read the command-list state before releasing the lock: the map entry may be
+      // erased by another thread once the lock is gone, so it->second is not touched
+      // again until the lock is re-taken.
       bool graph_capturing = it->second->graph_capturing_;
+      bool in_order = it->second->in_order_;
+      bool immediate = it->second->immediate_;
+      ze_device_handle_t device = it->second->device_;
 
       command_lists_mutex_.unlock_shared();
 
@@ -3975,7 +4073,7 @@ class ZeCollector {
       desc->index_timestamps_on_commands_completion_ = nullptr;
       desc->index_timestamps_on_event_reset_ = nullptr;
 
-      if (ze_instance_data.in_order_counter_event_ && it->second->in_order_) {
+      if (ze_instance_data.in_order_counter_event_ && in_order) {
         ze_result_t status = ZE_FUNC(zeCommandListAppendSignalEvent)(command_list, ze_instance_data.in_order_counter_event_);
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
       }
@@ -3988,7 +4086,7 @@ class ZeCollector {
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
         desc_query->metric_query_event_ = metric_query_event;
         desc_query->metric_query_ = query;
-        desc_query->device_ = it->second->device_;
+        desc_query->device_ = device;
       }
 
       uint64_t host_timestamp = ze_instance_data.timestamp_host;
@@ -3997,7 +4095,7 @@ class ZeCollector {
       // target is re-read under the locks in StoreCommandInGraph (capture may
       // have ended since graph_capturing was read).
       if (graph_capturing && StoreCommandInGraph(command_list, desc, desc_query, host_timestamp, event_to_signal)) {
-      } else if (it->second->immediate_) {
+      } else if (immediate) {
         desc->immediate_ = true;
         desc->instance_id_ = UniKernelInstanceId::GetKernelInstanceId();
         desc->append_time_ = host_timestamp;
@@ -4090,8 +4188,12 @@ class ZeCollector {
       desc->device_ = it->second->device_;
       ze_context_handle_t context = it->second->context_;
 
-      // Read graph capture state before releasing the lock
+      // Read the command-list state before releasing the lock: the map entry may be
+      // erased by another thread once the lock is gone, so it->second is not touched
+      // again until the lock is re-taken.
       bool graph_capturing = it->second->graph_capturing_;
+      bool in_order = it->second->in_order_;
+      bool immediate = it->second->immediate_;
 
       command_lists_mutex_.unlock_shared();
 
@@ -4109,7 +4211,7 @@ class ZeCollector {
       desc->index_timestamps_on_commands_completion_ = nullptr;
       desc->index_timestamps_on_event_reset_ = nullptr;
 
-      if (ze_instance_data.in_order_counter_event_ && it->second->in_order_) {
+      if (ze_instance_data.in_order_counter_event_ && in_order) {
         ze_result_t status = ZE_FUNC(zeCommandListAppendSignalEvent)(command_list, ze_instance_data.in_order_counter_event_);
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
       }
@@ -4130,7 +4232,7 @@ class ZeCollector {
       // target is re-read under the locks in StoreCommandInGraph (capture may
       // have ended since graph_capturing was read).
       if (graph_capturing && StoreCommandInGraph(command_list, desc, desc_query, host_timestamp, event_to_signal)) {
-      } else if (it->second->immediate_) {
+      } else if (immediate) {
         desc->immediate_ = true;
         desc->instance_id_ = UniKernelInstanceId::GetKernelInstanceId();
         desc->append_time_ = host_timestamp;
@@ -4224,8 +4326,12 @@ class ZeCollector {
       desc->device_ = it->second->device_;
       ze_context_handle_t context = it->second->context_;
 
-      // Read graph capture state before releasing the lock
+      // Read the command-list state before releasing the lock: the map entry may be
+      // erased by another thread once the lock is gone, so it->second is not touched
+      // again until the lock is re-taken.
       bool graph_capturing = it->second->graph_capturing_;
+      bool in_order = it->second->in_order_;
+      bool immediate = it->second->immediate_;
 
       command_lists_mutex_.unlock_shared();
 
@@ -4245,7 +4351,7 @@ class ZeCollector {
       desc->index_timestamps_on_commands_completion_ = nullptr;
       desc->index_timestamps_on_event_reset_ = nullptr;
 
-      if (ze_instance_data.in_order_counter_event_ && it->second->in_order_) {
+      if (ze_instance_data.in_order_counter_event_ && in_order) {
         ze_result_t status = ZE_FUNC(zeCommandListAppendSignalEvent)(command_list, ze_instance_data.in_order_counter_event_);
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
       }
@@ -4266,7 +4372,7 @@ class ZeCollector {
       // target is re-read under the locks in StoreCommandInGraph (capture may
       // have ended since graph_capturing was read).
       if (graph_capturing && StoreCommandInGraph(command_list, desc, desc_query, host_timestamp, event_to_signal)) {
-      } else if (it->second->immediate_) {
+      } else if (immediate) {
         desc->immediate_ = true;
         desc->instance_id_ = UniKernelInstanceId::GetKernelInstanceId();
         desc->append_time_ = host_timestamp;
@@ -4346,8 +4452,12 @@ class ZeCollector {
       desc->device_ = it->second->device_;
       ze_context_handle_t context = it->second->context_;
 
-      // Read graph capture state before releasing the lock
+      // Read the command-list state before releasing the lock: the map entry may be
+      // erased by another thread once the lock is gone, so it->second is not touched
+      // again until the lock is re-taken.
       bool graph_capturing = it->second->graph_capturing_;
+      bool in_order = it->second->in_order_;
+      bool immediate = it->second->immediate_;
 
       command_lists_mutex_.unlock_shared();
 
@@ -4367,7 +4477,7 @@ class ZeCollector {
       desc->index_timestamps_on_commands_completion_ = nullptr;
       desc->index_timestamps_on_event_reset_ = nullptr;
 
-      if (ze_instance_data.in_order_counter_event_ && it->second->in_order_) {
+      if (ze_instance_data.in_order_counter_event_ && in_order) {
         ze_result_t status = ZE_FUNC(zeCommandListAppendSignalEvent)(command_list, ze_instance_data.in_order_counter_event_);
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
       }
@@ -4388,7 +4498,7 @@ class ZeCollector {
       // target is re-read under the locks in StoreCommandInGraph (capture may
       // have ended since graph_capturing was read).
       if (graph_capturing && StoreCommandInGraph(command_list, desc, desc_query, host_timestamp, event_to_signal)) {
-      } else if (it->second->immediate_) {
+      } else if (immediate) {
         desc->immediate_ = true;
         desc->instance_id_ = UniKernelInstanceId::GetKernelInstanceId();
         desc->append_time_ = host_timestamp;
@@ -4535,6 +4645,11 @@ class ZeCollector {
     // Track signal event for fork detection and join handling
     if (signal_event != nullptr) {
       graph->event_to_cmdlist_[signal_event] = command_list;
+    }
+    // The application's counter-based event was replaced by our timing event
+    // and is signaled after the command; other command lists wait on it.
+    if (desc->in_order_counter_event_ != nullptr) {
+      graph->event_to_cmdlist_[desc->in_order_counter_event_] = command_list;
     }
     return true;
   }
@@ -5014,6 +5129,13 @@ class ZeCollector {
       ze_command_list_append_launch_kernel_with_arguments_params_t* params,
       ze_result_t result, void* global_data, void** /* instance_data */, std::vector<uint64_t> *kids) {
     ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    if (result == ZE_RESULT_SUCCESS) {
+      // The group size comes with the launch rather than from zeKernelSetGroupSize (e.g. the
+      // OpenMP offload runtime), and the driver keeps it as kernel state. Record it before the
+      // command is, so the command gets the right group size and kernel command id.
+      const ze_group_size_t* gs = params->pgroupSizes;
+      UpdateKernelGroupSize(*(params->phKernel), ZeKernelGroupSize{gs->groupSizeX, gs->groupSizeY, gs->groupSizeZ});
+    }
     if ((result == ZE_RESULT_SUCCESS) && ze_instance_data.instrument_) {
         collector->AppendLaunchKernel(
           *(params->phKernel),
@@ -6196,39 +6318,43 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     }
   }
 
+  static bool SameGroupSize(const ZeKernelGroupSize& a, const ZeKernelGroupSize& b) {
+    return (a.x == b.x) && (a.y == b.y) && (a.z == b.z);
+  }
+
+  // Record the group size now set on a kernel, by zeKernelSetGroupSize or by the groupSizes
+  // argument of zeCommandListAppendLaunchKernelWithArguments (the driver keeps both as kernel
+  // state). A new group size gets its own kernel command id, as the kernel name printed for a
+  // command (with its group size) is looked up by that id.
+  static void UpdateKernelGroupSize(ze_kernel_handle_t kernel, const ZeKernelGroupSize& group_size) {
+    kernel_command_properties_mutex_.lock();
+
+    auto it = active_kernel_properties_->find(kernel);
+    if ((it != active_kernel_properties_->end()) && !SameGroupSize(it->second.group_size_, group_size)) {
+      // new group size
+      it->second.group_size_ = group_size;
+      auto it2 = kernel_command_properties_->find(it->second.id_);
+      if ((it2 != kernel_command_properties_->end()) && SameGroupSize(it2->second.group_size_, group_size)) {
+        // group size was used before
+        it->second.id_ = it2->second.id_;
+      }
+      else {
+        // first time use the group size
+        it->second.id_ = UniKernelId::GetKernelId();
+        ZeKernelCommandProperties desc2 = it->second;
+        kernel_command_properties_->insert({desc2.id_, std::move(desc2)});
+      }
+    }
+
+    kernel_command_properties_mutex_.unlock();
+  }
+
   static void OnExitKernelSetGroupSize(ze_kernel_set_group_size_params_t* params, ze_result_t result,
     void* /* global_data */, void** /* instance_data */) {
     if (result == ZE_RESULT_SUCCESS) {
       if (UniController::IsCollectionEnabled()) {
-        ZeKernelGroupSize group_size{*(params->pgroupSizeX), *(params->pgroupSizeY), *(params->pgroupSizeZ)};
-        kernel_command_properties_mutex_.lock();
-
-        auto it = active_kernel_properties_->find(*(params->phKernel));
-        VTUNE_LITE_ASSERT(it != active_kernel_properties_->end());
-        if ((it->second.group_size_.x != group_size.x) || (it->second.group_size_.y != group_size.y) ||
-          (it->second.group_size_.z != group_size.z)) {
-          // new group size
-          it->second.group_size_ = group_size;
-          auto it2 = kernel_command_properties_->find(it->second.id_);
-          if ((it2 != kernel_command_properties_->end()) &&
-            (it2->second.group_size_.x == group_size.x) &&
-            (it2->second.group_size_.y == group_size.y) &&
-            (it2->second.group_size_.z == group_size.z)) {
-            // group size was used before
-            it->second.id_ = it2->second.id_;
-          }
-          else {
-            // first time use the group size
-            it->second.id_ = UniKernelId::GetKernelId();
-            ZeKernelCommandProperties desc2 = it->second;
-            kernel_command_properties_->insert({desc2.id_, std::move(desc2)});
-          }
-        }
-        else {
-          // do nothing
-        }
-
-        kernel_command_properties_mutex_.unlock();
+        UpdateKernelGroupSize(*(params->phKernel),
+                              ZeKernelGroupSize{*(params->pgroupSizeX), *(params->pgroupSizeY), *(params->pgroupSizeZ)});
       }
     }
   }
@@ -6467,6 +6593,8 @@ typedef struct _zex_kernel_register_file_size_exp_t {
   OnZeKernelFinishCallback kcallback_ = nullptr;
   OnZeFunctionFinishCallback fcallback_ = nullptr;
   bool reset_event_on_device_; // support event reset on device
+  // devices whose in-order immediate-list commands are timed with counter-based events; fixed after construction
+  std::set<ze_device_handle_t> counter_based_event_devices_;
   ZeEventCache event_cache_;
 
   zel_tracer_handle_t tracer_ = nullptr;

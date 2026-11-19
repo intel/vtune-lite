@@ -131,6 +131,7 @@ jobs:
           python ./security_runtime_test.py
           python -m unittest test_dashboard_bridge
           python ./result_dir_layout_test.py
+          python ./installed_readme_test.py --install-dir ../install_dir
 
       - name: Vtune-lite-trace-format
         working-directory: test
@@ -247,6 +248,7 @@ jobs:
           rem cmd reports only the last command's status, so fail on each suite.
           python ./security_runtime_test.py || exit /b 1
           python ./result_dir_layout_test.py || exit /b 1
+          python ./installed_readme_test.py --install-dir ..\install_dir || exit /b 1
 
       - name: Print output files on failure
         if: failure()

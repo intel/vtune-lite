@@ -41,6 +41,7 @@
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
+#include "source_capture.h"
 #include <inttypes.h>
 #include "ze_metrics_config.h"
 
@@ -1352,6 +1353,10 @@ class ZeMetricProfiler {
     // Fetched on the first .asm file, since fetching it creates the directory.
     std::string disasm_dir;
 
+    // --capture-source: collect the files the kernels' line tables name. They are copied
+    // beside the report once every device is done (ComputeMetricsSampled).
+    const bool capture_source = SourceCapture::Enabled();
+
     // The kernel the walk is on and its module. No kernel is current while current_props
     // is null; current_module and current_base are only valid otherwise. A base address
     // and a KernelProps pointer are kept instead of a map iterator so there is no
@@ -1436,6 +1441,9 @@ class ZeMetricProfiler {
           if (!ResolveAllKernelInstructions(binary.data(), binary.size(),
                                             std::get<0>(props), std::get<4>(props))) {
             std::get<4>(props).clear();
+          } else if (capture_source) {
+            // slot 4 is the resolved source locations for the kernel's instructions.
+            source_capture_.Add(std::get<4>(props));
           }
 
           // With defs (each instruction names the instructions producing its inputs),
@@ -1762,6 +1770,7 @@ class ZeMetricProfiler {
       if (device->stall_sampling_) {
         if (!ComputeStallMetrics(device, writer, raw_metrics)) {
           free(raw_metrics);
+          source_capture_.Finalize(*logger_factory_);  // copy what was seen so far
           return;
         }
       }
@@ -1771,6 +1780,8 @@ class ZeMetricProfiler {
       writer.Flush();
     }
     free (raw_metrics);
+    // Copy the sources every device's kernels named, once. A no-op without --capture-source.
+    source_capture_.Finalize(*logger_factory_);
     std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
     // In legacy mode all devices share the one metrics and the one kernel info file.
     if (logger_factory_->IsLegacy()) {
@@ -2079,6 +2090,7 @@ class ZeMetricProfiler {
   std::string data_dir_name_;
   LoggerFactory* logger_factory_;
   bool idle_sampling_;
+  SourceCapture source_capture_;  // --capture-source, filled by ComputeStallMetrics
 };
 
 #endif // VTUNE_LITE_LEVEL_ZERO_METRICS_H_

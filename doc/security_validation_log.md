@@ -15,6 +15,21 @@ logins refer to the development repository.
 
 | Merged | PR | Author | Security-relevant files | Coverage |
 | ------ | -- | ------ | ----------------------- | -------- |
+| 2026-11-17 | #94 [UNITRACE-0] Test that the installed README.md is the one prepared for the release | @bdotan1976 | `.github/workflows/build_and_test.yml` | **untraced** |
+| 2026-11-17 | #93 [UNITRACEI-297] Declare all special member functions where one is user-defined | @bdotan1976 | `src/levelzero/ze_collector.h`, `src/utils/kernel_disassembler.h`, `src/utils/logger_factory.h` | **untraced** |
+| 2026-11-17 | #92 [UNITRACEI-297] Use the iterator returned by insert() for new timestamp caches | @bdotan1976 | `src/chromelogger.h` | **untraced** |
+| 2026-11-17 | #91 [UNITRACEI-297] Protect the ITT event names against concurrent creation | @bdotan1976 | `src/itt/itt_collector.h` | **untraced** |
+| 2026-11-17 | #90 [UNITRACEI-297] Read the command list's in-order flag before releasing the lock | @bdotan1976 | `src/levelzero/ze_collector.h` | **untraced** |
+| 2026-11-17 | #89 [UNITRACEI-297] Keep the collector options out of a type-punning union | @bdotan1976 | `src/collector_options.h` | **untraced** |
+| 2026-11-17 | #88 [UNITRACEI-262] Spell the product name Intel® VTune™ Lite in the documentation | @bdotan1976 | `doc/secure_deployment.md`, `doc/vulnerability_handling.md` | **untraced** |
+| 2026-11-17 | #78 [UNITRACEI-294] Fix for incorrect work-group size for OpenMP workloads. | @Sarbojit2019 | `src/levelzero/ze_collector.h` | **untraced** |
+| 2026-11-17 | #70 [UNITRACEI-169] Add --capture-source to keep the profiled kernel sources | @halon95 | `doc/input_validation_and_error_handling.md`, `src/levelzero/ze_metrics.h`, `src/utils/logger_factory.cc`, `src/utils/logger_factory.h` (+2) | **untraced** |
+| 2026-11-17 | #69 [UNITRACE-0] chore: prepare for public release | @bdotan1976 | `test/test_dashboard_bridge.py` | plan |
+| 2026-11-16 | #83 [UNITRACEI-296] OpenCL: drop the trailing NULs of the device name | @bdotan1976 | `src/opencl/cl_collector.h` | **untraced** |
+| 2026-11-16 | #82 [UNITRACEI-296] Stall sampling: size the sample IP by the device IP version | @bdotan1976 | `src/levelzero/ze_collector.h`, `src/levelzero/ze_metrics.h` | **untraced** |
+| 2026-11-16 | #81 [#0] Bump the github-actions group across 1 directory with 4 updates | @dependabot[bot] | `.github/workflows/build_and_test.yml`, `.github/workflows/dependency_submission.yml` | **untraced** |
+| 2026-11-16 | #80 [UNITRACEI-296] Tell the user when metric data post-processing is in progress | @bdotan1976 | `src/levelzero/ze_collector.h`, `src/levelzero/ze_metrics.h` | **untraced** |
+| 2026-11-16 | #74 [UNITRACEI-285] Reset the graph capture flags of a released command list under graphs_mutex_ | @bdotan1976 | `src/levelzero/ze_collector.h` | **untraced** |
 | 2026-11-15 | #41 [UNITRACEI-271] do not trace the collector's own API calls during FlushData() | @ylachman | `scripts/gen_tracing_callbacks.py`, `src/levelzero/ze_collector.h`, `src/opencl/cl_collector.h`, `src/unicontrol.h` | plan |
 | 2026-11-12 | #72 [UNITRACEI-283] Kernel disassembler: map the second Xe3p core family (0x2301) to IGA_XE3P_XPC | @bdotan1976 | `src/utils/kernel_disassembler.h` | **untraced** |
 | 2026-11-11 | #62 [UNITRACEI-258] Put --result-dir output of each compute node in a <hostname> subfolder | @ElroiIzaks | `.github/workflows/build_and_test.yml`, `src/utils/logger_factory.cc`, `src/utils/logger_factory.h`, `src/utils/utils_host.h` | **untraced** |
