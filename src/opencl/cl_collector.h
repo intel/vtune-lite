@@ -174,8 +174,8 @@ struct ClKernelProfileRecord {
   uint64_t global_instance_id_ = 0;
   uint64_t device_started_;
   uint64_t device_ended_;
-  uint64_t kernel_command_id_ = 0;  // the kernel id of the .ktime record
-  KernelNameParts name_parts_;      // the name parts of the .ktime record
+  std::string kernel_name_;
+  uint64_t kernel_info_id_ = 0;     // the KernelInfoId of kernel_name_ (UniKernelInfoId)
 };
 
 typedef void (*OnClFunctionFinishCallback)(std::vector<uint64_t> *kids, FLOW_DIR flow_dir, API_TRACING_ID api_id, uint64_t started, uint64_t ended);
@@ -298,30 +298,30 @@ inline std::string FormatFloat(float value, int precision = 2) {
   return result;
 }
 
-// The kernel's name in parts (see KernelNameParts).
-inline void GetClKernelNameParts(const ClKernelProps* props, KernelNameParts& parts) {
-  VTUNE_LITE_ASSERT(props != nullptr);
-
-  parts.kernel_ = props->name;
-  parts.shape_.clear();
-  parts.launch_shape_.clear();
-  if (props->simd_width > 0) {
-    parts.shape_ = SimdPrefix(props->simd_width) +
-                  DimsField(props->local_size[0], props->local_size[1], props->local_size[2]);
-    parts.launch_shape_ = DimsField(props->global_size[0], props->global_size[1], props->global_size[2]);
-  } else if (props->bytes_transferred > 0) {
-    parts.launch_shape_ = std::to_string(props->bytes_transferred);
-  }
-}
-
-// The kernel's name with its shapes, e.g. "name[SIMD16 {56; 1; 1} {64; 8; 1}]".
 inline std::string GetVerboseName(const ClKernelProps* props) {
   VTUNE_LITE_ASSERT(props != nullptr);
   VTUNE_LITE_ASSERT(!props->name.empty());
 
-  KernelNameParts parts;
-  GetClKernelNameParts(props, parts);
-  return FullKernelName(parts);
+  std::string result = props->name;
+  if (props->simd_width > 0) {
+    result += "[SIMD";
+    if (props->simd_width == 1) {
+      result += "_ANY";
+    } else {
+      result += std::to_string(props->simd_width);
+    }
+    result += " {" +
+      std::to_string(props->global_size[0]) + "; " +
+      std::to_string(props->global_size[1]) + "; " +
+      std::to_string(props->global_size[2]) + "} {" +
+      std::to_string(props->local_size[0]) + "; " +
+      std::to_string(props->local_size[1]) + "; " +
+      std::to_string(props->local_size[2]) + "}]";
+  } else if (props->bytes_transferred > 0) {
+    result += "[" + std::to_string(props->bytes_transferred) + "]";
+  }
+
+  return result;
 }
 
 inline std::string GetClKernelCommandName(uint64_t id) {
@@ -458,8 +458,8 @@ class ClCollector {
         std::shared_ptr<UniLogger> ktime_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KTIME, dev_kprofile.first, true, true);
         for (const auto &profile : dev_kprofile.second) {
           ktime_logger->Log(KernelTimeRecordText(-1, profile.global_instance_id_,
-                                                 profile.kernel_command_id_, profile.device_started_,
-                                                 profile.device_ended_, profile.name_parts_));
+                                                 profile.kernel_info_id_, profile.device_started_,
+                                                 profile.device_ended_, QuoteField(profile.kernel_name_)));
         }
         ktime_logger->Flush();
       }
@@ -1126,9 +1126,11 @@ class ClCollector {
         ze_started = static_cast<double>(started) / ns_per_cycle;
         ze_ended = static_cast<double>(ended) / ns_per_cycle;
 
+        // Keyed by the full name even when name is the short one (not verbose)
+        const uint64_t kernel_info_id =
+            UniKernelInfoId::GetKernelInfoId(GetVerboseName(&(instance->props)));
         ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended,
-                                  instance->props.kernel_command_id, {}};
-        GetClKernelNameParts(&(instance->props), rec.name_parts_);
+                                  std::move(name), kernel_info_id};
 
         profile_records_.push_back(std::move(rec));
       }
@@ -1412,12 +1414,8 @@ class ClCollector {
       if (it == collector->kprops_.end()) {
         // Set the .kprops values on first sight; kprops_ keeps the first of a repeated
         // name. The module id was recorded at build time; 0 means no binary was dumped.
-        // Stall sampling links its data by kernel id; time-based sampling writes it to
-        // the kernel info file, where id 0 is reserved for idle samples.
-        if (collector->options_.stall_sampling || collector->options_.metric_stream) {
-          instance->props.kernel_command_id = UniKernelId::GetKernelId();
-        }
         if (collector->options_.stall_sampling) {
+          instance->props.kernel_command_id = UniKernelId::GetKernelId();
           instance->props.module_id =
               collector->GetKernelModuleId(instance->props.mangled_name);
         }
@@ -1463,9 +1461,6 @@ class ClCollector {
 
     instance->props.base_addr = 0;
     instance->props.size = 0;
-    if (collector->options_.metric_stream) {
-      instance->props.kernel_command_id = collector->GetTransferKernelId(instance->props.name);
-    }
 
     instance->kernel_id = UniKernelInstanceId::GetKernelInstanceId();
     if (kid) {
@@ -2241,20 +2236,6 @@ class ClCollector {
 
   std::map<std::string, ClKernelProps> kprops_;
   std::string data_dir_name_;
-
-  // Kernel ids of memory commands for time-based sampling, one per command name, so
-  // they do not take id 0, which the kernel info file keeps for idle samples.
-  std::mutex transfer_ids_mutex_;
-  std::map<std::string, uint64_t> transfer_ids_;
-
-  uint64_t GetTransferKernelId(const std::string& name) {
-    const std::lock_guard<std::mutex> lock(transfer_ids_mutex_);
-    auto it = transfer_ids_.find(name);
-    if (it == transfer_ids_.end()) {
-      it = transfer_ids_.insert({name, UniKernelId::GetKernelId()}).first;
-    }
-    return it->second;
-  }
 
   // Module bookkeeping for --stall-sampling; separate from lock_, which is held during flush
   std::mutex module_lock_;

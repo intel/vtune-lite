@@ -30,8 +30,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   {
     std::istringstream in(input);
     KernelTimeRecord record;
-    // A .ktime record is five number fields, then the kernel name, shape and
-    // launch shape, a line each; the reader reads them all.
+    // A .ktime record is five number fields, then the kernel name, a line each;
+    // the reader reads them all.
     while (ReadKernelTimeRecord(in, record)) {
     }
   }

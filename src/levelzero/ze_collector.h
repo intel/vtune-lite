@@ -1191,46 +1191,55 @@ typedef void (*OnZeKernelFinishCallback)(uint64_t kid, uint64_t tid, uint64_t st
 
 ze_result_t (*ZexKernelGetBaseAddress)(ze_kernel_handle_t hKernel, uint64_t *baseAddress) = nullptr;
 
-// The parts of a kernel or command's name (see KernelNameParts): the demangled name, the
-// shape fixed for the kernel id and the shape of this launch. Returns false, with parts
-// untouched, if id is unknown.
-inline bool GetZeKernelCommandNameParts(uint64_t id, const ze_group_count_t& group_count, size_t size,
-                                        KernelNameParts& parts) {
+// The kernel or command's name, quoted (it may contain ","), with its shapes if detailed:
+// "name[SIMD16 {56; 1; 1} {64; 8; 1}]", "name[128000000]" or "name"; "" if id is unknown.
+// If kernel_info_id is given and id is known, it receives the KernelInfoId of the full
+// (detailed) name (see UniKernelInfoId), whether or not detailed is set.
+inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true, uint64_t* kernel_info_id = nullptr) {
+  std::string str;
   kernel_command_properties_mutex_.lock_shared();
   auto it = kernel_command_properties_->find(id);
-  const bool found = (it != kernel_command_properties_->end());
-  if (found) {
-    parts.kernel_ = utils::Demangle(it->second.name_.c_str());
-    parts.shape_.clear();
-    parts.launch_shape_.clear();
-    if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
-      const ZeKernelGroupSize& gs = it->second.group_size_;
-      parts.shape_ = SimdPrefix(it->second.simd_width_) + DimsField(gs.x, gs.y, gs.z);
-      parts.launch_shape_ = DimsField(group_count.groupCountX, group_count.groupCountY,
-                                     group_count.groupCountZ);
+  if (it != kernel_command_properties_->end()) {
+    const std::string name = utils::Demangle(it->second.name_.c_str());
+    std::string shapes;
+    if (detailed || (kernel_info_id != nullptr)) {
+      if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
+        if (it->second.simd_width_ > 0) {
+          shapes += "[SIMD";
+          if (it->second.simd_width_ == 1) {
+            shapes += "_ANY";
+          } else {
+            shapes += std::to_string(it->second.simd_width_);
+          }
+        }
+        shapes = shapes + " {" +
+          std::to_string(group_count.groupCountX) + "; " +
+          std::to_string(group_count.groupCountY) + "; " +
+          std::to_string(group_count.groupCountZ) + "} {" +
+          std::to_string(it->second.group_size_.x) + "; " +
+          std::to_string(it->second.group_size_.y) + "; " +
+          std::to_string(it->second.group_size_.z) + "}]";
+      }
+      else if ((it->second.type_ == KERNEL_COMMAND_TYPE_MEMORY) && (size > 0)) {
+        shapes = "[" + std::to_string(size) + "]";
+      }
     }
-    else if ((it->second.type_ == KERNEL_COMMAND_TYPE_MEMORY) && (size > 0)) {
-      parts.launch_shape_ = std::to_string(size);
+    if (kernel_info_id != nullptr) {
+      *kernel_info_id = UniKernelInfoId::GetKernelInfoId(name + shapes);
     }
+    str = "\"" + name + (detailed ? shapes : std::string()) + "\"";  // quote kernel name
   }
+
   kernel_command_properties_mutex_.unlock_shared();
 
-  return found;
+  return str;
 }
 
-// The quoted name (it may contain ","), with its shapes if detailed:
-// "name[SIMD16 {56; 1; 1} {64; 8; 1}]", "name[128000000]" or "name"; "" if id is unknown.
-inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size, bool detailed = true) {
-  KernelNameParts parts;
-  if (!GetZeKernelCommandNameParts(id, group_count, size, parts)) {
-    return std::string();
-  }
-  return QuoteField(detailed ? FullKernelName(parts) : parts.kernel_);
-}
-
-inline std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size, bool detailed = true) {
+inline std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true, uint64_t* kernel_info_id = nullptr) {
   const ze_group_count_t& gcount = group_count;
-  return GetZeKernelCommandName(id, gcount, size, detailed);
+  return GetZeKernelCommandName(id, gcount, size, detailed, kernel_info_id);
 }
 
 inline uint64_t GetZeKernelId(uint64_t id) {
@@ -2498,12 +2507,12 @@ class ZeCollector {
               exit(-1);
         }
         for (auto& prof : profiles.second) {
-          KernelNameParts kname_parts;
-          GetZeKernelCommandNameParts(prof->kernel_command_id_, prof->group_count_, prof->mem_size_, kname_parts);
+          uint64_t kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+          std::string kname = GetZeKernelCommandName(prof->kernel_command_id_, prof->group_count_, prof->mem_size_, true, &kernel_info_id);
           for (auto& ts : prof->timestamps_) {
             ktime_logger->Log(KernelTimeRecordText(ts.subdevice_id, prof->instance_id_,
-                                                   prof->kernel_command_id_, ts.metric_start,
-                                                   ts.metric_end, kname_parts));
+                                                   kernel_info_id, ts.metric_start,
+                                                   ts.metric_end, kname));
           }
         }
         ktime_logger->Flush();
@@ -2521,9 +2530,8 @@ class ZeCollector {
 #ifdef _WIN32
     // On Windows, L0 may be unloaded by now, so the metric data is saved to
     // <data_dir>/.metrics.<pid>.q and computed in the parent process. Each entry: device id
-    // (int32_t), kernel name size (size_t), kernel name, instance id (uint64_t), kernel id
-    // (uint64_t), shape size (size_t), shape, launch shape size (size_t), launch shape,
-    // metric data size (uint64_t), metric data. The names are KernelNameParts, unquoted.
+    // (int32_t), kernel name size (size_t), kernel name, instance id (uint64_t), kernel info
+    // id (uint64_t), metric data size (uint64_t), metric data.
 
     std::string fpath = logger_factory_->GenerateLogFileName(LOGGER_TYPE_METRICS_QUERY_TEMP);
     // Append: FlushData() can run more than once (an explicit flush and again
@@ -2572,24 +2580,20 @@ class ZeCollector {
           }
         }
 
-        KernelNameParts kname_parts;
-        if (!GetZeKernelCommandNameParts(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_, kname_parts)) {
+        uint64_t kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+        std::string kname = GetZeKernelCommandName(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_, true, &kernel_info_id);
+        if (kname.empty()) {
           // skip invalid kernels; should never get here
           it = global_kernel_profiles_.erase(it);
           continue;
         }
 
-        auto write_string = [&mf](const std::string& str) {
-          size_t str_size = str.size();
-          mf.write(reinterpret_cast<char *>(&(str_size)), sizeof(size_t));
-          mf.write(str.c_str(), str_size);
-        };
         mf.write(reinterpret_cast<char *>(&did), sizeof(int32_t));
-        write_string(kname_parts.kernel_);
+        size_t kname_size = kname.size();
+        mf.write(reinterpret_cast<char *>(&(kname_size)), sizeof(size_t));
+        mf.write(kname.c_str(), kname_size);
         mf.write(reinterpret_cast<char *>(&(it->second.instance_id_)), sizeof(uint64_t));
-        mf.write(reinterpret_cast<char *>(&(it->second.kernel_command_id_)), sizeof(uint64_t));
-        write_string(kname_parts.shape_);
-        write_string(kname_parts.launch_shape_);
+        mf.write(reinterpret_cast<char *>(&kernel_info_id), sizeof(uint64_t));
         uint64_t metrics_size =  it->second.metrics_->size();
         mf.write(reinterpret_cast<char *>(&(metrics_size)), sizeof(uint64_t));
         mf.write(reinterpret_cast<char *>(it->second.metrics_->data()), it->second.metrics_->size());
@@ -2677,8 +2681,8 @@ class ZeCollector {
           }
         }
 
-        KernelNameParts kname_parts;
-        GetZeKernelCommandNameParts(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_, kname_parts);
+        uint64_t kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+        std::string kname = GetZeKernelCommandName(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_, true, &kernel_info_id);
         uint32_t num_samples = 0;
         uint32_t num_metrics = 0;
         ze_result_t status = ZE_FUNC(zetMetricGroupCalculateMultipleMetricValuesExp)(
@@ -2697,7 +2701,7 @@ class ZeCollector {
 
           if (status == ZE_RESULT_SUCCESS) {
             const bool with_sub_device = (num_samples > 1);
-            writer->BeginInstance(kname_parts, it->second.kernel_command_id_, it->second.instance_id_,
+            writer->BeginInstance(kname, kernel_info_id, it->second.instance_id_,
                                   (with_sub_device ? "SubDeviceId, " : "") + counter_header);
             for (uint32_t i = 0; i < num_samples; ++i) {
               uint32_t size = samples[i];

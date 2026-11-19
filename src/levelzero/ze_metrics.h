@@ -37,6 +37,7 @@
 #include "logger_factory.h"
 #include "metric_reporter.h"
 #include "unicontrol.h"
+#include "unikernel.h"
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
@@ -254,30 +255,28 @@ struct ZeDeviceDescriptor {
 
 // ---------------------------------------------------------------------------
 // Intermediate metric query file (.q)
-//   [int32 device][size_t kname_size][kname][uint64 instance_id][uint64 kernel_id]
-//   [size_t shape_size][shape][size_t launch_shape_size][launch_shape]
+//   [int32 device][size_t kname_size][kname][uint64 instance_id][uint64 kernel_info_id]
 //   [uint64 data_size][data]
 // ---------------------------------------------------------------------------
 
 // One record of the intermediate metric query file (.metrics.<pid>.q) the
 // collector writes for each profiled kernel instance (-q/--metric-query):
 //   device_       index of the device in the profiler's device list
-//   name_         the kernel name's parts (KernelNameParts), as
-//                 GetZeKernelCommandNameParts() made them
-//   instance_id_  global kernel instance id
-//   kernel_id_    kernel command id
+//   kernel_name_     the full kernel name as GetZeKernelCommandName() wrote it, quoted
+//   instance_id_     global kernel instance id
+//   kernel_info_id_  the KernelInfoId of the kernel name (UniKernelInfoId)
 //   data_         the raw metric query result, for
 //                 zetMetricGroupCalculateMultipleMetricValuesExp()
 struct MetricQueryRecord {
   int32_t device_ = 0;
-  KernelNameParts name_;
+  std::string kernel_name_;
   uint64_t instance_id_ = 0;
-  uint64_t kernel_id_ = 0;
+  uint64_t kernel_info_id_ = 0;
   std::vector<uint8_t> data_;
 };
 
 // Upper bounds on the sizes a .q record may claim, so a corrupt file cannot drive an
-// allocation of whatever its length fields say. A kernel name (or shape) is far below
+// allocation of whatever its length fields say. A kernel name is far below
 // 64 KB, and a query result never exceeds the profiler's own MAX_METRIC_BUFFER.
 constexpr uint64_t kMaxKernelNameSize = 64 * 1024;
 constexpr uint64_t kMaxMetricRecordSize = 8ULL * 1024ULL * 1024ULL;  // MAX_METRIC_BUFFER
@@ -318,11 +317,9 @@ inline bool ReadMetricQueryRecord(std::istream& in, MetricQueryRecord& record) {
   if (in.gcount() != sizeof(int32_t)) {
     return false;
   }
-  if (!ReadMetricQueryString(in, record.name_.kernel_) ||
+  if (!ReadMetricQueryString(in, record.kernel_name_) ||
       !ReadMetricQueryUint64(in, record.instance_id_) ||
-      !ReadMetricQueryUint64(in, record.kernel_id_) ||
-      !ReadMetricQueryString(in, record.name_.shape_) ||
-      !ReadMetricQueryString(in, record.name_.launch_shape_) ||
+      !ReadMetricQueryUint64(in, record.kernel_info_id_) ||
       !ReadMetricQueryUint64(in, data_size)) {
     return false;
   }
@@ -424,27 +421,27 @@ inline bool ReadKernelPropsRecord(std::istream& in, KernelPropsRecord& record) {
 }
 
 // ---------------------------------------------------------------------------
-// Kernel times (.ktime): sub-device, global instance id, kernel id, metric start,
-// metric end, kernel name, shape, launch shape
+// Kernel times (.ktime): sub-device, global instance id, kernel info id, metric start,
+// metric end, kernel name
 // ---------------------------------------------------------------------------
 
 // One record of a kernel time file (.ktime), one field per line: the sub-device
-// (-1: the whole device), the global kernel instance id, the kernel command id, the
-// metric sampling timestamps at which the kernel started and ended, and the parts of
-// the kernel's name (KernelNameParts, unquoted).
+// (-1: the whole device), the global kernel instance id, the KernelInfoId of the kernel
+// name (UniKernelInfoId), the metric sampling timestamps at which the kernel started and
+// ended, and the full kernel name, quoted.
 struct KernelTimeRecord {
   int32_t subdevice_id_ = 0;
   uint64_t global_instance_id_ = 0;
-  uint64_t kernel_id_ = 0;
+  uint64_t kernel_info_id_ = 0;
   uint64_t metric_start_ = 0;
   uint64_t metric_end_ = 0;
-  KernelNameParts name_;
+  std::string kernel_name_;
 };
 
 // Reads the next record of a .ktime file into record.
 //   in      the .ktime file
 //   record  receives the record
-// Returns true for a complete record of eight lines, with or without a newline after
+// Returns true for a complete record of six lines, with or without a newline after
 // the last one; false at the end of the file, including a truncated last record.
 // Numbers that do not parse read as 0.
 inline bool ReadKernelTimeRecord(std::istream& in, KernelTimeRecord& record) {
@@ -454,13 +451,12 @@ inline bool ReadKernelTimeRecord(std::istream& in, KernelTimeRecord& record) {
       return false;
     }
   }
-  if (!std::getline(in, record.name_.kernel_) || !std::getline(in, record.name_.shape_) ||
-      !std::getline(in, record.name_.launch_shape_)) {
+  if (!std::getline(in, record.kernel_name_)) {
     return false;
   }
   record.subdevice_id_ = std::strtol(field[0].c_str(), nullptr, 0);
   record.global_instance_id_ = std::strtoull(field[1].c_str(), nullptr, 0);
-  record.kernel_id_ = std::strtoull(field[2].c_str(), nullptr, 0);
+  record.kernel_info_id_ = std::strtoull(field[2].c_str(), nullptr, 0);
   record.metric_start_ = std::strtoull(field[3].c_str(), nullptr, 0);
   record.metric_end_ = std::strtoull(field[4].c_str(), nullptr, 0);
   return true;
@@ -678,7 +674,7 @@ class ZeMetricProfiler {
 
         if (status == ZE_RESULT_SUCCESS) {
           const bool with_sub_device = (num_samples > 1);
-          writer.BeginInstance(record.name_, record.kernel_id_, instance_id,
+          writer.BeginInstance(record.kernel_name_, record.kernel_info_id_, instance_id,
                                (with_sub_device ? "SubDeviceId, " : "") + counter_header);
           for (uint32_t i = 0; i < num_samples; ++i) {
             uint32_t size = samples[i];
@@ -978,10 +974,10 @@ class ZeMetricProfiler {
   struct ZeKernelInfo {
     int32_t subdevice_id;
     uint64_t global_instance_id;
-    uint64_t kernel_id;
+    uint64_t kernel_info_id;
     uint64_t metric_start;
     uint64_t metric_end;
-    KernelNameParts name;
+    std::string kernel_name;
   };
 
   static bool CompareInterval(ZeKernelInfo& iv1, ZeKernelInfo& iv2) {
@@ -1535,7 +1531,7 @@ class ZeMetricProfiler {
         ZeKernelInfo info;
         info.subdevice_id = record.subdevice_id_;
         info.global_instance_id = record.global_instance_id_;
-        info.kernel_id = record.kernel_id_;
+        info.kernel_info_id = record.kernel_info_id_;
         if (info.global_instance_id > max_global_instance_id) {
           max_global_instance_id = info.global_instance_id;
         }
@@ -1570,8 +1566,8 @@ class ZeMetricProfiler {
 
         info.metric_end = info.metric_start + elapsed;
 
-        info.name = std::move(record.name_);
-        if ((info.metric_start != 0) && (info.metric_end != 0) && (!info.name.kernel_.empty())) {
+        info.kernel_name = std::move(record.kernel_name_);
+        if ((info.metric_start != 0) && (info.metric_end != 0) && (!info.kernel_name.empty())) {
           kinfo.push_back(std::move(info));
         }
       }
@@ -1615,9 +1611,8 @@ class ZeMetricProfiler {
     }
 
     uint64_t current_instance = (std::numeric_limits<uint64_t>::max)();
-    // Idle samples belong to no kernel: kernel id 0, which no kernel has (ids start at 1)
-    const KernelNameParts idle_name_parts{"NoKernel", "", ""};
-    constexpr uint64_t idle_kernel_id = 0;
+    // Idle samples belong to no kernel: KERNEL_INFO_ID_NO_KERNEL, which no kernel name has
+    const std::string idle_name("\"NoKernel\"");
 
     uint64_t dummy_global_instance_id = max_global_instance_id + min_dummy_instance_id;  // for idle samples
 
@@ -1673,7 +1668,7 @@ class ZeMetricProfiler {
             cur_sampling_ts = ts;
             if ((ts >= kit->metric_start) && (ts <= kit->metric_end)) {
               if (current_instance != kit->global_instance_id) {
-                writer.BeginInstance(kit->name, kit->kernel_id, kit->global_instance_id, counter_header);
+                writer.BeginInstance(kit->kernel_name, kit->kernel_info_id, kit->global_instance_id, counter_header);
                 current_instance = kit->global_instance_id;
               }
 
@@ -1707,9 +1702,12 @@ class ZeMetricProfiler {
                   // so each gap preceding a different kernel becomes its own section
                   if (current_instance != dummy_global_instance_id) {
                     // On the console the section still names the kernel after the gap
-                    writer.BeginInstance(idle_name_parts, idle_kernel_id, dummy_global_instance_id,
-                                         counter_header,
-                                         "NoKernel(Before " + FullKernelName(kit->name) + ")");
+                    const std::string& next_name = kit->kernel_name;  // quoted
+                    const std::string console_name = (next_name.size() > 2)
+                        ? "\"NoKernel(Before " + next_name.substr(1, next_name.size() - 2) + ")\""
+                        : idle_name;
+                    writer.BeginInstance(idle_name, KERNEL_INFO_ID_NO_KERNEL, dummy_global_instance_id,
+                                         counter_header, console_name);
                     current_instance = dummy_global_instance_id;
                   }
 

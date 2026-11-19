@@ -7,7 +7,12 @@
 #ifndef VTUNE_LITE_UNIKERNEL_H
 #define VTUNE_LITE_UNIKERNEL_H
 
+#include <atomic>
+#include <cstdint>
 #include <iostream>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #if BUILD_WITH_OPENCL
   #include <CL/cl.h>
   #include <CL/cl_ext_private.h>
@@ -16,6 +21,7 @@
 
 #define KERNEL_ID_INVALID              0
 #define KERNEL_INSTANCE_ID_INVALID     0
+#define KERNEL_INFO_ID_NO_KERNEL       0   // the KernelInfoId of idle samples ("NoKernel")
 
 class UniKernelId{
   public:
@@ -35,6 +41,28 @@ class UniKernelInstanceId{
 
   private:
     inline static std::atomic<uint64_t> kernel_instance_id_ = 1;  // start with 1
+};
+
+// Ids of the kernel info file (KernelInfoId), one per full kernel name: the demangled
+// name with its shapes, e.g. "name[SIMD16 {56; 1; 1} {64; 8; 1}]" or "name[128000000]",
+// unquoted. A kernel launched with another group count, or a memory command of another
+// size, is another name and so gets another id. Process-wide, so the Level Zero and
+// OpenCL collectors, and all devices of a legacy report, share them.
+class UniKernelInfoId{
+  public:
+    static uint64_t GetKernelInfoId(const std::string& full_name) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto [it, inserted] = kernel_info_ids_.try_emplace(full_name, 0);
+        if (inserted) {
+            it->second = next_kernel_info_id_++;
+        }
+        return it->second;
+    }
+
+  private:
+    inline static std::mutex mutex_;
+    inline static std::unordered_map<std::string, uint64_t> kernel_info_ids_;
+    inline static uint64_t next_kernel_info_id_ = 1;  // 0 is KERNEL_INFO_ID_NO_KERNEL
 };
 
 // Ids for the module binaries dumped for stall sampling. Process-wide rather than
