@@ -196,11 +196,9 @@ def main():
                 print(f'Metrics file {metrics_file} is not found')
                 return 1
 
-        # Classify the first file from the label line that opens its first block. All
-        # three collectors write blocks and all three are comma-separated, so the
-        # discriminator is the label itself: stall sampling names the kernel and the two
-        # values that identify it, while the query and time-based collectors name the
-        # kernel and its instance. analyzeperfmetrics tells them apart for its own
+        # Classify the first file from its metrics table header: stall sampling's is led
+        # by Pid,KernelId,Source, the query and time-based collectors' by
+        # GlobalInstanceId, KernelInfoId. analyzeperfmetrics tells them apart for its own
         # reading, so ask it rather than keeping a second copy of the format here.
         first_metrics_file = metrics_files_paths[0]
         kind = None

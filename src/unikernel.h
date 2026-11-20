@@ -19,9 +19,10 @@
 #endif /* BUILD_WITH_OPENCL */
 #include <level_zero/layers/zel_tracing_api.h>
 
+#include "utils/metric_reporter.h"  // KERNEL_INFO_ID_NO_KERNEL
+
 #define KERNEL_ID_INVALID              0
 #define KERNEL_INSTANCE_ID_INVALID     0
-#define KERNEL_INFO_ID_NO_KERNEL       0   // the KernelInfoId of idle samples ("NoKernel")
 
 class UniKernelId{
   public:

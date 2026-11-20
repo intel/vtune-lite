@@ -1,11 +1,4 @@
 === Device #0 Metrics ===
-
-Kernel, GlobalInstanceId
-"test_kernel[SIMD32 {64; 1; 1} {16; 1; 1}]", 1
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz]
-100000, 200000, 1800
-
-Kernel, GlobalInstanceId
-"test_kernel[SIMD32 {64; 1; 1} {16; 1; 1}]", 2
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz]
-110000, 210000, 1795
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz]
+1, 1, 100000, 200000, 1800
+2, 1, 110000, 210000, 1795

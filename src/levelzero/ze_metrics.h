@@ -37,7 +37,6 @@
 #include "logger_factory.h"
 #include "metric_reporter.h"
 #include "unicontrol.h"
-#include "unikernel.h"
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
@@ -1706,16 +1705,11 @@ class ZeMetricProfiler {
                 ++j; // move to next sample
                 // does not belong to any kernel/command
                 if (idle_sampling_) {
-                  // one idle section per gap: dummy_global_instance_id advances with kit,
-                  // so each gap preceding a different kernel becomes its own section
+                  // one idle instance per gap: dummy_global_instance_id advances with kit,
+                  // so each gap preceding a different kernel gets its own GlobalInstanceId
                   if (current_instance != dummy_global_instance_id) {
-                    // On the console the section still names the kernel after the gap
-                    const std::string& next_name = kit->kernel_name;  // quoted
-                    const std::string console_name = (next_name.size() > 2)
-                        ? "\"NoKernel(Before " + next_name.substr(1, next_name.size() - 2) + ")\""
-                        : idle_name;
                     writer.BeginInstance(idle_name, KERNEL_INFO_ID_NO_KERNEL, dummy_global_instance_id,
-                                         counter_header, console_name);
+                                         counter_header);
                     current_instance = dummy_global_instance_id;
                   }
 

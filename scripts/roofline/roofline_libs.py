@@ -372,7 +372,8 @@ def read_kernel_info(metrics_path):
 
 
 def is_split_profile(rows):
-    """Whether the first table after the metrics banner is a split one, led by GlobalInstanceId."""
+    """Whether this is a vtune-lite metrics report: the first table after the metrics banner
+    is led by GlobalInstanceId."""
     reading = False
     for fields in rows:
         if banner_device(fields) is not None:
@@ -383,7 +384,7 @@ def is_split_profile(rows):
 
 
 def split_to_frame(file_name, rows):
-    """Read a split metrics report into the frame file_to_json makes of the sectioned report.
+    """Read a split metrics report into one frame for file_to_json.
 
     The metrics rows are GlobalInstanceId, KernelInfoId, <counters>. They are joined to the
     kernel info file on KernelInfoId for the kernel's full name, and KernelInfoId is dropped,
@@ -442,81 +443,27 @@ def to_numbers_and_kernels(df):
 def file_to_json(file_name):
     """Read the metrics of a vtune-lite query profile into one flat frame, a row per instance.
 
-    Metrics come in blocks: a label line naming the identity columns the block carries, then
-    those values, then the counter names, then the counter values. The identity is copied
-    onto every counter row so the frame can be grouped by 'Kernel', and because the label is
-    what names the identity columns, the SubDeviceId or Device an older vtune-lite wrote there
-    needs no special case here; a current one writes SubDeviceId as the first counter when
-    there is more than one sub-device.
+    The report is split in two files (split_to_frame): the metrics file has rows led by
+    GlobalInstanceId, KernelInfoId, and the kernel names are in the kernel info file beside
+    it. A current vtune-lite writes SubDeviceId as the first counter when there is more
+    than one sub-device.
 
-    Reading starts at the metrics banner, as it always has: the timing summary ahead of it
-    has a 'Kernel'-headed table of its own that would otherwise be taken for a block. Only
-    kernels are of interest, so rows whose name carries no SIMD width - memory copies and
-    the like - are dropped at the end, as they were when this read the flat format.
-
-    A current vtune-lite writing to a file splits the report instead (split_to_frame): the
-    metrics file has rows led by GlobalInstanceId, and the kernel names are in the kernel
-    info file beside it. Both layouts give the same frame.
+    Reading starts at the metrics banner: the timing summary ahead of it has a table of its
+    own. Only kernels are of interest, so rows whose name carries no SIMD width - memory
+    copies and the like - are dropped at the end.
     """
-    identity_columns = None
-    identity = None
-    columns = None
-    rows = []
-    pending = None
-    reading = False
-
     try:
         with open(file_name, "r", newline="") as file:
             lines = file.readlines()
 
-        if is_split_profile(csv.reader(lines, skipinitialspace=True)):
-            df = split_to_frame(file_name, csv.reader(lines, skipinitialspace=True))
-            if df is None:
-                print(f"Warning: no metric rows found in {file_name}.")
-                return None
-            return to_numbers_and_kernels(df)
-
-        for fields in csv.reader(lines, skipinitialspace=True):
-            if len(fields) == 1 and 'Metrics ==' in fields[0]:
-                reading = True    # a banner, and in a merged file there is one per profile
-                continue
-            if not reading:
-                continue
-            if len(fields) == 0:
-                # The blank line between blocks. Nothing a block is waiting for, so skip it rather
-                # than let it fill the pending identity or counter-header slot: a file truncated
-                # between an identity line and its counter header would otherwise latch an empty
-                # column list and drop every row that follows.
-                continue
-            if fields[0] == 'Kernel':
-                if identity_columns is None:
-                    identity_columns = fields  # identical across every block
-                identity = None
-                pending = 'identity'
-                continue
-            if pending == 'identity':
-                identity = fields[0:len(identity_columns)]
-                pending = 'columns'
-                continue
-            if pending == 'columns':
-                if columns is None:
-                    columns = fields
-                pending = None
-                continue
-            # A counter row of the block in progress. Anything of the wrong width - a stray
-            # banner, a truncated last line - is skipped rather than padded.
-            if columns is not None and identity is not None \
-                    and len(identity) == len(identity_columns) and len(fields) == len(columns):
-                rows.append(identity + fields)
-
-        if not reading:
-            print(f"Warning: marker line 'Metrics ==' not found in {file_name}.")
+        if not is_split_profile(csv.reader(lines, skipinitialspace=True)):
+            print(f"Warning: no 'Metrics ==' banner followed by a GlobalInstanceId table in {file_name}.")
             return None
-        if columns is None:
-            print(f"Warning: no metric blocks found in {file_name}.")
+        df = split_to_frame(file_name, csv.reader(lines, skipinitialspace=True))
+        if df is None:
+            print(f"Warning: no metric rows found in {file_name}.")
             return None
-
-        return to_numbers_and_kernels(pd.DataFrame(rows, columns=identity_columns + columns))
+        return to_numbers_and_kernels(df)
     except FileNotFoundError:
         print(f"The file {file_name} not found.")
     except Exception as e:

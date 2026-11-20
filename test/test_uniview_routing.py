@@ -50,7 +50,7 @@ class RoutingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             forwarded, metrics = self.run_pdf_mode(
                 directory,
-                '\nKernel,Pid,KernelId\n"kernel",1,2\nSource,Offset,Instruction,Dependency,Active[Events]',
+                '\n=== Device #0 Metrics ===\nPid,KernelId,Source,Offset,Instruction,Dependency,Active[Events]',
                 "http://localhost:8000/host/0/7/3/9",
                 ["-n", "3"],
             )
@@ -69,7 +69,7 @@ class RoutingTest(unittest.TestCase):
             config = Path(directory) / "view.txt"
             config.write_text("")
             forwarded, metrics = self.run_pdf_mode(
-                directory, "Kernel,GlobalInstanceId,Active[%]",
+                directory, "GlobalInstanceId,KernelInfoId,Active[%]",
                 "https://localhost:8000/host/0/7/3/9", ["-f", str(config)],
             )
         self.assertEqual(forwarded, ["-f", str(config), "-p", metrics])

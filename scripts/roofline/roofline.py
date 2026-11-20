@@ -42,7 +42,7 @@ def parse_arguments():
 
           2. To use pre-generated metrics files:
 
-             python /path/to/roofline.py --device device_configs/PVC_1tile.csv --compute example/gemm_fp16_flops.1799853  --memory  example/gemm_fp16_bytes.1799860  --output toto
+             python /path/to/roofline.py --device device_configs/PVC_1tile.csv --compute example/gemm_fp16_flops.metrics.1799853.csv  --memory  example/gemm_fp16_bytes.metrics.1799860.csv  --output toto
             
           3. To specify the path to the vtune-lite executable:
              python /path/to/roofline.py  --app ./my_application --device ./device_config.json --output result.html --vtune-lite /path/to/vtune-lite --output toto

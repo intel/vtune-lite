@@ -309,6 +309,18 @@ LegacyLoggerFactory::LegacyLoggerFactory(uint32_t app_id, const std::string& log
         CreateDirectory(dir);
         dir_path_ = dir;
     }
+    // Metrics always go to files: without -o they are named as if -o <app>.csv was
+    // given, in the --output-dir-path directory or the current one. The launcher sets
+    // VTUNE_LITE_AppName, as the -k report is written in the launcher process.
+    if (log_file_.empty()) {
+        std::string app = utils::GetEnv("VTUNE_LITE_AppName");
+        metrics_base_ = SanitizePathComponent(app.empty() ? app_name_ : app, "vtune-lite") + ".csv";
+        if (!dir_path_.empty()) {
+            metrics_base_ = dir_path_ + "/" + metrics_base_;
+        }
+    } else {
+        metrics_base_ = log_file_;
+    }
 }
 
 std::string LegacyLoggerFactory::GetReportDirPath() const {
@@ -435,9 +447,9 @@ std::string LegacyLoggerFactory::GenerateLogFileName(LoggerType type, int32_t de
             return GetChromeTraceFileName();
         case LOGGER_TYPE_METRICS_QUERY:
         case LOGGER_TYPE_METRICS_SAMPLING:
-            return GetMetricsFileName(log_file_, app_id_);
+            return GetMetricsFileName(metrics_base_, app_id_);
         case LOGGER_TYPE_KERNEL_INFO:
-            return GetMetricsFileName(log_file_, app_id_, "kernelinfo");
+            return GetMetricsFileName(metrics_base_, app_id_, "kernelinfo");
         case LOGGER_TYPE_KPROPS:
             return GetDataDirPath() + "/.kprops."  + std::to_string(device_id) + "." + std::to_string(app_id_) + ".txt";
         case LOGGER_TYPE_KTIME:
@@ -462,8 +474,8 @@ std::string LegacyLoggerFactory::GenerateLogFileName(LoggerType type, int32_t de
 RawMetricFiles LegacyLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
     RawMetricFiles result;
     result.temp_ = GetDataDirPath() + "/.metrics." + std::to_string(pid) + ".q";
-    result.metrics_ = GetMetricsFileName(log_file_, pid);
-    result.kernel_info_ = GetMetricsFileName(log_file_, pid, "kernelinfo");
+    result.metrics_ = GetMetricsFileName(metrics_base_, pid);
+    result.kernel_info_ = GetMetricsFileName(metrics_base_, pid, "kernelinfo");
     return result;
 }
 #endif // _WIN32

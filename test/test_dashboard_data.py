@@ -39,10 +39,13 @@ class DataTest(unittest.TestCase):
         self.assertEqual(len(app.metric_plot_layout.children), 1)
         self.assertEqual(app.metric_plot_layout.children[0].children[0].renderers[0].data_source.data["y"], [42.])
 
-    def read(self, source):
+    def read(self, metrics, kernelinfo=None, name="metrics.csv"):
+        """read_metrics() of a metrics file, with its kernel info file beside it if given."""
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "metrics.csv"
-            path.write_text(source)
+            path = Path(directory) / name
+            path.write_text(metrics)
+            if kernelinfo is not None:
+                (Path(directory) / name.replace("metrics", "kernelinfo")).write_text(kernelinfo)
             return app.read_metrics(str(path))
 
     def test_stalls_select_trace_kernel_not_gid_order(self):
@@ -70,16 +73,16 @@ class DataTest(unittest.TestCase):
                                 ("0x100", "0x0100"), ("0x000001a8", "0x01a8"), (256, "0x0100")):
             self.assertEqual(app.fmt_ip(value), expected)
 
-    def test_stall_sections(self):
-        source = (
-            '\nKernel,Pid,KernelId\n"GEMM",7,1\n'
-            'Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
-            '"gemm.cl:12",0x00000080,"mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud","NA",1,2\n'
-            '\nKernel,Pid,KernelId\n"GEMM",7,2\n'
-            'Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
-            '"NA",0x000001a8,"unknown","NA",0,5\n'
+    def test_stall_table(self):
+        metrics = (
+            'Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
+            '7,1,"gemm.cl:12",0x00000080,"mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud","NA",1,2\n'
+            '7,2,"NA",0x000001a8,"unknown","NA",0,5\n'
         )
-        frame = self.read(source)
+        kernelinfo = 'Kernel,Pid,KernelId\n"GEMM",7,1\n"COPY",7,2\n'
+        frame = self.read(metrics, kernelinfo)
+        self.assertEqual(frame["Kernel"].tolist(), ["GEMM", "COPY"])
+        self.assertEqual(frame["Pid"].tolist(), [7, 7])
         self.assertEqual(frame["KernelId"].tolist(), [1, 2])
         self.assertEqual(frame["Instruction"].tolist(), ["mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud", "unknown"])
         self.assertEqual(app.fmt_ip(frame.loc[1, "Offset"]), "0x01a8")
@@ -87,35 +90,51 @@ class DataTest(unittest.TestCase):
         chart = app.build_eu_stall_chart(frame)
         self.assertEqual(len(chart.children), 2)
 
-    def test_stall_sections_with_spaces(self):
-        source = (
-            '\nKernel, Pid, KernelId\n"GEMM", 7, 1\n'
-            'Source, Offset, Instruction, Dependency, Active[Events], SbidStall[Events]\n'
-            '"gemm.cl:12", 0x00000080, "mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud", "NA", 1, 2\n'
+    def test_stall_table_with_spaces(self):
+        metrics = (
+            'Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], SbidStall[Events]\n'
+            '7, 1, "gemm.cl:12", 0x00000080, "mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud", "NA", 1, 2\n'
         )
-        frame = self.read(source)
+        kernelinfo = 'Kernel, Pid, KernelId\n"GEMM", 7, 1\n'
+        frame = self.read(metrics, kernelinfo)
+        self.assertEqual(frame["Kernel"].tolist(), ["GEMM"])
         self.assertEqual(frame["Pid"].tolist(), [7])
         self.assertEqual(frame["KernelId"].tolist(), [1])
         self.assertEqual(frame["Instruction"].tolist(), ["mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud"])
         self.assertEqual(frame["SbidStall[Events]"].tolist(), [2])
 
-    def test_classify_header_row(self):
-        for row in ("Kernel,Pid,KernelId\n", "Kernel, Pid, KernelId\n", " Kernel , Pid , KernelId \n"):
-            self.assertEqual(app.apm.ClassifyHeaderRow(row), "stall", row)
-        for row in ("Kernel, GlobalInstanceId\n", "Kernel ,GlobalInstanceId\n"):
-            self.assertEqual(app.apm.ClassifyHeaderRow(row), "time", row)
-        for row in ("Kernel\n", "Source,Offset\n", "\n", "kernel,pid,kernelid\n"):
-            self.assertIsNone(app.apm.ClassifyHeaderRow(row), row)
+    def test_stall_table_with_repeated_columns_is_skipped(self):
+        metrics = ('Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events],Active[Events]\n'
+                   '7,1,"NA",0x00000080,"unknown","NA",1,2\n')
+        with self.assertRaises(ValueError):    # no frame with data: "No metric data rows"
+            self.read(metrics, 'Kernel,Pid,KernelId\n"GEMM",7,1\n')
 
-    def test_query_sections_of_two_devices(self):
-        source = (
-            "\n=== Device #0 Metrics ===\n\n"
-            'Kernel, GlobalInstanceId\n"kernel,one", 1\nSubDeviceId, GpuTime[ns], CounterA[%]\n'
-            "0, 10, 1.5\n1, 11, 2.5\n"
-            "\n=== Device #1 Metrics ===\n\n"
-            'Kernel, GlobalInstanceId\n"second", 2\nSubDeviceId, GpuTime[ns], CounterB[%]\n0, 20, 99\n'
+    def test_stall_table_without_instruction_is_skipped(self):
+        metrics = 'Pid,KernelId,Source,Offset,Dependency,Active[Events]\n7,1,"NA",0x00000080,"NA",1\n'
+        with self.assertRaises(ValueError):
+            self.read(metrics, 'Kernel,Pid,KernelId\n"GEMM",7,1\n')
+
+    def test_timed_table_with_repeated_columns_is_skipped(self):
+        metrics = "GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuTime[ns]\n1, 0, 10, 11\n"
+        with self.assertRaises(ValueError):
+            self.read(metrics, 'KernelInfoId, Kernel\n0, "GEMM"\n')
+
+    def test_query_of_two_devices(self):
+        metrics = (
+            "\n=== Device #0 Metrics ===\n"
+            "GlobalInstanceId, KernelInfoId, SubDeviceId, GpuTime[ns], CounterA[%]\n"
+            "1, 0, 0, 10, 1.5\n1, 0, 1, 11, 2.5\n"
+            "\n=== Device #1 Metrics ===\n"
+            "GlobalInstanceId, KernelInfoId, SubDeviceId, GpuTime[ns], CounterB[%]\n"
+            "2, 1, 0, 20, 99\n"
         )
-        frame = self.read(source)
+        kernelinfo = (
+            "\n=== Device #0 Metrics ===\n"
+            'KernelInfoId, Kernel\n0, "kernel,one"\n'
+            "\n=== Device #1 Metrics ===\n"
+            'KernelInfoId, Kernel\n1, "second"\n'
+        )
+        frame = self.read(metrics, kernelinfo)
         self.assertEqual(frame["Kernel"].tolist(), ["kernel,one", "kernel,one", "second"])
         self.assertEqual(frame["GlobalInstanceId"].tolist(), [1, 1, 2])
         self.assertEqual(frame["SubDeviceId"].tolist(), [0, 1, 0])
@@ -123,14 +142,23 @@ class DataTest(unittest.TestCase):
         self.assertEqual(frame.loc[2, "CounterB[%]"], 99)
         self.assertTrue(app.pd.isna(frame.loc[2, "CounterA[%]"]))
 
-    def test_time_sections_drop_instance_separators(self):
-        source = (
-            'Kernel, GlobalInstanceId\n"GEMM", 1\nGpuTime[ns], XVE_ACTIVE[%]\n1, 90\n2, 80\n'
-            'Kernel, GlobalInstanceId\n"GEMM", 2\nGpuTime[ns], XVE_ACTIVE[%]\n3, 70\n'
-        )
-        frame = self.read(source)
+    def test_time_table_drops_instance_separators(self):
+        metrics = ("GlobalInstanceId, KernelInfoId, GpuTime[ns], XVE_ACTIVE[%]\n"
+                   "1, 0, 1, 90\n1, 0, 2, 80\n2, 0, 3, 70\n")
+        frame = self.read(metrics, 'KernelInfoId, Kernel\n0, "GEMM"\n')
+        self.assertEqual(frame["Kernel"].tolist(), ["GEMM"] * 3)
         self.assertEqual(frame["GlobalInstanceId"].tolist(), [1, 1, 2])
         self.assertEqual(frame["XVE_ACTIVE[%]"].tolist(), [90, 80, 70])
+
+    def test_classify_header_row(self):
+        # Only the metrics table headers; kernel info headers open no metrics table.
+        for row in ("Pid,KernelId,Source,Offset\n", " Pid , KernelId , Source \n"):
+            self.assertEqual(app.apm.ClassifyHeaderRow(row), "stall", row)
+        for row in ("GlobalInstanceId, KernelInfoId, GpuTime[ns]\n", "GlobalInstanceId ,KernelInfoId,X\n"):
+            self.assertEqual(app.apm.ClassifyHeaderRow(row), "time", row)
+        for row in ("Kernel,Pid,KernelId\n", "Kernel, GlobalInstanceId\n", "KernelInfoId, Kernel\n",
+                    "Source,Offset\n", "\n", "pid,kernelid,source\n"):
+            self.assertIsNone(app.apm.ClassifyHeaderRow(row), row)
 
     def test_no_sections(self):
         with self.assertRaises(ValueError):
@@ -146,51 +174,25 @@ class DataTest(unittest.TestCase):
                       for device, header, last, kind in app.apm.ScanDeviceSections(path)]
             return app.pd.concat(frames, ignore_index=True, sort=False)
 
-    def assert_split_matches_sections(self, sections, metrics, kernelinfo, name="metrics_0.csv"):
-        expected = self.read_frames({"metrics.csv": sections}, "metrics.csv")
-        actual = self.read_frames({name: metrics, name.replace("metrics", "kernelinfo"): kernelinfo}, name)
-        app.pd.testing.assert_frame_equal(actual, expected)
-        return actual
-
-    def test_split_stall_matches_sections(self):
-        sections = (
-            '\nKernel,Pid,KernelId\n"GEMM",7,1\n'
-            'Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
-            '"gemm.cl:12",0x00000080,"mov r1, r2","NA",1,2\n'
-            '\nKernel,Pid,KernelId\n"COPY",7,2\n'
-            'Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
-            '"NA",0x000001a8,"unknown","NA",0,5\n'
-        )
+    def test_split_stall_frame(self):
         metrics = (
             'Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events],SbidStall[Events]\n'
             '7,1,"gemm.cl:12",0x00000080,"mov r1, r2","NA",1,2\n'
             '7,2,"NA",0x000001a8,"unknown","NA",0,5\n'
         )
         kernelinfo = 'Kernel,Pid,KernelId\n"GEMM",7,1\n"COPY",7,2\n'
-        frame = self.assert_split_matches_sections(sections, metrics, kernelinfo)
+        frame = self.read_frames({"metrics_0.csv": metrics, "kernelinfo_0.csv": kernelinfo}, "metrics_0.csv")
+        self.assertEqual(list(frame.columns), ["Kernel", "Pid", "KernelId", "Source", "Offset", "Instruction",
+                                               "Dependency", "Active[Events]", "SbidStall[Events]"])
         self.assertEqual(frame["Kernel"].tolist(), ["GEMM", "COPY"])
+        self.assertEqual(frame["Instruction"].tolist(), ["mov r1, r2", "unknown"])
+        self.assertEqual(frame["Active[Events]"].tolist(), [1, 0])
+        self.assertEqual(str(frame["SbidStall[Events]"].dtype), "int64")
 
-    def test_split_query_of_two_legacy_devices_matches_sections(self):
+    def test_split_query_of_two_legacy_devices(self):
         # Kernel "gemm" runs twice with other group counts: two kernel info rows (ids 0 and 2),
         # each with its full name. The memory copy's size is part of its name. Ids are unique
         # across the devices of the one legacy file.
-        sections = (
-            "\n=== Device #0 Metrics ===\n"
-            '\nKernel, GlobalInstanceId\n"gemm(int, float)[SIMD16 {56; 1; 1} {64; 8; 1}]", 1\n'
-            "SubDeviceId, GpuTime[ns], CounterA[%]\n"
-            "0, 10, 1.5\n1, 11, 2.5\n"
-            '\nKernel, GlobalInstanceId\n"zeCommandListAppendMemoryCopy(M2D)[4096]", 3\n'
-            "SubDeviceId, GpuTime[ns], CounterA[%]\n"
-            "0, 12, 3.5\n1, 13, 4.5\n"
-            '\nKernel, GlobalInstanceId\n"gemm(int, float)[SIMD16 {28; 2; 1} {64; 8; 1}]", 4\n'
-            "SubDeviceId, GpuTime[ns], CounterA[%]\n"
-            "0, 14, 5.5\n1, 15, 6.5\n"
-            '\nKernel, GlobalInstanceId\n"gemm(int, float)[SIMD16 {56; 1; 1} {64; 8; 1}]", 5\n'
-            "SubDeviceId, GpuTime[ns], CounterA[%]\n"
-            "0, 16, 7.5\n1, 17, 8.5\n"
-            "\n=== Device #1 Metrics ===\n"
-            '\nKernel, GlobalInstanceId\n"barrier", 2\nGpuTime[ns], CounterB[%]\n20, 99\n'
-        )
         metrics = (
             "\n=== Device #0 Metrics ===\n"
             "GlobalInstanceId, KernelInfoId, SubDeviceId, GpuTime[ns], CounterA[%]\n"
@@ -211,22 +213,36 @@ class DataTest(unittest.TestCase):
             "\n=== Device #1 Metrics ===\n"
             'KernelInfoId, Kernel\n3, "barrier"\n'
         )
-        self.assert_split_matches_sections(sections, metrics, kernelinfo,
-                                           name="out.metrics.123.txt")
+        frame = self.read_frames({"out.metrics.123.txt": metrics, "out.kernelinfo.123.txt": kernelinfo},
+                                 "out.metrics.123.txt")
+        gemm56 = "gemm(int, float)[SIMD16 {56; 1; 1} {64; 8; 1}]"
+        gemm28 = "gemm(int, float)[SIMD16 {28; 2; 1} {64; 8; 1}]"
+        copy = "zeCommandListAppendMemoryCopy(M2D)[4096]"
+        nan = "-"
+        # Each instance is ended by an all-NaN row (here "-").
+        self.assertEqual(frame["Kernel"].fillna(nan).tolist(),
+                         [gemm56, gemm56, nan, copy, copy, nan, gemm28, gemm28, nan, gemm56, gemm56, nan,
+                          "barrier", nan])
+        self.assertEqual(frame["GlobalInstanceId"].dropna().tolist(), [1, 1, 3, 3, 4, 4, 5, 5, 2])
+        self.assertEqual(frame["SubDeviceId"].dropna().tolist(), [0, 1] * 4)
+        self.assertEqual(frame["CounterA[%]"].dropna().tolist(), [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5])
+        self.assertEqual(frame["CounterB[%]"].dropna().tolist(), [99])
+        self.assertNotIn("KernelInfoId", frame.columns)
 
-    def test_split_time_with_idle_matches_sections(self):
+    def test_split_time_with_idle(self):
         # Idle samples: "NoKernel". No SIMD width: the name has the group size alone.
-        sections = (
-            '\nKernel, GlobalInstanceId\n"NoKernel", 1000001\nQueryBeginTime, XVE_ACTIVE[%]\n5, 0\n'
-            '\nKernel, GlobalInstanceId\n"k {2; 1; 1} {8; 1; 1}]", 1\nQueryBeginTime, XVE_ACTIVE[%]\n'
-            "6, 90\n7, 80\n"
-        )
         metrics = (
             "GlobalInstanceId, KernelInfoId, QueryBeginTime, XVE_ACTIVE[%]\n"
             "1000001, 0, 5, 0\n1, 1, 6, 90\n1, 1, 7, 80\n"
         )
         kernelinfo = 'KernelInfoId, Kernel\n0, "NoKernel"\n1, "k {2; 1; 1} {8; 1; 1}]"\n'
-        self.assert_split_matches_sections(sections, metrics, kernelinfo)
+        frame = self.read_frames({"metrics_0.csv": metrics, "kernelinfo_0.csv": kernelinfo}, "metrics_0.csv")
+        nan = "-"  # the all-NaN row ending each instance
+        self.assertEqual(list(frame.columns), ["Kernel", "GlobalInstanceId", "QueryBeginTime", "XVE_ACTIVE[%]"])
+        self.assertEqual(frame["Kernel"].fillna(nan).tolist(),
+                         ["NoKernel", nan, "k {2; 1; 1} {8; 1; 1}]", "k {2; 1; 1} {8; 1; 1}]", nan])
+        self.assertEqual(frame["QueryBeginTime"].dropna().tolist(), [5, 6, 7])
+        self.assertEqual(frame["XVE_ACTIVE[%]"].dropna().tolist(), [0, 90, 80])
 
     def test_split_legacy_devices_have_their_own_kernel_info_ids(self):
         # The same kernel on two devices: one row, and one id, per device.

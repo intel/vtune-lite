@@ -647,7 +647,7 @@ The **--metric-query [-q]** option enables metric query for each kernel instance
    ```sh
    vtune-lite -q -o perfquery.csv myapp
    ```
-Performance metrics data are stored in **perfquery.\<pid\>.csv** file.
+Performance metrics data are stored in **perfquery.metrics.\<pid\>.csv** file, and the kernel names in **perfquery.kernelinfo.\<pid\>.csv** (see below). The metrics always go to files: without **-o** they are named after the application, as if **-o \<app\>.csv** were given (**myapp.metrics.\<pid\>.csv** and **myapp.kernelinfo.\<pid\>.csv**), in the **--output-dir-path** directory or the current directory if that is not given. An MPI rank's files have its rank after the pid. This holds for **--metric-sampling [-k]** and **--stall-sampling** too.
 
 ![Metric Query!](/doc/images/metric-query.png)
 
@@ -673,8 +673,6 @@ GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFr
 | GlobalInstanceId | Uniquely identifies a kernel dispatch on a device in the process |
 | KernelInfoId | The kernel, as in the kernel info file. Unique in the process, also across the devices of one file |
 
-When the metrics are written to the console rather than to a file, the two are combined in one section per kernel instance: the **Kernel, GlobalInstanceId** line and the kernel's full name and global instance id, then the metric data without the key columns.
-
 By default, counters in **ComputeBasic** metric group are profiled. You can use the **--group [-g]** option to specify a different group. All available metric groups can be listed by **--metric-list** option.
 
 #### Sample Metrics in Time-based Mode
@@ -684,7 +682,7 @@ Different from the **--metric-query [-q]** option, the **--metric-sampling [-k]*
    ```sh
    vtune-lite -k -o perfmetrics.csv myapp
    ```
-Performance metrics data are stored in **perfmetrics.\<pid\>.csv** file.
+Performance metrics data are stored in **perfmetrics.metrics.\<pid\>.csv** and **perfmetrics.kernelinfo.\<pid\>.csv** files.
 
 ![Metric Sampling!](/doc/images/metric-sampling.png)
 
@@ -697,7 +695,7 @@ GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFr
 1, 2, 26666, 31998, 1199, 0.000000, 0.000000
 ```
 
-With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file; each gap has its own global instance id. On the console a gap's section is named after the kernel that follows it, **"NoKernel(Before ...)"**.
+With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file; each gap has its own global instance id.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option, for example:
 
@@ -737,7 +735,7 @@ Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Ev
 | Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known |
 | the rest | One column per stall type, counting the sampled events of that type at this instruction. `Active[Events]` counts executing rather than stalling |
 
-The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its section). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
+The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its kernel info row). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
 
 The report and the `.asm` files name each source as the line information recorded it at build time, and a viewer reads that file from disk as it is now, so after the sources change the lines no longer match. The **--capture-source** option keeps the text that was compiled together with the result: every source file the sampled kernels' line information names is copied into the result directory's `src` subdirectory (`src.<pid>` or `src.<pid>.<rank>` next to the **-o** file otherwise, like `asm`). Each copy is named by its file and parent folder, and gets more parent folders only when two different files would otherwise share a name (or a number, as in `foo_2.h`, when the folders run out). With kernels in `/home/me/proj/gemm/kernel.cpp` and `/home/me/proj/conv/kernel.cpp` and a SYCL header inlined into them:
 

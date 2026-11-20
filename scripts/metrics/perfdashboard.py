@@ -3,6 +3,7 @@
 # Self-contained cutdown dashboard.
 # Features:
 #   - Upload a CSV performance file        (file_csv_input1)
+#     and the kernel info file beside it  (file_kernel_info_input)
 #   - Choose graph display mode            (graph_mode_group)
 #   - Select counters to visualise         (counter_multi_choice)
 #
@@ -720,7 +721,10 @@ def show_counter_series_stack(metric_name, counter_series_1, counter_series_2=No
 
 # ── Widgets ───────────────────────────────────────────────────────────────────
 
-file_csv_input1 = FileInput(accept=".csv", width=400)
+file_csv_input1 = FileInput(title="Metrics file", accept=".csv", width=400)
+# The kernel info file vtune-lite writes beside the metrics file (kernelinfo in place of
+# metrics in its name); it names the kernels. Optional: without it they are "unknown".
+file_kernel_info_input = FileInput(title="Kernel info file (optional)", accept=".csv", width=400)
 compare_kernel_input = TextInput(title="Compare With", max_width=400, sizing_mode="stretch_width")
 kernel_name = Div(text="", sizing_mode="stretch_width", styles={"overflow-wrap": "anywhere"})
 compare_kernel_name = Div(text="", sizing_mode="stretch_width", styles={"overflow-wrap": "anywhere"})
@@ -779,9 +783,10 @@ GRAPH_MODES = ["plotOverlaid", "plotAllSampleAsTabs", "plotAllSampleAsStack"]
 def read_metrics(path):
     """Read every device's metric table in *path* into one frame, aligned by column name.
 
-    The sections are parsed by analyzeperfmetrics, which reads all three layouts vtune-lite
-    writes: query, time-based and stall. The all-NaN rows it ends each instance with are
-    dropped; the dashboard tells instances apart by GlobalInstanceId.
+    The tables are parsed by analyzeperfmetrics, which reads all three layouts vtune-lite
+    writes: query, time-based and stall, the kernel names coming from the kernel info file
+    beside *path*. The all-NaN rows it ends each instance with are dropped; the dashboard
+    tells instances apart by GlobalInstanceId.
     """
     frames = [apm.ReadMetricFrame(path, header, last, kind, device)
               for device, header, last, kind in apm.ScanDeviceSections(path)]
@@ -822,15 +827,37 @@ def index_kernels(df):
     metric_plot_layout.children = []
 
 
+# The uploaded files, decoded; either may come first.
+uploaded_metrics = None
+uploaded_kernel_info = None
+
+
 def upload_csv_input1(attr, old, new):
+    global uploaded_metrics
+    uploaded_metrics = base64.b64decode(new)
+    load_uploads()
+
+
+def upload_kernel_info_input(attr, old, new):
+    global uploaded_kernel_info
+    uploaded_kernel_info = base64.b64decode(new)
+    if uploaded_metrics is not None:  # re-read the metrics with the kernel names
+        load_uploads()
+
+
+def load_uploads():
     global df_input1, df_kernel, df_kernel2, csv1_col_map
 
     try:
-        # The parsers read by line number from a path, so the upload goes to a file.
+        # The parsers read by line number from a path, so the uploads go to files, named
+        # so that apm.KernelInfoPath() pairs them.
         with tempfile.TemporaryDirectory() as tmpdir:
-            path = osp.join(tmpdir, "upload.csv")
+            path = osp.join(tmpdir, "upload.metrics.csv")
             with open(path, "wb") as upload:
-                upload.write(base64.b64decode(new))
+                upload.write(uploaded_metrics)
+            if uploaded_kernel_info is not None:
+                with open(osp.join(tmpdir, "upload.kernelinfo.csv"), "wb") as upload:
+                    upload.write(uploaded_kernel_info)
             df_input1 = read_metrics(path)
     except Exception as e:
         print("Error: Could not read file as CSV.", e)
@@ -1065,6 +1092,7 @@ def graph_mode_changed(attr, old, new):
 # ── Wire up callbacks ─────────────────────────────────────────────────────────
 
 file_csv_input1.on_change('value', upload_csv_input1)
+file_kernel_info_input.on_change('value', upload_kernel_info_input)
 compare_kernel_input.on_change('value', kernel_id_callback)
 counter_multi_choice.on_change("value", counter_selection_callback)
 graph_mode_group.on_change("active", graph_mode_changed)
@@ -1077,6 +1105,7 @@ controls = column(
     compare_kernel_input,
     compare_kernel_name,
     file_csv_input1,
+    file_kernel_info_input,
     status_div,
     sizing_mode="stretch_width",
 )
@@ -1136,6 +1165,7 @@ else:
 
     if startup_args.csv_path:
         file_csv_input1.visible = False
+        file_kernel_info_input.visible = False
         curdoc().title = "vtune-lite Counter Viewer"
 
     curdoc().add_root(layout)

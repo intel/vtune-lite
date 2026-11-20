@@ -124,9 +124,10 @@ class BridgeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             metrics = Path(directory) / "metrics.csv"
             metrics.write_text(
-                'Kernel, GlobalInstanceId\n"kernel", 9\nSubDeviceId, QueryBeginTime[ns], Counter[%]\n0, 100, 42\n'
-                'Kernel, GlobalInstanceId\n"other", 4\nSubDeviceId, QueryBeginTime[ns], Counter[%]\n0, 200, 12\n'
+                "GlobalInstanceId, KernelInfoId, SubDeviceId, QueryBeginTime[ns], Counter[%]\n"
+                "9, 0, 0, 100, 42\n4, 1, 0, 200, 12\n"
             )
+            (Path(directory) / "kernelinfo.csv").write_text('KernelInfoId, Kernel\n0, "kernel"\n1, "other"\n')
             args = SimpleNamespace(input=str(metrics), trace=None, eustall=False)
             loop = IOLoop()
             server = create_server(args, loop, port=0)

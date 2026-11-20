@@ -257,6 +257,9 @@ protected:
 
 private:
     const std::string log_file_;
+    // The -o file, or the default <app>.csv when there is none: what the metric file
+    // names are made of (GetMetricsFileName()).
+    std::string metrics_base_;
 };
 
 class ResultDirLoggerFactory : public LoggerFactory {

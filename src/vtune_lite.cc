@@ -1503,6 +1503,23 @@ int main(int argc, char *argv[]) {
   }
   app_args.push_back(nullptr);
 
+  // The application's name, for the default metric file names (no -o). Set before any
+  // LoggerFactory is created: the -k and stall reports are written here, where the
+  // process name is vtune-lite, and the -q report in the application, which inherits it.
+  {
+    std::string app_name = CXX_STD_FILESYSTEM_NAMESPACE::path(app_args[0]).filename().string();
+#ifdef _WIN32
+    if (app_name.size() > 4) {
+      std::string ext = app_name.substr(app_name.size() - 4);
+      for (auto& c : ext) c = static_cast<char>(tolower(c));
+      if (ext == ".exe") {
+        app_name.resize(app_name.size() - 4);
+      }
+    }
+#endif /* _WIN32 */
+    utils::SetEnv("VTUNE_LITE_AppName", app_name.c_str());
+  }
+
   CreateConfigLog(vtune_lite_version, vtune_lite_args, app_args);
 
   // This run's metric control id, always fresh: an id inherited from an

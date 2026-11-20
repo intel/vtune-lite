@@ -255,32 +255,22 @@ def ParseArguments(argv):
 
     return argparser.parse_args(argv)
 
-# Every collector writes sections, one per kernel (stall sampling) or kernel instance
-# (query, time-based sampling), each opened by a label line naming its identity columns:
-#     Kernel,Pid,KernelId           stall sampling
-#     Kernel, GlobalInstanceId      query and time-based sampling
-# (a query section has a row per sub-device, and a first column SubDeviceId only if there
-# is more than one). The stall label is matched in full, first; a first column of
-# "Kernel" routes the other two to one reader.
-# Labels are compared field by field, ignoring spacing (NormalizeFields).
-#
-# Written to a file, the report is instead split in two tables joined by key columns:
-# the metrics file has one flat table led by the key, and its kernel info file
-# (KernelInfoPath) a row per kernel:
+# A metric report is split in two tables joined by key columns: the metrics file has one
+# flat table led by the key, and its kernel info file (KernelInfoPath) a row per kernel:
 #     metrics                              kernel info
 #     Pid,KernelId,Source,...              Kernel,Pid,KernelId      stall sampling
 #     GlobalInstanceId, KernelInfoId, ...  KernelInfoId, Kernel     query, time-based
-# For query and time-based sampling the kernel info row has the kernel's full name (one
-# row per kernel and launch shape), and the frame is the one the sectioned format gives.
+# (a query table has a row per sub-device, and a SubDeviceId column after the key only
+# if there is more than one). For query and time-based sampling the kernel info row has
+# the kernel's full name (one row per kernel and launch shape). Headers are compared
+# field by field, ignoring spacing (NormalizeFields).
 
-# A stall section's identity, copied onto its rows. Pid and KernelId also name the
-# kernel's <device>.<pid>.<kernel id>.asm file.
+# A stall kernel's identity, its kernel info row, copied onto its rows. Pid and KernelId
+# also name the kernel's <device>.<pid>.<kernel id>.asm file.
 STALL_IDENTITY_COLUMNS = ["Kernel", "Pid", "KernelId"]
 # The instruction columns the stall report reads.
 STALL_REQUIRED_COLUMNS = ["Source", "Offset", "Instruction", "Dependency"]
 
-# The first column of every label line, and of no other line.
-BLOCK_LABEL_FIRST_COLUMN = "Kernel"
 # The first column of a query or time-based kernel info file's header.
 TIMED_KERNEL_INFO_FIRST_COLUMN = "KernelInfoId"
 
@@ -301,25 +291,12 @@ def NormalizeFields(fields):
     """Fields stripped of surrounding whitespace; applied once per row, before any comparison."""
     return [f.strip() for f in fields]
 
-def IsBlockLabel(fields):
-    """Whether the normalized fields open a section: a first column of Kernel and at least one more.
-
-    Only the first column is checked; the rest name the identity columns, whatever they are.
-    """
-    return ((len(fields) >= 2) and (fields[0] == BLOCK_LABEL_FIRST_COLUMN))
-
 def ClassifyHeaderRow(row):
-    """The kind of table a label line opens: "stall", "time" or None."""
-    fields = NormalizeFields(next(csv.reader([row], skipinitialspace = True), []))
-    if (fields == STALL_IDENTITY_COLUMNS):
-        return "stall"
-    if (IsBlockLabel(fields)):
-        return "time"
-
-    return SplitHeaderKind(fields)
+    """The kind of metrics table a header line opens: "stall", "time" or None."""
+    return SplitHeaderKind(NormalizeFields(next(csv.reader([row], skipinitialspace = True), [])))
 
 def SplitHeaderKind(fields):
-    """The kind of split metrics table the normalized fields head: "stall", "time" or None."""
+    """The kind of metrics table the normalized fields head: "stall", "time" or None."""
     if (fields[0 : len(STALL_KEY_COLUMNS) + 1] == STALL_KEY_COLUMNS + [STALL_FIRST_COLUMN]):
         return "stall"
     if ((len(fields) > len(TIMED_KEY_COLUMNS))
@@ -345,7 +322,7 @@ def KernelInfoKey(kind, info_row):
     return tuple(info_row[1:3]) if (kind == "stall") else (info_row[0],)
 
 def MetricsRowKey(kind, row):
-    """The kernel info key of a split metrics row (see KernelInfoKey)."""
+    """The kernel info key of a metrics row (see KernelInfoKey)."""
     return tuple(row[0:2]) if (kind == "stall") else (row[1],)
 
 def BannerDevice(line):
@@ -388,7 +365,9 @@ def ReadKernelInfo(metrics_path, device, kind = "stall"):
             for fields in csv.reader([line], skipinitialspace = True):
                 fields = NormalizeFields(fields)
                 # A stall row is Kernel,Pid,KernelId; a timed one KernelInfoId, Kernel.
-                if ((len(fields) < (3 if (kind == "stall") else 2)) or IsBlockLabel(fields)
+                # The headers are skipped.
+                if ((len(fields) < (3 if (kind == "stall") else 2))
+                        or (fields == STALL_IDENTITY_COLUMNS)
                         or (fields[0] == TIMED_KERNEL_INFO_FIRST_COLUMN)):
                     continue
                 names[KernelInfoKey(kind, fields)] = fields
@@ -397,12 +376,12 @@ def ReadKernelInfo(metrics_path, device, kind = "stall"):
     return sections.get(device) or sections[None] or None
 
 def ReadSplitRows(inputfile, header, last, kind, device):
-    """Read one device's split metrics table, lines header to last, into [(columns, rows)].
+    """Read one device's metrics table, lines header to last, into [(columns, rows)].
 
     The kernel's name, from device's section of the kernel info file, leads every row and
-    "Kernel" the columns. For a query or time-based table the name is the full one
-    the one in the kernel info row and KernelInfoId is dropped, leaving the columns
-    Kernel, GlobalInstanceId, ... the sectioned format has.
+    "Kernel" the columns. For a query or time-based table the name is the full one in the
+    kernel info row and KernelInfoId is dropped, leaving the columns
+    Kernel, GlobalInstanceId, ...
     A repeated header with other columns (query's optional SubDeviceId) starts a new chunk.
     """
     infos = ReadKernelInfo(inputfile, device, kind)
@@ -423,6 +402,9 @@ def ReadSplitRows(inputfile, header, last, kind, device):
     chunks = []
     header_fields = None
     with open(inputfile, "r", newline = "") as f:
+        # Sliced lazily by line, since the table is bounded by line numbers. The csv
+        # module handles the quoted cells, which contain commas; skipinitialspace lets
+        # the ", " delimiter through.
         for fields in csv.reader(islice(f, header, last), skipinitialspace = True):
             if (len(fields) == 0):
                 continue
@@ -439,7 +421,7 @@ def ReadSplitRows(inputfile, header, last, kind, device):
     return chunks
 
 def ScanFirstHeader(inputfile):
-    """(line, kind) of the first label line of a one-device file, or (None, None)."""
+    """(line, kind) of the first metrics table header of a one-device file, or (None, None)."""
     with open(inputfile, "r") as f:
         for linenum, row in enumerate(f):
             kind = ClassifyHeaderRow(row)
@@ -452,8 +434,8 @@ def ScanDeviceSections(inputfile):
     """Locate every device's metric table in a metrics file.
 
     Returns a list of (device, header, last, kind): header is the 0-based line of the
-    device's first label line, last the line after its table (None for the end of the
-    file), and kind ClassifyHeaderRow's. A device with no label line is left out.
+    device's first table header, last the line after its table (None for the end of the
+    file), and kind ClassifyHeaderRow's. A device with no table header is left out.
     """
     sections = []
     device = 0		# a file with no banner at all is one unnamed device
@@ -484,64 +466,19 @@ def ScanDeviceSections(inputfile):
 def UniqueColumns(columns, inputfile):
     """Check that no column name in a metric table repeats.
 
-    columns: the table's column names, identity columns included.
+    columns: the table's column names, Kernel included.
     inputfile: the CSV path, used only in the warning.
     Returns True if every name is unique. Otherwise prints a "Skipping a metric table
-    with repeated column names" warning and returns False; ReadStallFrame and
-    ReadTimedFrame then return an empty DataFrame for that table.
+    with repeated column names" warning and returns False; ReadSplitStallFrame and
+    ReadSplitTimedFrame then return an empty DataFrame for the table.
     """
     if (len(set(columns)) == len(columns)):
         return True
     print(f"Warning: Skipping a metric table with repeated column names in {inputfile}.")
     return False
 
-def ReadStallFrame(inputfile, header, last):
-    """Read one device's stall sections, lines header to last, into one frame.
-
-    Each section's Kernel, Pid and KernelId are copied onto its rows. The csv module
-    handles the quoted cells, which contain commas; skipinitialspace lets a ", " delimiter
-    through too.
-    """
-    identity = None
-    columns = None
-    rows = []
-    pending = None
-
-    with open(inputfile, "r", newline = "") as f:
-        # Sliced lazily by line, since the table is bounded by line numbers.
-        for fields in csv.reader(islice(f, header, last), skipinitialspace = True):
-            if (len(fields) == 0):
-                # The blank line between sections, which must not fill a pending slot.
-                continue
-            fields = NormalizeFields(fields)
-            if (fields == STALL_IDENTITY_COLUMNS):
-                pending = "identity"
-                continue
-            if (pending == "identity"):
-                identity = fields[0 : len(STALL_IDENTITY_COLUMNS)]
-                pending = "columns"
-                continue
-            if (pending == "columns"):
-                if (columns is None):
-                    columns = fields		# identical across every block
-                pending = None
-                continue
-            # A row of the current section; wrong-width lines are skipped.
-            if ((columns is not None) and (identity is not None)
-                    and (len(identity) == len(STALL_IDENTITY_COLUMNS)) and (len(fields) == len(columns))):
-                rows.append(identity + fields)
-
-    if ((columns is None) or not UniqueColumns(STALL_IDENTITY_COLUMNS + columns, inputfile)):
-        return pd.DataFrame()
-    missing = [c for c in STALL_REQUIRED_COLUMNS if c not in columns]
-    if (len(missing) > 0):
-        print(f"Warning: Skipping a stall table without {', '.join(missing)} in {inputfile}.")
-        return pd.DataFrame()
-
-    return StallFrame(rows, STALL_IDENTITY_COLUMNS + columns)
-
 def StallFrame(rows, columns):
-    """A stall frame of rows, columns being the identity columns then a section's."""
+    """A stall frame of rows, columns being the identity columns then the table's."""
     df = pd.DataFrame(rows, columns = columns)
 
     # The counts to integers; the text columns stay strings, "NA" included.
@@ -561,61 +498,21 @@ def ConcatFrames(frames):
     return pd.concat(frames, ignore_index = True, sort = False)
 
 def ReadSplitStallFrame(inputfile, header, last, device):
-    """Read one device's split stall table into the frame ReadStallFrame makes of sections."""
-    return ConcatFrames([StallFrame(rows, columns)
-                         for columns, rows in ReadSplitRows(inputfile, header, last, "stall", device)])
+    """Read one device's stall table into one frame, Kernel, Pid and KernelId leading each row.
 
-def ReadTimedFrame(inputfile, header, last):
-    """Read one device's query or time-based sections, lines header to last, into one frame.
-
-    Each section (label, identity, counter names, one row per sample, or one for query) has
-    its identity, whose columns the label names, copied onto its rows. Instances are ended
-    by an all-NaN row. skipinitialspace matches the writer's ", " delimiter.
+    An empty frame, with a warning, if a header repeats a column name or lacks one of
+    STALL_REQUIRED_COLUMNS.
     """
-    identity_columns = None
-    identity = None
-    columns = None
-    rows = []
-    pending = None
+    chunks = ReadSplitRows(inputfile, header, last, "stall", device)
+    for columns, rows in chunks:
+        if (not UniqueColumns(columns, inputfile)):
+            return pd.DataFrame()
+        missing = [c for c in STALL_REQUIRED_COLUMNS if c not in columns]
+        if (len(missing) > 0):
+            print(f"Warning: Skipping a stall table without {', '.join(missing)} in {inputfile}.")
+            return pd.DataFrame()
 
-    with open(inputfile, "r", newline = "") as f:
-        # Sliced lazily by line, since the table is bounded by line numbers.
-        for fields in csv.reader(islice(f, header, last), skipinitialspace = True):
-            if (len(fields) == 0):
-                # The blank line between sections, which must not fill a pending slot.
-                continue
-            fields = NormalizeFields(fields)
-            if (IsBlockLabel(fields)):
-                # A new section: end the previous instance with an all-NaN row.
-                if (len(rows) > 0):
-                    rows.append([float("nan")] * len(rows[-1]))
-                if (identity_columns is None):
-                    identity_columns = fields		# identical across every block
-                identity = None
-                pending = "identity"
-                continue
-            if (pending == "identity"):
-                identity = fields[0 : len(identity_columns)]
-                pending = "columns"
-                continue
-            if (pending == "columns"):
-                if (columns is None):
-                    columns = fields		# identical across every block
-                pending = None
-                continue
-            # A row of the current section; wrong-width lines are skipped.
-            if ((columns is not None) and (identity is not None)
-                    and (len(identity) == len(identity_columns)) and (len(fields) == len(columns))):
-                rows.append(identity + fields)
-
-    if ((columns is None) or not UniqueColumns(identity_columns + columns, inputfile)):
-        return pd.DataFrame()
-
-    # End the last instance too.
-    if (len(rows) > 0):
-        rows.append([float("nan")] * (len(identity_columns) + len(columns)))
-
-    return TimedFrame(rows, identity_columns + columns)
+    return ConcatFrames([StallFrame(rows, columns) for columns, rows in chunks])
 
 def TimedFrame(rows, columns):
     """A query or time-based frame of rows; everything but Kernel to numbers."""
@@ -627,12 +524,16 @@ def TimedFrame(rows, columns):
     return df
 
 def ReadSplitTimedFrame(inputfile, header, last, device):
-    """Read one device's split query or time-based table into the frame ReadTimedFrame makes.
+    """Read one device's query or time-based table into one frame.
 
-    As there, each instance is ended by an all-NaN row.
+    The columns are Kernel, GlobalInstanceId, then the table's; each instance is ended by
+    an all-NaN row. An empty frame, with a warning, if a header repeats a column name.
     """
+    chunks = ReadSplitRows(inputfile, header, last, "time", device)
     frames = []
-    for columns, rows in ReadSplitRows(inputfile, header, last, "time", device):
+    for columns, rows in chunks:
+        if (not UniqueColumns(columns, inputfile)):
+            return pd.DataFrame()
         ended = []
         for index, row in enumerate(rows):
             if ((index > 0) and (row[1] != rows[index - 1][1])):	# row[1] is the key
@@ -644,24 +545,15 @@ def ReadSplitTimedFrame(inputfile, header, last, device):
 
     return ConcatFrames(frames)
 
-def IsSplitTable(inputfile, header):
-    """Whether the table whose first header is on line header is a split metrics table."""
-    with open(inputfile, "r", newline = "") as f:
-        for fields in csv.reader(islice(f, header, header + 1), skipinitialspace = True):
-            return (SplitHeaderKind(NormalizeFields(fields)) is not None)
-
-    return False
-
 def ReadMetricFrame(inputfile, header, last, kind, device):
-    """Read device's metric table, lines header to last, in either layout.
+    """Read device's metric table, lines header to last.
 
     device (ScanDeviceSections') picks the device's section of a legacy kernel info file.
     """
-    split = IsSplitTable(inputfile, header)
     if (kind == "stall"):
-        return ReadSplitStallFrame(inputfile, header, last, device) if split else ReadStallFrame(inputfile, header, last)
+        return ReadSplitStallFrame(inputfile, header, last, device)
 
-    return ReadSplitTimedFrame(inputfile, header, last, device) if split else ReadTimedFrame(inputfile, header, last)
+    return ReadSplitTimedFrame(inputfile, header, last, device)
 
 def StallColumns(df):
     """The stall count columns: those after Dependency, except Active[Events]."""

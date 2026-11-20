@@ -1,0 +1,5 @@
+
+=== Device #0 Metrics ===
+KernelInfoId, Kernel
+1, "binary_test[SIMD16 {1; 1; 1} {4; 2; 1}]"
+2, "hgemm_nocopy_nn_64x40_4x8[SIMD16 {56; 1; 1} {64; 8; 1}]"

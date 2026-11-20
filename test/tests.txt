@@ -343,6 +343,13 @@ command  = run_test.py ze_gemm 4096
 scenario = -k
 scenario = -q
 
+# Without -o the metric report still goes to files, named after the application:
+# ze_gemm.metrics.<pid>.csv and ze_gemm.kernelinfo.<pid>.csv.
+[ze_gemm_metric_default_names]
+command  = run_test.py --default-metric-names ze_gemm 4096
+scenario = -k
+scenario = -q
+
 # The submitter stays alive without making more L0 calls while another thread
 # resets/destroys its regular list. The -q checker requires actual metric rows.
 [ze_gemm_metric_thread_reset]
