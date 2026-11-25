@@ -109,11 +109,32 @@ macro(FindHeadersPath TARGET L0_GEN_SCRIPT GEN_FILE_NAME custom_target)
 endmacro()
 
 # Get Git Commit Hash
+set(VTUNE_LITE_COMMIT_HASH "" CACHE STRING "Commit hash to embed instead of querying git (e.g. for source-archive builds)")
+if(NOT "${VTUNE_LITE_COMMIT_HASH}" STREQUAL "" AND
+   NOT "${VTUNE_LITE_COMMIT_HASH}" MATCHES "^[0-9A-Za-z._+-]+$")
+  message(FATAL_ERROR "Invalid VTUNE_LITE_COMMIT_HASH: ${VTUNE_LITE_COMMIT_HASH}")
+endif()
+if(NOT VTUNE_LITE_COMMIT_HASH)
+  find_package(Git QUIET)
+  set(_vtune_lite_git_rc 1)
+  if(GIT_FOUND)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${PROJECT_SOURCE_DIR}" rev-parse HEAD
+                    RESULT_VARIABLE _vtune_lite_git_rc OUTPUT_QUIET ERROR_QUIET)
+  endif()
+  if(NOT _vtune_lite_git_rc EQUAL 0)
+    message(WARNING "Cannot determine git commit hash of ${PROJECT_SOURCE_DIR}; "
+                    "the version string will report \"unknown\". Set -DVTUNE_LITE_COMMIT_HASH=<hash> to override.")
+  endif()
+endif()
+
 macro(GetGitCommitHash TARGET GET_COMMIT_HASH_SCRIPT COMMIT_HASH_FILE_NAME target)
 
   add_custom_target(${target} ALL DEPENDS ${CMAKE_BINARY_DIR}/${COMMIT_HASH_FILE_NAME})
   add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/${COMMIT_HASH_FILE_NAME}
-                     COMMAND "${Python_EXECUTABLE}" ${GET_COMMIT_HASH_SCRIPT} ${CMAKE_BINARY_DIR} ${COMMIT_HASH_FILE_NAME})
+                     COMMAND "${Python_EXECUTABLE}" ${GET_COMMIT_HASH_SCRIPT} ${CMAKE_BINARY_DIR} ${COMMIT_HASH_FILE_NAME}
+                             "${PROJECT_SOURCE_DIR}" ${VTUNE_LITE_COMMIT_HASH}
+                     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+                     VERBATIM)
   add_dependencies(${TARGET} ${target})
 endmacro()
 
@@ -136,6 +157,12 @@ option(BUILD_WITH_PERFETTO "Build with support for Perfetto protobuf trace outpu
 # The fuzz targets (test/fuzz/cpp, clang only) include the vtune-lite sources, so they build
 # here, against the same include paths and generated headers as vtune-lite.
 option(VTUNE_LITE_BUILD_FUZZ "Build the libFuzzer targets in test/fuzz/cpp" OFF)
+# README.md is installed with the product. For the open-source release the text it
+# marks with OSS-STRIP-BEGIN / OSS-STRIP-END is left out (cmake/OssStrip.cmake).
+option(VTUNE_LITE_OSS_STRIP_DOCS "Install README.md without its OSS-STRIP-BEGIN/END blocks" OFF)
+# The vtune-lite(1) manual page (doc/vtune-lite.1.in) is generated and installed
+# with the product by the packaging builds; a plain build leaves it out.
+option(VTUNE_LITE_INSTALL_MAN_PAGE "Generate and install the vtune-lite(1) manual page" OFF)
 if (BUILD_WITH_PERFETTO)
   include(${PROJECT_SOURCE_DIR}/cmake/Perfetto.cmake)
   SetupPerfetto()  # clears BUILD_WITH_PERFETTO (degrade to JSON-only) on any failure
@@ -450,6 +477,7 @@ configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/pvc/L1ProfileWrites.
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/pvc/L1ProfileSlmBankConflicts.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/pvc/L1ProfileSlmBankConflicts.txt COPYONLY)
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/bmg/ComputeBasic.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/bmg/ComputeBasic.txt COPYONLY)
 configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/bmg/MemoryProfile.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/bmg/MemoryProfile.txt COPYONLY)
+configure_file(${PROJECT_SOURCE_DIR}/scripts/metrics/config/cri/ComputeBasic.txt ${CMAKE_BINARY_DIR}/scripts/metrics/config/cri/ComputeBasic.txt COPYONLY)
 
 # Installation
 # Note: CMake will ignore not relevant DESTINATION (e.g., LIBRARY DESTINATION
@@ -505,3 +533,43 @@ install(FILES ${PROJECT_SOURCE_DIR}/third-party-programs.txt
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/
         DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/third_party
         COMPONENT VtuneLite_Runtime)
+# README.md, generated into the build tree so that the open-source release can
+# install it without the text marked for removal, and the images and example
+# files it refers to, under the same paths as in the repository. The links to
+# them are made relative to the installed README.md.
+include(${PROJECT_SOURCE_DIR}/cmake/OssStrip.cmake)
+vtune_lite_oss_strip("${PROJECT_SOURCE_DIR}/README.md"
+                     "${PROJECT_BINARY_DIR}/install_docs/README.md"
+                     "${VTUNE_LITE_OSS_STRIP_DOCS}"
+                     /doc/images/ /examples/kmdprobes/ /examples/metricconfig/)
+install(FILES ${PROJECT_BINARY_DIR}/install_docs/README.md
+        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}
+        COMPONENT VtuneLite_Runtime)
+install(DIRECTORY ${PROJECT_SOURCE_DIR}/doc/images
+        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/doc
+        COMPONENT VtuneLite_Runtime)
+install(DIRECTORY ${PROJECT_SOURCE_DIR}/examples/kmdprobes
+                  ${PROJECT_SOURCE_DIR}/examples/metricconfig
+        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/examples
+        COMPONENT VtuneLite_Runtime)
+
+# The manual page: doc/vtune-lite.1.in with the version of src/version.h and the
+# date filled in. The date follows SOURCE_DATE_EPOCH when set (reproducible builds).
+if (VTUNE_LITE_INSTALL_MAN_PAGE)
+  file(STRINGS ${PROJECT_SOURCE_DIR}/src/version.h _vtune_lite_version_line
+       REGEX "^#define VTUNE_LITE_VERSION ")
+  # file(STRINGS) does not make its input a configure dependency: without this,
+  # a new version in the header would leave the page at the old one.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               ${PROJECT_SOURCE_DIR}/src/version.h)
+  string(REGEX REPLACE ".*\"([^\"]+)\".*" "\\1" VTUNE_LITE_VERSION "${_vtune_lite_version_line}")
+  if (NOT VTUNE_LITE_VERSION MATCHES "^[0-9]+\\.[0-9]+")
+    message(FATAL_ERROR "VTUNE_LITE_VERSION not found in src/version.h: '${_vtune_lite_version_line}'")
+  endif()
+  string(TIMESTAMP VTUNE_LITE_MAN_DATE "%Y-%m-%d" UTC)
+  configure_file(${PROJECT_SOURCE_DIR}/doc/vtune-lite.1.in
+                 ${PROJECT_BINARY_DIR}/man/man1/vtune-lite.1 @ONLY)
+  install(FILES ${PROJECT_BINARY_DIR}/man/man1/vtune-lite.1
+          DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
+          COMPONENT VtuneLite_Runtime)
+endif()

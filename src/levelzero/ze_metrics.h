@@ -39,6 +39,7 @@
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
+#include "source_capture.h"
 #include <inttypes.h>
 #include "ze_metrics_config.h"
 
@@ -247,6 +248,8 @@ struct ZeDeviceDescriptor {
   std::string metric_file_name_;
   std::ofstream metric_file_stream_;
   bool stall_sampling_;
+  uint32_t stall_sampling_ip_shift;
+  uint64_t stall_sampling_ip_mask;
 };
 
 // ---------------------------------------------------------------------------
@@ -587,6 +590,8 @@ class ZeMetricProfiler {
       std::cerr << "[ERROR] Could not open the metric data file" << std::endl;
       return;
     }
+    std::cerr << "[INFO] Post-processing metric data is in progress. "
+              << "This may take a while, please do not interrupt." << std::endl;
     int did = -1;
     zet_metric_group_handle_t group = nullptr;
     std::vector<std::string> metric_names;
@@ -690,6 +695,7 @@ class ZeMetricProfiler {
         std::cerr << "[WARNING] Not able to calculate metrics" << std::endl;
       }
     }
+    std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
 
     if (logger_factory->IsLegacy() && !metrics_logger->GetLogFileName().empty()) {
       std::cerr << "[INFO] Kernel metrics are stored in " << metrics_logger->GetLogFileName() << std::endl;
@@ -709,6 +715,26 @@ class ZeMetricProfiler {
     GetZeDevicesStringToSet(devices_to_sample_, devices_to_sample);
 
     EnumerateDevices(app_pid, dir);
+  }
+
+  void GetStallSamplingIPMask(uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
+    if (vendorId != 0x8086) {
+      mask = UINT64_MAX;
+      shift = 0;
+      return;
+    }
+
+    shift = 3;
+
+    if (ipVersion >= 0x8c2c000) {
+      mask = UINT64_MAX;
+    }
+    else if (ipVersion >= 0x8c28000) {
+      mask = (uint64_t(1) << 48) - 1;
+    }
+    else {
+        mask = UINT32_MAX;
+    }
   }
 
   void EnumerateDevices(uint32_t app_pid, char *dir) {
@@ -756,11 +782,18 @@ class ZeMetricProfiler {
         desc->subdevice_id_ = -1;     // not a subdevice
         desc->num_sub_devices_ = sub_devices.size();
 
-        ze_device_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2, };
+        ze_device_ip_version_ext_t ip_version{ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT, nullptr};
+        ze_device_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2, &ip_version};
         ze_result_t status = ZE_FUNC(zeDeviceGetProperties)(device, &props);
         VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
         VTUNE_LITE_ASSERT(props.timerResolution != 0);
         VTUNE_LITE_ASSERT(props.kernelTimestampValidBits != 0);
+
+        if (stall_sampling) {
+          GetStallSamplingIPMask(props.vendorId, ip_version.ipVersion,
+			         desc->stall_sampling_ip_mask,
+			         desc->stall_sampling_ip_shift);
+        }
 
         desc->device_timer_frequency_ = props.timerResolution;
         desc->device_timer_mask_ = (props.kernelTimestampValidBits == 64) ? (std::numeric_limits<uint64_t>::max)() : ((1ull << props.kernelTimestampValidBits) - 1ull);
@@ -831,6 +864,8 @@ class ZeMetricProfiler {
           UniMemory::ExitIfOutOfMemory((void *)(sub_desc));
 
           sub_desc->stall_sampling_ = stall_sampling;
+          sub_desc->stall_sampling_ip_mask = desc->stall_sampling_ip_mask;
+          sub_desc->stall_sampling_ip_shift = desc->stall_sampling_ip_shift;
 
           sub_desc->device_ = sub_devices[j];
           sub_desc->device_id_ = global_dev_cnt;           // subdevice
@@ -1282,7 +1317,8 @@ class ZeMetricProfiler {
           uint32_t size = samples[i];
           for (uint32_t j = 0; j + metric_list.size() <= size; j += metric_list.size()) {
             uint64_t ip;
-            ip = (value[j + 0].value.ui64 << 3);
+            ip = (value[j + 0].value.ui64 << device->stall_sampling_ip_shift) &
+                 device->stall_sampling_ip_mask;
             if (ip == 0) {
               continue;
             }
@@ -1333,6 +1369,9 @@ class ZeMetricProfiler {
     // large and complex kernels, so --stall-without-def-info disables it. The rows then
     // keep their Source and Instruction, with an NA Dependency.
     const bool with_defs = utils::GetEnv("VTUNE_LITE_StallWithoutDefInfo") != "1";
+    // --capture-source: collect the files the kernels' line tables name. They are copied
+    // beside the report once every device is done (ComputeMetricsSampled).
+    const bool capture_source = SourceCapture::Enabled();
 
     // The kernel the walk is on and its module. No kernel is current while current_props
     // is null; current_module and current_base are only valid otherwise. A base address
@@ -1361,7 +1400,8 @@ class ZeMetricProfiler {
           // Highest base address first: within a module, kernels do not overlap, so the
           // nearest kernel at or below the IP is the only candidate.
           for (auto it = kernels.rbegin(); it != kernels.rend(); ++it) {
-            const uint64_t base_addr = it->first;
+            // mask the base address to only bits available in ip in metrics result
+            const uint64_t base_addr = (it->first &  device->stall_sampling_ip_mask);
             KernelProps& props = it->second;
 
             if (base_addr > ip) {
@@ -1417,6 +1457,9 @@ class ZeMetricProfiler {
           if (!ResolveAllKernelInstructions(binary.data(), binary.size(),
                                             std::get<0>(props), std::get<4>(props))) {
             std::get<4>(props).clear();
+          } else if (capture_source) {
+            // slot 4 is the resolved source locations for the kernel's instructions.
+            source_capture_.Add(std::get<4>(props));
           }
 
           // Post-processing can take long on a large kernel; name the one in progress so
@@ -1534,15 +1577,16 @@ class ZeMetricProfiler {
         uint64_t elapsed;
 
         kstart = info.metric_start & device->device_timer_mask_;
-        kstart = static_cast<double>(kstart) * device_ns_per_cycle;
-
         kend = info.metric_end & device->device_timer_mask_;
-        kend = static_cast<double>(kend) * device_ns_per_cycle;
 
-        while (kend <= kstart) {
-          kend += static_cast<double>(device->device_timer_mask_ + 1UL) * device_ns_per_cycle;
+        if (device->device_timer_mask_ == std::numeric_limits<uint64_t>::max() || kstart < kend) {
+          elapsed = static_cast<double>(kend - kstart) * device_ns_per_cycle;
+        } else { // Timer Overflow
+          elapsed = static_cast<double>(device->device_timer_mask_ - kstart + 1 + kend) * device_ns_per_cycle;
         }
-        elapsed = kend - kstart;
+
+        kstart = static_cast<double>(kstart) * device_ns_per_cycle;
+        kend = kstart + elapsed;
 
         info.metric_start = info.metric_start & device->metric_timer_mask_;
         info.metric_start = static_cast<double>(info.metric_start) * metric_ns_per_cycle;
@@ -1743,6 +1787,10 @@ class ZeMetricProfiler {
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
 
+    // Post-processing can take long on large workloads; say so once, for all devices.
+    std::cerr << "[INFO] Post-processing metric data is in progress. "
+              << "This may take a while, please do not interrupt." << std::endl;
+
     for (auto [handle, device] : device_descriptors_) {
       if (device->parent_device_ != nullptr) {
         // subdevice
@@ -1753,6 +1801,7 @@ class ZeMetricProfiler {
       if (device->stall_sampling_) {
         if (!ComputeStallMetrics(device, metric_logger, raw_metrics)) {
           free(raw_metrics);
+          source_capture_.Finalize(*logger_factory_);  // copy what was seen so far
           return;
         }
       }
@@ -1762,6 +1811,9 @@ class ZeMetricProfiler {
       metric_logger->Flush();
     }
     free (raw_metrics);
+    // Copy the sources every device's kernels named, once. A no-op without --capture-source.
+    source_capture_.Finalize(*logger_factory_);
+    std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
     if (logger_factory_->IsLegacy() && metric_logger && !metric_logger->GetLogFileName().empty()) {
       std::cerr << "[INFO] Device metrics are stored in " << metric_logger->GetLogFileName() << std::endl;
     }
@@ -2068,6 +2120,7 @@ class ZeMetricProfiler {
   std::string data_dir_name_;
   LoggerFactory* logger_factory_;
   bool idle_sampling_;
+  SourceCapture source_capture_;  // --capture-source, filled by ComputeStallMetrics
 };
 
 #endif // VTUNE_LITE_LEVEL_ZERO_METRICS_H_

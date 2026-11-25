@@ -66,4 +66,6 @@ See the README for how to build and run the tests.
 * Binaries are distributed and signed through the product's release channel,
   not as repository release assets; the repository publishes source only.
 * Third-party GitHub Actions are pinned by commit SHA, with the version in a
-  comment; Dependabot proposes the updates.
+  comment. Dependabot proposes the updates on demand (Insights -> Dependency
+  graph -> Dependabot -> "Check for updates"), one grouped PR per ecosystem;
+  it does not run on a schedule.

@@ -1,10 +1,11 @@
-# VTune Lite
+# Intel® VTune™ Lite
 
 ## Introduction
 
-VTune Lite (command `vtune-lite`) is a performance tool for Intel(R) oneAPI applications. It traces and profiles host/device activities, interactions, and hardware utilization for
+Intel® VTune™ Lite (command `vtune-lite`) is a performance tool for Intel(R) oneAPI applications. It traces and profiles host/device activities, interactions, and hardware utilization for
 Intel(R) GPU applications.
 
+<!-- OSS-STRIP-BEGIN -->
 Security properties, secure defaults and the settings that widen the tool's
 reach are described in [doc/secure_deployment.md](doc/secure_deployment.md);
 how untrusted input is validated in
@@ -16,7 +17,7 @@ handled once reported in [doc/vulnerability_handling.md](doc/vulnerability_handl
 
 ## Migrating from unitrace
 
-VTune Lite 2.4.1 is the former unitrace tool, renamed. The old names are not kept as aliases, so scripts and environment settings must be updated:
+Intel® VTune™ Lite 2.4.1 is the former unitrace tool, renamed. The old names are not kept as aliases, so scripts and environment settings must be updated:
 
 | unitrace | vtune-lite |
 |---|---|
@@ -80,6 +81,8 @@ make install
 or
 make install
 ```
+
+Packaged builds add **-DVTUNE_LITE_INSTALL_MAN_PAGE=ON** to install the `vtune-lite(1)` manual page (`doc/vtune-lite.1.in`) under `<installpath>/share/man/man1`; read it with `man -M <installpath>/share/man vtune-lite`.
 
 ### Windows
 
@@ -204,6 +207,8 @@ add `platform`, `scenario`, `skip-scenario` or `options` lines to specialize
 
 Fuzz harnesses for the inputs vtune-lite parses are in **test/fuzz/** (see [test/fuzz/README.md](/test/fuzz/README.md)).
 
+<!-- OSS-STRIP-END -->
+
 ## Run
 
 ```sh
@@ -259,6 +264,7 @@ The options can be one or more of the following:
 --stall-sampling                              Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs
 --stall-without-def-info                      Skip the dependency analysis behind the stall report's Dependency column, which can take long
                                               for large kernels. Valid only with --stall-sampling
+--capture-source                              Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
                                               by --device-list
@@ -610,6 +616,8 @@ Different profiling data is stored in different files. The table below shows the
 | --ccl-summary-report | ccl_summary_report.txt |
 | -t | device_timeline.txt |
 | -k/-q/--stall-sampling | metrics_<device_id>.csv |
+| --stall-sampling | asm/<device_id>.<pid>.<kernel_id>.asm |
+| --capture-source | src/<source path>, src/sources.json |
 | --chrome-kmd-logging | oskmd.json |
 
 > [!NOTE]
@@ -720,6 +728,32 @@ Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Events],SbidSta
 The Dependency column comes from a whole-kernel dependency analysis, done after the application exits, that takes longer than the kernel grows: seconds for a few thousand instructions, minutes past ten thousand. vtune-lite names each kernel as it disassembles it, so a long post-processing step shows which kernel it is on. With **--stall-without-def-info** the analysis is skipped: the rows keep their Source and Instruction, and Dependency is `NA`.
 
 The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its section). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
+
+The report and the `.asm` files name each source as the line information recorded it at build time, and a viewer reads that file from disk as it is now, so after the sources change the lines no longer match. The **--capture-source** option keeps the text that was compiled together with the result: every source file the sampled kernels' line information names is copied into the result directory's `src` subdirectory (`src.<pid>` or `src.<pid>.<rank>` next to the **-o** file otherwise, like `asm`). Each copy is named by its file and parent folder, and gets more parent folders only when two different files would otherwise share a name (or a number, as in `foo_2.h`, when the folders run out). With kernels in `/home/me/proj/gemm/kernel.cpp` and `/home/me/proj/conv/kernel.cpp` and a SYCL header inlined into them:
+
+```
+src/gemm/kernel.cpp
+src/conv/kernel.cpp
+src/common/tile.h
+src/sycl/accessor.hpp
+src/sources.json
+```
+
+`sources.json` maps each recorded path to its copy, so a viewer finds the copy without guessing:
+
+```json
+{
+  "schemaVersion": 1,
+  "sources": {
+    "/home/me/proj/gemm/kernel.cpp": "gemm/kernel.cpp",
+    "/home/me/proj/conv/kernel.cpp": "conv/kernel.cpp",
+    "/home/me/proj/common/tile.h": "common/tile.h",
+    "/opt/intel/oneapi/compiler/2025.2/include/sycl/accessor.hpp": "sycl/accessor.hpp"
+  }
+}
+```
+
+A relative recorded path is looked up from the working directory of the run. A file that is not found, is not a regular file or is larger than 16 MiB is reported and skipped, and nothing is copied for kernels built without line information (**-g**).
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option.
 
@@ -1490,9 +1524,11 @@ Once a kernel is determined to be a performance bottleneck, it is time to figure
 
 In an interactive, for example Python, session, the **-t** option can be very useful with the kernel queuing, submission and execution data are output immediately after each kernel completes while your session is active.
 
+<!-- OSS-STRIP-BEGIN -->
 ## License
 
-VTune Lite is distributed under the MIT License; see [LICENSE](LICENSE).
-The third-party software built into VTune Lite and its license terms are listed
+Intel® VTune™ Lite is distributed under the MIT License; see [LICENSE](LICENSE).
+The third-party software built into Intel® VTune™ Lite and its license terms are listed
 in [third-party-programs.txt](third-party-programs.txt). Both files are installed
 to `share/doc/vtune-lite`.
+<!-- OSS-STRIP-END -->

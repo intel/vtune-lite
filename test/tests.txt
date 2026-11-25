@@ -190,8 +190,29 @@ command           = cpp_test/metric_config/check_config_node.py {bin}
 requires          = none
 defaults-scenario = False
 
+# README.md as it is installed with the product, and the files it links to.
+# Skipped (77) when the vtune-lite under test runs from its build tree.
+[installed_readme]
+command           = installed_readme_test.py --vtune-lite {vtune_lite}
+requires          = none
+defaults-scenario = False
+
+# The vtune-lite(1) manual page as it is installed with the product
+# (-DVTUNE_LITE_INSTALL_MAN_PAGE=ON, the packaging builds): present, for this
+# version, documenting every option of -h. Skipped (77) from a build tree and
+# for an install without the page; --expect-man-page makes both a failure.
+[installed_man_page]
+command           = installed_man_page_test.py --vtune-lite {vtune_lite}
+requires          = none
+defaults-scenario = False
+
 [sanitize_path]
 command           = cpp_test/sanitize_path/check_sanitize_path.py {bin}
+requires          = none
+defaults-scenario = False
+
+[source_capture]
+command           = cpp_test/source_capture/check_source_capture.py {bin}
 requires          = none
 defaults-scenario = False
 
@@ -256,6 +277,11 @@ platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario4 gemm_stall_sampling --scenario 4 --size 256 --iterations 2
 scenario = --stall-sampling
 
+[gemm_stall_sampling_capture_source]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_capture_source gemm_stall_sampling --scenario 2 --size 256 --iterations 2
+scenario = --stall-sampling --capture-source
+
 [graph]
 command       = run_test.py graph
 skip-scenario = -t
@@ -303,6 +329,14 @@ scenario = -t
 
 [ze_gemm]
 command  = run_test.py ze_gemm
+
+# The group size is passed with the launch (zeCommandListAppendLaunchKernelWithArguments,
+# as the OpenMP offload runtime does) and zeKernelSetGroupSize is never called: the
+# kernel must still be reported with its real work-group size, not {0; 0; 0}.
+[ze_gemm_with_arguments]
+command  = ZE_GEMM_LAUNCH_WITH_ARGUMENTS=1 run_test.py -e cpp_test/ze_gemm/check_group_size.py ze_gemm 1024 1
+scenario = -d -v
+scenario = -t
 
 [ze_gemm_metric]
 command  = run_test.py ze_gemm 4096
@@ -355,6 +389,37 @@ defaults-scenario = False
 platform      = Windows
 command       = run_test.py ze_graph_api
 skip-scenario = -q
+
+# Repeated executions of a graph captured on in-order command lists with
+# counter-based fork/join events (as SYCL/PyTorch create them): every execution
+# must produce its own records (check_graph_replays.py). The _eager variants
+# append the same commands directly for every execution. vtune-lite times
+# commands on in-order immediate command lists with its own counter-based events
+# by default; the _regular_events variant forces the previous regular-event path.
+[ze_graph_api_in_order_sync_each]
+platform = Linux
+command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --sync-each --rounds 3
+scenario = --chrome-kernel-logging --output-format json
+
+[ze_graph_api_in_order_pipelined]
+platform = Linux
+command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --rounds 2
+scenario = --chrome-kernel-logging --output-format json
+
+[ze_graph_api_in_order_eager]
+platform = Linux
+command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --eager --sync-each --rounds 3
+scenario = --chrome-kernel-logging --output-format json
+
+[ze_graph_api_in_order_eager_pipelined]
+platform = Linux
+command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --eager --rounds 2
+scenario = --chrome-kernel-logging --output-format json
+
+[ze_graph_api_in_order_regular_events]
+platform = Linux
+command  = VTUNE_LITE_CounterBasedEvents=0 run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --sync-each --rounds 3
+scenario = --chrome-kernel-logging --output-format json
 
 [ze_counterbased_events]
 platform = Linux
