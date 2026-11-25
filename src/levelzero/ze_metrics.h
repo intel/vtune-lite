@@ -1472,11 +1472,11 @@ class ZeMetricProfiler {
                                   : " without dependency info")
                     << std::endl;
 
-          // Without register-level deps; see DisassembleKernelInstructions() for costs.
           if (DisassembleKernelInstructions(std::get<5>(props), std::get<3>(props),
-                                            /* with_deps = */ false, with_defs)) {
-            // Parse the listing (and its defs, if any) into records looked up by offset.
-            ConstructDefsAndUses(std::get<3>(props), std::get<6>(props));
+                                            with_defs)) {
+            // Parse the listing into records looked up by offset; the defs only if asked,
+            // else the Dependency column is NA.
+            ConstructDefsAndUses(std::get<3>(props), std::get<6>(props), with_defs);
           } else {
             // Drop any partial listing and mark the kernel so it is not retried. Its rows
             // report source and counts only.

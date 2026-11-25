@@ -8,7 +8,7 @@
 //
 // DisassembleKernelInstructions() turns a kernel's Gen ISA into IGA's whole-kernel
 // listing, the same as "iga64 -d" prints. ConstructDefsAndUses() reads the listing's
-// defs back as records. HexOffset() prints the stall report's offsets.
+// instructions, and their defs if asked, back as records. HexOffset() prints the stall report's offsets.
 //
 // The padding after a kernel's code decodes as "illegal", so it is cut off first
 // (GenCodeSize(), kernel_extractor.h).
@@ -220,8 +220,6 @@ inline const IgaDisassembler& KernelDisassembler() {
 // instruction prefixed with its kernel-relative PC ("/* [00A0] */"). gen is the
 // architecture to decode as (see ProductConfigToIgaGen()).
 //
-// with_deps (PRINT_DEPS) adds comment lines naming the registers each instruction
-// writes and reads; it roughly doubles the listing and triples the time.
 // with_defs (PRINT_DEFS) names, by "#<id>", the instructions producing each value an
 // instruction reads ("// #12{r10}, IN{r2}", IN for a live-in), and adds the id to the
 // prefix. It is a whole-kernel analysis and much slower than the plain listing.
@@ -229,8 +227,7 @@ inline const IgaDisassembler& KernelDisassembler() {
 // Returns true and fills out_text on success, including a partial listing after a
 // decode error (with a warning). On failure warns and leaves out_text alone.
 inline bool DisassembleKernelInstructions(const uint8_t* isa, size_t isa_size, iga_gen_t gen,
-                                          std::string& out_text, bool with_deps = false,
-                                          bool with_defs = false) {
+                                          std::string& out_text, bool with_defs = false) {
   auto fail = [](const std::string& message) {
     std::cerr << "[WARNING] Unable to disassemble kernel: " << message << std::endl;
     return false;
@@ -274,9 +271,6 @@ inline bool DisassembleKernelInstructions(const uint8_t* isa, size_t isa_size, i
   options.cb = sizeof(options);
   options.formatting_opts = IGA_FORMATTING_OPTS_DEFAULT | IGA_FORMATTING_OPT_PRINT_PC |
                             IGA_FORMATTING_OPT_PRINT_BFNEXPRS;
-  if (with_deps) {
-    options.formatting_opts |= IGA_FORMATTING_OPT_PRINT_DEPS;
-  }
   if (with_defs) {
     options.formatting_opts |= IGA_FORMATTING_OPT_PRINT_DEFS;
   }
@@ -304,10 +298,10 @@ inline bool DisassembleKernelInstructions(const uint8_t* isa, size_t isa_size, i
 // if there is none (ArchitectureToIgaGen()). Without either it fails; a caller can put
 // the device's ipVersion, packed the same way, in architecture_.product_config_.
 inline bool DisassembleKernelInstructions(const KernelBinaryView& isa, std::string& out_text,
-                                          bool with_deps = false, bool with_defs = false) {
+                                          bool with_defs = false) {
   return DisassembleKernelInstructions(isa.data_, isa.size_,
                                        ArchitectureToIgaGen(isa.architecture_),
-                                       out_text, with_deps, with_defs);
+                                       out_text, with_defs);
 }
 
 // ---------------------------------------------------------------------------
@@ -386,16 +380,19 @@ inline int HexDigit(char c) {
 //   /*  #78 [0390]  */ (W)  send.gtwy (1|M0) ... {EOT,I@1,$7} //  #77{r127}; wr:1+0
 //   \______ PRINT_PC ______/                                  \_ PRINT_DEFS _/
 //
-// Every line with the prefix becomes a record, defs or not; other lines are skipped.
-// The prefix has a "#<id>" only with PRINT_DEFS; a listing made without with_defs gives
-// records with an offset and text, id 0 and no defs, and sets no with_defs_.
+// Every line with the prefix becomes a record with its offset and text; other lines are
+// skipped. Only with with_defs (the listing was made with_defs, PRINT_DEFS) are the
+// prefix's "#<id>" and the defs comment read, and with_defs_ set. Without it nothing
+// def-related is parsed: records have id 0 and no defs, and a trailing "//" comment only
+// ends the instruction text.
 // The defs are "#<id>{<registers>}" or "IN{<registers>}", separated by ", "; a send's
 // commentary after ";" is dropped, as is anything unrecognised and a def naming the
 // instruction itself.
 //
 // Returns true and fills out_defs if the listing has at least one instruction;
 // otherwise warns and returns false.
-inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_defs) {
+inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_defs,
+                                 bool with_defs) {
   out_defs = DefsAndUses();
 
   size_t line_begin = 0;
@@ -417,8 +414,8 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
       continue;
     }
 
-    // The id, in decimal after "#", if the listing has defs.
-    const size_t id_begin = line.find('#', prefix_begin);
+    // The id, in decimal after "#", only if defs were asked for.
+    const size_t id_begin = with_defs ? line.find('#', prefix_begin) : std::string::npos;
     const bool has_id = id_begin != std::string::npos && id_begin < prefix_end;
     size_t at = has_id ? id_begin + 1 : prefix_begin + 2;
     uint32_t id = 0;
@@ -545,10 +542,13 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
   }
 
   if (out_defs.instructions_.empty()) {
-    std::cerr << "[WARNING] Unable to read the defs of a kernel: the listing names no "
-                 "instruction"
+    std::cerr << "[WARNING] Unable to read the instructions of a kernel: the listing names "
+                 "no instruction"
               << std::endl;
     return false;
+  }
+  if (!out_defs.with_defs_) {
+    return true;
   }
 
   // Fill the producers' offsets now: a def can name a later instruction (a loop's
