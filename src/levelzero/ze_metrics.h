@@ -1115,7 +1115,7 @@ class ZeMetricProfiler {
   std::string FormatDependencies(const DefsAndUses& defs,
                                  const std::vector<SourceLocation>& locations,
                                  const UsedBy* instruction) const {
-    // NA too when the defs were not computed (--stall-without-def-info).
+    // NA too when the defs were not computed (--skip-def-info).
     if (instruction == nullptr || !defs.with_defs_) {
       return "NA";
     }
@@ -1205,7 +1205,7 @@ class ZeMetricProfiler {
     if (defs.Empty()) {
       file << "// None\n";
     } else if (!defs.with_defs_) {
-      file << "// Not computed: disabled with --stall-without-def-info\n";
+      file << "// Not computed: disabled with --skip-def-info\n";
     } else {
       for (const UsedBy& instruction : defs.instructions_) {
         file << "// " << std::hex << instruction.offset_ << std::dec << " #" << instruction.id_;
@@ -1366,9 +1366,9 @@ class ZeMetricProfiler {
     std::string disasm_dir;
 
     // IGA's dependency analysis, which fills the Dependency column, takes a long time for
-    // large and complex kernels, so --stall-without-def-info disables it. The rows then
+    // large and complex kernels, so --skip-def-info disables it. The rows then
     // keep their Source and Instruction, with an NA Dependency.
-    const bool with_defs = utils::GetEnv("VTUNE_LITE_StallWithoutDefInfo") != "1";
+    const bool with_defs = utils::GetEnv("VTUNE_LITE_SkipDefInfo") != "1";
     // --capture-source: collect the files the kernels' line tables name. They are copied
     // beside the report once every device is done (ComputeMetricsSampled).
     const bool capture_source = SourceCapture::Enabled();
@@ -1468,7 +1468,7 @@ class ZeMetricProfiler {
           std::cerr << "[INFO] Disassembling kernel " << kname << " of process "
                     << current_module->first.second
                     << (with_defs ? " with dependency info (skip it with "
-                                    "--stall-without-def-info)"
+                                    "--skip-def-info)"
                                   : " without dependency info")
                     << std::endl;
 
