@@ -11,6 +11,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "source_capture.h"
@@ -47,7 +48,7 @@ static std::vector<SourceLocation> Names(const std::vector<std::string>& files) 
   for (const std::string& file : files) {
     SourceLocation location;
     location.file_path_ = file;
-    locations.push_back(location);
+    locations.push_back(std::move(location));
   }
   return locations;
 }

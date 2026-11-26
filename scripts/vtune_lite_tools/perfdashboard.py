@@ -31,9 +31,12 @@ import tempfile
 import pandas as pd
 import re
 
-# The metrics file parsers live next to this file, whichever way it is launched.
-sys.path.insert(0, osp.dirname(osp.abspath(__file__)))
-import analyzeperfmetrics as apm
+# The metrics file parsers live next to this file, whichever way it is launched:
+# imported as part of the package, or run as a file by start_server_process(),
+# when only this file's directory is on sys.path and the package's parent is not.
+if __package__ in (None, ""):
+    sys.path.insert(0, osp.dirname(osp.dirname(osp.abspath(__file__))))
+from vtune_lite_tools import perfmetrics as apm
 
 
 # ── Startup arguments (bokeh serve --args --csv PATH) ─────────────────────────
@@ -1300,7 +1303,7 @@ def run_server(args, port=DEFAULT_PORT):
 
 # ── Serving the dashboard for a viewer of an event trace ──────────────────────
 #
-# A viewer of an event trace, see scripts/uniview.py, opens the trace itself and
+# A viewer of an event trace, see vtune_lite_tools/view.py, opens the trace itself and
 # leaves the metrics of its kernels to the dashboard.  It therefore runs the
 # dashboard as a child process of its own, started and awaited below, instead of
 # calling run_server() and giving up its own control flow.

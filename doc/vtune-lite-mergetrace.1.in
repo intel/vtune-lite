@@ -1,0 +1,105 @@
+.\" ==============================================================
+.\" Copyright (C) 2026 Intel Corporation
+.\"
+.\" SPDX-License-Identifier: MIT
+.\" ==============================================================
+.\"
+.\" Manual page of vtune-lite-mergetrace. CMake fills in the version and the date
+.\" (configure_file) and installs the result as share/man/man1/vtune-lite-mergetrace.1
+.\" when -DVTUNE_LITE_INSTALL_MAN_PAGE=ON. Every option that
+.\" `vtune-lite-mergetrace -h` prints must be described here:
+.\" test/installed_man_page_test.py checks it.
+.\"
+.TH VTUNE-LITE-MERGETRACE 1 "@VTUNE_LITE_MAN_DATE@" "vtune-lite @VTUNE_LITE_VERSION@" "User Commands"
+.SH NAME
+vtune-lite-mergetrace \- merge the traces of several vtune-lite processes into one
+.SH SYNOPSIS
+.B vtune-lite-mergetrace
+.RI [ "\-o " output ]
+.IR trace ...
+.br
+.B vtune-lite-mergetrace
+.BI \-\-result\-dir " directory"
+.RI [ "\-\-ranks " "rank ..." ]
+.RI [ "\-o " output ]
+.SH DESCRIPTION
+A
+.BR vtune-lite (1)
+run of a multi-process application (MPI ranks, or any application that
+spawns processes) writes one trace file per process.
+.B vtune-lite-mergetrace
+merges them into a single trace that the Perfetto UI shows on one
+timeline, with each process on its own track, so that the ranks can be
+compared and their communication followed.
+.PP
+Both the Perfetto protobuf format
+.RI ( .pftrace ,
+the default output of vtune-lite) and the legacy Chrome trace format
+.RI ( .json )
+are merged; the inputs of one merge share one format.
+.BR vtune-lite-view (1)
+runs the same merge when it is given a result directory.
+.SH OPTIONS
+.TP
+.IR trace ...
+The trace files to merge, given explicitly. Not together with
+.BR \-\-result\-dir .
+.TP
+.BI \-\-result\-dir " directory"
+The result directory of a run recorded with
+.BR "vtune-lite \-\-result\-dir" ,
+whose hierarchical layout
+.RI ( rank_<N>.*/.../chrome_trace.pftrace )
+holds one trace per rank: they are merged.
+.TP
+.BI \-\-ranks " rank ..."
+With
+.BR \-\-result\-dir :
+the MPI ranks to include (e.g.
+.BR "\-\-ranks 0 1 2" );
+all ranks by default.
+.TP
+.BI \-o " output" ", " \-\-outputFile " output"
+The merged trace. By default
+.I vtune-lite.all.pftrace
+for Perfetto inputs and
+.I vtune-lite.all.json
+for JSON inputs, written in the current directory (also with
+.BR \-\-result\-dir ).
+.TP
+.BR \-h ", " \-\-help
+Print the options and exit.
+.SH EXIT STATUS
+0 on success; 1 when an input is missing, the inputs mix formats or cannot
+be parsed.
+.SH FILES
+.TP
+.I <prefix>/share/vtune-lite/python/vtune_lite_tools/mergetrace.py
+The implementation; it can also be run as
+.BR "python3 \-m vtune_lite_tools.mergetrace" ,
+and imported
+.RB ( "from vtune_lite_tools.mergetrace import merge_trace_files" ).
+.SH EXAMPLES
+Merge the traces of a four-rank run and view the result:
+.PP
+.RS
+.nf
+vtune-lite \-\-chrome\-kernel\-logging \-\-result\-dir ./run mpirun \-np 4 ./myapp
+vtune-lite-mergetrace \-\-result\-dir ./run \-o ./run/all_ranks.pftrace
+vtune-lite-view \-t ./run/all_ranks.pftrace
+.fi
+.RE
+.PP
+Merge two traces given by name:
+.PP
+.RS
+.nf
+vtune-lite-mergetrace \-o combined.pftrace rank0.pftrace rank1.pftrace
+.fi
+.RE
+.SH SEE ALSO
+.BR vtune-lite (1),
+.BR vtune-lite-view (1),
+.BR vtune-lite-perfmetrics (1),
+the user guide
+.IR <prefix>/share/doc/vtune-lite/README.md .

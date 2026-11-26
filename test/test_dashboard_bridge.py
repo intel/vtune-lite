@@ -17,10 +17,10 @@ from bokeh.models import Div
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "metrics"))
-import perfdashboard
-import analyzeperfmetrics
-from perfdashboard import (check_port_available, create_server, prewarm_session,
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from vtune_lite_tools import perfdashboard
+from vtune_lite_tools import perfmetrics as analyzeperfmetrics
+from vtune_lite_tools.perfdashboard import (check_port_available, create_server, prewarm_session,
                            start_server_process, stop_owned_process)
 
 
@@ -67,7 +67,7 @@ class BridgeTest(unittest.TestCase):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            with patch("perfdashboard.Server"), patch("perfdashboard.ScriptHandler"):
+            with patch("vtune_lite_tools.perfdashboard.Server"), patch("vtune_lite_tools.perfdashboard.ScriptHandler"):
                 create_server(args)
             for reference in ("p1358", "p1540", "p1722"):
                 warnings.warn(f"reference already known '{reference}'", BokehUserWarning)
@@ -78,8 +78,8 @@ class BridgeTest(unittest.TestCase):
         ])
 
     def test_occupied_port_is_not_killed(self):
-        with patch("perfdashboard.socket.create_connection") as connection, patch(
-            "perfdashboard.subprocess.Popen"
+        with patch("vtune_lite_tools.perfdashboard.socket.create_connection") as connection, patch(
+            "vtune_lite_tools.perfdashboard.subprocess.Popen"
         ) as spawn:
             with self.assertRaisesRegex(OSError, "Port 8000 is in use"):
                 check_port_available(8000)
@@ -105,11 +105,11 @@ class BridgeTest(unittest.TestCase):
     def test_server_process_command(self):
         proc = MagicMock(**{"poll.return_value": None})
         output = io.StringIO()
-        with patch("perfdashboard.check_port_available") as check, patch(
-            "perfdashboard.subprocess.Popen", return_value=proc
-        ) as spawn, patch("perfdashboard.socket.create_connection"), patch(
-            "perfdashboard.time.sleep"
-        ), patch("perfdashboard.prewarm_session") as prewarm, contextlib.redirect_stdout(output):
+        with patch("vtune_lite_tools.perfdashboard.check_port_available") as check, patch(
+            "vtune_lite_tools.perfdashboard.subprocess.Popen", return_value=proc
+        ) as spawn, patch("vtune_lite_tools.perfdashboard.socket.create_connection"), patch(
+            "vtune_lite_tools.perfdashboard.time.sleep"
+        ), patch("vtune_lite_tools.perfdashboard.prewarm_session") as prewarm, contextlib.redirect_stdout(output):
             started = start_server_process("metrics.csv", trace="trace.json", eustall=True)
         self.assertIs(started, proc)
         check.assert_called_once_with(8000)

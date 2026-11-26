@@ -1,0 +1,231 @@
+.\" ==============================================================
+.\" Copyright (C) 2026 Intel Corporation
+.\"
+.\" SPDX-License-Identifier: MIT
+.\" ==============================================================
+.\"
+.\" Manual page of vtune-lite-perfmetrics. CMake fills in the version and the date
+.\" (configure_file) and installs the result as share/man/man1/vtune-lite-perfmetrics.1
+.\" when -DVTUNE_LITE_INSTALL_MAN_PAGE=ON. Every option that
+.\" `vtune-lite-perfmetrics -h` prints must be described here:
+.\" test/installed_man_page_test.py checks it.
+.\"
+.TH VTUNE-LITE-PERFMETRICS 1 "@VTUNE_LITE_MAN_DATE@" "vtune-lite @VTUNE_LITE_VERSION@" "User Commands"
+.SH NAME
+vtune-lite-perfmetrics \- analyze the GPU hardware metrics recorded by vtune-lite
+.SH SYNOPSIS
+.B vtune-lite-perfmetrics
+.B \-l
+.RI [ "\-o " file ]
+.I metrics.csv
+.br
+.B vtune-lite-perfmetrics
+.RI [ "\-d " device ]
+.RI [ "\-k " kernel ]
+.RI [ "\-i " instance ]
+.BI \-m " metrics"
+.RI [ "\-b " metrics ]
+.RI [ options ]
+.I metrics.csv
+.br
+.B vtune-lite-perfmetrics
+.BI \-f " config"
+.RI [ options ]
+.I metrics.csv
+.br
+.B vtune-lite-perfmetrics
+.RI [ "\-k " kernel ]
+.RI [ "\-r " report ]
+.RI [ options ]
+.I stallmetrics.csv
+.br
+.B vtune-lite-perfmetrics
+.BR \-q | \-p
+.RI [ options ]
+.I metrics.csv
+.SH DESCRIPTION
+.B vtune-lite-perfmetrics
+reads the hardware performance metrics that
+.BR vtune-lite (1)
+records with
+.B \-q
+(a query per kernel instance),
+.B \-k
+(time-based sampling) or
+.B \-\-stall\-sampling
+(instruction stall sampling) and either lists what the file holds, plots
+selected metrics of a kernel instance as a chart (PDF), reports the most
+expensive stalls, or serves the metrics to the per-kernel links of a trace
+opened in the Perfetto UI.
+.PP
+The options can be read from a file
+.RB ( \-f ),
+one option per line; the presets installed under
+.I <sysconfdir>/vtune-lite/metrics/config/<platform>/
+chart the common metric groups of each GPU.
+.BR vtune-lite-view (1)
+uses this tool for its
+.B \-m
+option.
+.SH OPTIONS
+.TP
+.I input
+The metrics file: a
+.I metrics_<N>.csv
+.RI ( perfmetrics.<pid>.csv ,
+.IR stallmetrics.<pid>.csv )
+of a run, or with
+.B \-\-result\-dir
+the result directory that holds them.
+.TP
+.BR \-l ", " \-\-list
+List the devices, metrics and kernels of the input, to the terminal or to
+the file given with
+.BR \-o .
+.TP
+.BI \-d " device" ", " \-\-device " device"
+The GPU device whose data to analyze (0 by default).
+.TP
+.BI \-k " kernel" ", " \-\-kernel " kernel"
+The kernel to analyze, named as listed by
+.B \-l
+(with its shape for query and time-based data). All kernels when omitted.
+.TP
+.BI \-i " instance" ", " \-\-instance " instance"
+The kernel instance to analyze: 1, the first, by default; a value below 1
+selects all instances (the chart then goes to a PDF).
+.TP
+.BI \-m " metrics" ", " \-\-metrics " metrics"
+The metrics to chart, comma-separated, named as listed by
+.B \-l
+(e.g.
+.BR XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%] ).
+.TP
+.BI \-b " metrics" ", " \-\-throughput " metrics"
+Metrics to chart as throughput (per second), comma-separated.
+.TP
+.BI \-o " file" ", " \-\-output " file"
+The output: a text file with
+.BR \-l ;
+otherwise a PDF chart (whatever the extension) when
+.B \-k
+is absent or
+.B \-i
+is below 1.
+.TP
+.BI \-y " label" ", " \-\-ylabel " label"
+The label of the Y axis of the chart.
+.TP
+.BI \-x " label" ", " \-\-xlabel " label"
+The label of the X axis ("Time(in sampling intervals)" by default).
+.TP
+.BI \-t " title" ", " \-\-title " title"
+The chart title.
+.TP
+.BI \-n " count" ", " \-\-numtopstalls " count"
+Stall sampling: the number of most expensive stalls of each type to report
+(10 by default, \-1 for all).
+.TP
+.BI \-r " report" ", " \-\-report " report"
+Stall sampling: write the stall analysis as plain text to
+.IR report .
+.TP
+.BI \-f " config" ", " \-\-config " config"
+Read the options from
+.IR config ,
+one per line, as the installed presets do; options on the command line are
+added to them.
+.TP
+.B \-\-result\-dir
+Treat
+.I input
+as a result directory recorded with
+.B vtune-lite \-\-result\-dir
+and process the metrics files in it.
+.TP
+.BR \-q ", " \-\-http
+Start the HTTP server on localhost:8000 that answers the per-kernel metrics
+links of a trace opened in the Perfetto UI.
+.TP
+.BR \-p ", " \-\-https
+Start the same server over HTTPS (for links recorded by older versions);
+needs
+.B \-c
+and
+.BR \-e .
+.TP
+.BI \-c " file" ", " \-\-certificate " file"
+The certificate of the HTTPS server.
+.TP
+.BI \-e " file" ", " \-\-key " file"
+The private key of the HTTPS server.
+.TP
+.BR \-h ", " \-\-help
+Print the options and exit.
+.SH ENVIRONMENT
+Needs the Python packages
+.B pandas
+and
+.BR matplotlib ;
+without them the tool reports which one is missing.
+.SH EXIT STATUS
+0 on success; 1 when the input is missing, a kernel or metric is not found,
+or a required Python package is absent.
+.SH FILES
+.TP
+.I <sysconfdir>/vtune-lite/metrics/config/<platform>/*.txt
+Option presets for
+.BR \-f ,
+one per metric group of each supported GPU
+.RI ( <prefix>/etc ,
+or
+.I /etc
+for a distribution package).
+.TP
+.I <prefix>/share/vtune-lite/python/vtune_lite_tools/perfmetrics.py
+The implementation; it can also be run as
+.BR "python3 \-m vtune_lite_tools.perfmetrics" .
+.SH EXAMPLES
+List the contents of a metrics file:
+.PP
+.RS
+.nf
+vtune-lite \-q ./myapp
+vtune-lite-perfmetrics \-l perfmetrics.12345.csv
+.fi
+.RE
+.PP
+Chart two metrics of the second instance of a kernel:
+.PP
+.RS
+.nf
+vtune-lite-perfmetrics \-d 0 \-k "main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]" \e
+    \-i 2 \-m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%]" \e
+    \-o chart.pdf perfmetrics.12345.csv
+.fi
+.RE
+.PP
+Chart a metric group with an installed preset:
+.PP
+.RS
+.nf
+vtune-lite-perfmetrics \-f /etc/vtune-lite/metrics/config/pvc/ComputeBasic.txt \e
+    \-o perfchart.pdf perfmetrics.12345.csv
+.fi
+.RE
+.PP
+Report the top stalls of a kernel from stall sampling data:
+.PP
+.RS
+.nf
+vtune-lite \-\-stall\-sampling ./myapp
+vtune-lite-perfmetrics \-k "main::{lambda(auto:1)#3}" \-o stallchart.pdf \-r stallreport.txt stallmetrics.56789.csv
+.fi
+.RE
+.SH SEE ALSO
+.BR vtune-lite (1),
+.BR vtune-lite-view (1),
+.BR vtune-lite-mergetrace (1),
+the user guide
+.IR <prefix>/share/doc/vtune-lite/README.md
+(Hardware Performance Metrics).

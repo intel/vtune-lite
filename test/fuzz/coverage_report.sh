@@ -158,7 +158,7 @@ with open(os.path.join(out, "cpp_report.txt"), "w") as o:
         o.write(f"{f:34} {cell('lines'):>20} {cell('branches'):>20} {cell('functions'):>20}\n")
 PY
 
-PY_SOURCES="$SCRIPTS/metrics/analyzeperfmetrics.py,$SCRIPTS/metrics/perfdashboard.py,$SCRIPTS/tracemerge/mergetrace.py,$SCRIPTS/summary/summary.py,$SCRIPTS/summary/categorize.py,$SCRIPTS/roofline/roofline_libs.py"
+PY_SOURCES="$SCRIPTS/vtune_lite_tools/perfmetrics.py,$SCRIPTS/vtune_lite_tools/perfdashboard.py,$SCRIPTS/vtune_lite_tools/mergetrace.py,$SCRIPTS/vtune_lite_tools/summary/summary.py,$SCRIPTS/vtune_lite_tools/summary/categorize.py,$SCRIPTS/roofline/roofline_libs.py"
 for t in "${PY_TARGETS[@]}"; do
   mapfile -t dirs < <(inputs "$t")
   (cd "$OUT" && VTUNE_LITE_FUZZ_REPLAY=1 COVERAGE_FILE="$OUT/.coverage.$t" \

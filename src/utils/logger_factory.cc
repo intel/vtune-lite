@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <thread>
+#include <utility>
 #include <vector>
 
 void RestrictPathPermissions(const std::string& path, bool is_directory) {
@@ -127,7 +128,7 @@ std::string LoggerFactory::GetArtifactDirPath(const std::string& name) const {
     // The result directory, or in legacy mode the -o file's directory, else
     // VTUNE_LITE_TraceOutputDir; the current directory when none is set.
     std::string report_dir = GetReportDirPath();
-    std::string dir = report_dir.empty() ? std::string(".") : report_dir;
+    std::string dir = report_dir.empty() ? std::string(".") : std::move(report_dir);
     dir += "/" + name;
     // A result directory is already per-run (app name and pid are in its name), but
     // a legacy output directory is shared, so qualify it there to keep concurrent

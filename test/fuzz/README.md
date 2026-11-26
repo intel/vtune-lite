@@ -27,15 +27,15 @@ they call Level Zero.
 | `fuzz_collector_lifetime` | Bounded descriptor queue transitions, trace-buffer finalization and metric-payload copies; deterministic command-list reuse/retirement checks with a stubbed Level Zero table | `ZeDeviceSubmissions`, `ZeCommandList`, collector lifecycle callbacks, `SweepKernelProfiles`, `TraceBuffer`, `ClTraceBuffer` |
 | `fuzz_sample_lists` | `--devices/--ranks-to-sample`, `PMI_SIZE`, `PMI_RANK`, ... | `utils_ze.h` `ParseDeviceList`, `ParseRankList` |
 | `fuzz_kmd_trace` | bpftrace output for `--chrome-kmd-logging` | `vtune_lite.cc` `ReadKmdEvent`, `KmdEventToJson` |
-| `fuzz_analyzeperfmetrics` | Metric CSV | `analyzeperfmetrics.py` (also the `perfdashboard.py` read path) |
-| `fuzz_mergetrace` | Chrome JSON / Perfetto traces | `mergetrace.py` |
-| `fuzz_summary` | Tar archive of summaries | `summary.py` `read_summary_tar` |
+| `fuzz_analyzeperfmetrics` | Metric CSV | `vtune-lite-perfmetrics` (`perfmetrics.py`) (also the `perfdashboard.py` read path) |
+| `fuzz_mergetrace` | Chrome JSON / Perfetto traces | `vtune-lite-mergetrace` (`mergetrace.py`) |
+| `fuzz_summary` | Tar archive of summaries | `vtune-lite-summary` (`summary.py`) `read_summary_tar` |
 | `fuzz_categorize` | Category schema INI | `categorize.py` `build_tree_from_ini` |
 | `fuzz_roofline_csv` | Device config and metric CSV | `roofline_libs.py` |
 | `fuzz_trace_json` | Kernel, ITT and device names and the command line written to the trace and config log | `utils_host.h` `JsonString`, `chromelogger.h` `JsonNameField`, `vtune_lite.cc` `StringifyJsonArray` |
 | `fuzz_env_numbers` | `VTUNE_LITE_DeviceId`, `VTUNE_LITE_DEVICE_ID`, `--chrome-event-buffer-size`, ... | `utils_ze.h` `ParseDeviceIndex`, `DevicesStringToSet`, `utils_host.h` `ParseChromeEventBufferSize` |
 | `fuzz_metric_samples` | Counts the driver returns with calculated metric values (in place of a Level Zero mock) | `ze_metrics.h` `CalculatedSamplesFit`, `UnwrapTimestamp` |
-| `fuzz_metrics_server` | Requests to the localhost metrics server, `-f` options file | `analyzeperfmetrics.py` `ParseMetricsRequest`, `ReadOptionsFromFile` |
+| `fuzz_metrics_server` | Requests to the localhost metrics server, `-f` options file | `vtune-lite-perfmetrics` (`perfmetrics.py`) `ParseMetricsRequest`, `ReadOptionsFromFile` |
 | `fuzz_perfdashboard_upload` | CSV uploaded to the counter dashboard | `perfdashboard.py` `upload_csv_input1` |
 
 Besides crashes, hangs and memory exhaustion, some harnesses check output:

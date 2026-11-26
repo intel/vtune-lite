@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================
 #
-# Fuzzes scripts/summary/categorize.py build_tree_from_ini() (ConfigParser and
+# Fuzzes scripts/vtune_lite_tools/summary/categorize.py build_tree_from_ini() (ConfigParser and
 # the search-tree builder), then looks names up in the tree with
 # summary.categorize() as summary.py does. Input: name \0 INI, or a plain INI
 # (the seed corpus).
@@ -14,10 +14,10 @@ import sys
 import atheris
 import fuzz_common
 
-fuzz_common.add_script_dir("summary")
+fuzz_common.add_script_dir()
 with fuzz_common.instrument():
-    import categorize
-    import summary
+    from vtune_lite_tools.summary import categorize
+    from vtune_lite_tools.summary import summary
 
 EXPECTED = (configparser.Error, UnicodeDecodeError)
 

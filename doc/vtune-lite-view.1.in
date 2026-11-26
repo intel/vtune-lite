@@ -1,0 +1,166 @@
+.\" ==============================================================
+.\" Copyright (C) 2026 Intel Corporation
+.\"
+.\" SPDX-License-Identifier: MIT
+.\" ==============================================================
+.\"
+.\" Manual page of vtune-lite-view. CMake fills in the version and the date
+.\" (configure_file) and installs the result as share/man/man1/vtune-lite-view.1
+.\" when -DVTUNE_LITE_INSTALL_MAN_PAGE=ON. Every option that `vtune-lite-view -h`
+.\" prints must be described here: test/installed_man_page_test.py checks it.
+.\"
+.TH VTUNE-LITE-VIEW 1 "@VTUNE_LITE_MAN_DATE@" "vtune-lite @VTUNE_LITE_VERSION@" "User Commands"
+.SH NAME
+vtune-lite-view \- view vtune-lite traces and hardware metrics in the Perfetto UI
+.SH SYNOPSIS
+.B vtune-lite-view
+.BI \-t " trace"
+.RI [ options ]
+.br
+.B vtune-lite-view
+.BI \-\-result\-dir " directory"
+.RI [ "\-\-ranks " "rank ..." ]
+.RI [ options ]
+.br
+.B vtune-lite-view
+.BI \-t " trace"
+.BI \-m " metrics"
+.RI [ "\-f " config ]
+.RI [ options ]
+.SH DESCRIPTION
+.B vtune-lite-view
+opens the timeline a
+.BR vtune-lite (1)
+run recorded with one of its
+.B \-\-chrome\-*\-logging
+options in the Perfetto UI (https://ui.perfetto.dev): it starts a local web
+server for the trace file and launches the default browser on it.
+.PP
+Given a result directory
+.RB ( \-\-result\-dir ),
+it finds the trace files of the run, and for a run of several MPI ranks
+merges them first (as
+.BR vtune-lite-mergetrace (1)
+does), writing the merged trace into the result directory as
+.I combined_trace[_ranks_<N>...].<ext>
+so that later invocations reuse it.
+.PP
+Given a hardware metrics file
+.RB ( \-m ,
+together with the trace of the same run),
+it analyzes it with
+.BR vtune-lite-perfmetrics (1):
+stall sampling data gets a stall report; query and time-based data a metric
+chart according to a view configuration
+.RB ( \-f ).
+When the trace was recorded together with the metrics, the per-kernel links
+in the Perfetto UI lead to the metrics of that kernel instance.
+.SH OPTIONS
+.TP
+.BI \-t " trace" ", " \-\-trace " trace"
+The trace file to view:
+.I .pftrace
+(Perfetto protobuf, the default output format) or the legacy
+.I .json
+(Chrome trace format).
+.TP
+.BI \-\-result\-dir " directory"
+The result directory of a run recorded with
+.BR "vtune-lite \-\-result\-dir" ,
+whose hierarchical layout
+.RI ( rank_<N>.*/.../chrome_trace.pftrace )
+holds the trace and metrics files of each rank; the trace is found there,
+and the traces of several ranks are merged.
+.TP
+.BI \-\-ranks " rank ..."
+With
+.BR \-\-result\-dir :
+the MPI ranks to include in the merge (e.g.
+.BR "\-\-ranks 0 1 2" );
+all ranks by default.
+.TP
+.BI \-m " metrics" ", " \-\-metrics " metrics"
+A hardware performance metrics file
+.RI ( metrics_<N>.csv )
+of the run whose trace is given with
+.BR \-t ,
+written by
+.BR "vtune-lite \-\-stall\-sampling" ,
+.B \-k
+or
+.BR \-q .
+Stall sampling data is reported as is; query and time-based data needs a view
+configuration
+.RB ( \-f ).
+.TP
+.BI \-f " config" ", " \-\-config " config"
+The metric view configuration for
+.BR \-m :
+a
+.BR vtune-lite-perfmetrics (1)
+options file, such as the presets installed under
+.IR <sysconfdir>/vtune-lite/metrics/config/<platform>/ .
+.TP
+.BI \-n " count" ", " \-\-numtopstalls " count"
+The number of most expensive stalls of each type the stall analysis reports
+(10 by default, \-1 for all).
+.TP
+.B \-\-dashboard
+Open the interactive Bokeh dashboard for the metrics instead of the static
+PDF chart (needs the Python package
+.BR bokeh ).
+.TP
+.BR \-h ", " \-\-help
+Print the options and exit.
+.SH ENVIRONMENT
+The metric analysis needs the Python packages
+.B pandas
+and
+.BR matplotlib ;
+viewing a trace does not.
+.SH EXIT STATUS
+0 on success; 1 when a file is missing, a trace cannot be merged or the
+metric analysis fails.
+.SH FILES
+.TP
+.I combined_trace[_ranks_<N>...].pftrace|json
+The merged trace of a multi-rank run, written into the result directory and
+reused by later invocations.
+.TP
+.I <prefix>/share/vtune-lite/python/vtune_lite_tools/view.py
+The implementation; it can also be run as
+.BR "python3 \-m vtune_lite_tools.view" .
+.SH EXAMPLES
+View a trace:
+.PP
+.RS
+.nf
+vtune-lite \-\-chrome\-kernel\-logging ./myapp
+vtune-lite-view \-t myapp.pftrace
+.fi
+.RE
+.PP
+View a run of four MPI ranks, merging the traces of ranks 0 and 1 only:
+.PP
+.RS
+.nf
+vtune-lite \-\-chrome\-kernel\-logging \-\-result\-dir ./run mpirun \-np 4 ./myapp
+vtune-lite-view \-\-result\-dir ./run \-\-ranks 0 1
+.fi
+.RE
+.PP
+Analyze stall sampling data recorded with the trace:
+.PP
+.RS
+.nf
+vtune-lite \-\-chrome\-kernel\-logging \-\-stall\-sampling ./myapp
+vtune-lite-view \-t myapp.pftrace \-m stallmetrics.<pid>.csv
+.fi
+.RE
+.SH SEE ALSO
+.BR vtune-lite (1),
+.BR vtune-lite-mergetrace (1),
+.BR vtune-lite-perfmetrics (1),
+the user guide
+.IR <prefix>/share/doc/vtune-lite/README.md ,
+Perfetto UI (https://ui.perfetto.dev).

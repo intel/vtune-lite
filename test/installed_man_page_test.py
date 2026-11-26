@@ -21,7 +21,7 @@ the installed page and checks that:
 It needs neither a GPU nor a build tree. The install prefix is, first match
 wins: --install-dir, the prefix of --vtune-lite (<prefix>/bin/vtune-lite) or
 the package directory of a Fusion asset beside it
-(<asset>/packages/intel-vtune-lite), $VTUNE_LITE_ROOT, the prefix this test
+(<asset>/packages/vtune-lite/usr), $VTUNE_LITE_ROOT, the prefix this test
 suite is installed under and the prefix of the vtune-lite found in PATH. When
 the vtune-lite under test is not an installed one (a build tree) there is
 nothing to check and the test exits with status 77, reported as Skipped by
@@ -31,6 +31,7 @@ for the builds that are configured with the option, makes both a failure.
 """
 
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,22 @@ import sys
 SKIPPED_RETURN_CODE = 77
 # Where CMakeLists.txt installs the page, below the install prefix.
 INSTALLED_MAN_PAGE = Path("share") / "man" / "man1" / "vtune-lite.1"
+
+
+def find_man_page(install_dir):
+    """The installed page, plain or gzip-compressed as distribution packages ship
+    it (dh_compress, brp-compress); None when neither exists."""
+    for page in (install_dir / INSTALLED_MAN_PAGE, install_dir / INSTALLED_MAN_PAGE.with_suffix(".1.gz")):
+        if page.is_file():
+            return page
+    return None
+
+
+def read_man_page(page):
+    if page.suffix == ".gz":
+        with gzip.open(page, "rt", encoding="utf-8") as f:
+            return f.read()
+    return page.read_text(encoding="utf-8")
 # The documentation directory marks an install tree (installed_readme_test.py).
 INSTALLED_DOC_DIR = Path("share") / "doc" / "vtune-lite"
 # Options described in the page but, being hidden, absent from -h.
@@ -62,14 +79,13 @@ def find_install_dir(install_dir, vtune_lite):
     """(install prefix, how it was chosen, whether the caller named it). A
     candidate that is not an install tree gives way to the next one."""
     if install_dir:
-        return Path(install_dir), "--install-dir", True
+        return Path(install_dir).resolve(), "--install-dir", True
     candidates = []
     if vtune_lite:
         prefix = Path(vtune_lite).resolve().parent.parent
         candidates.append((prefix, "--vtune-lite"))
-        # The Fusion asset: a flat bin/ lib/ copy of the product next to the
-        # package directories; share/ is only in the package directory.
-        candidates.append((prefix / "packages" / "intel-vtune-lite", "the asset's package directory"))
+        # The Fusion asset's staged package tree (a /usr layout, so its prefix is usr/).
+        candidates.append((prefix / "packages" / "vtune-lite" / "usr", "the asset's package directory"))
     if os.environ.get("VTUNE_LITE_ROOT"):
         candidates.append((Path(os.environ["VTUNE_LITE_ROOT"]), "$VTUNE_LITE_ROOT"))
     candidates.append((Path(__file__).resolve().parents[2], "the location of this test"))
@@ -132,19 +148,28 @@ def page_options(text):
     return options
 
 
+def man_renders():
+    """Whether `man` here renders pages at all: a minimized container image keeps
+    a /usr/bin/man stub that prints a notice and exits 0 without rendering."""
+    if not shutil.which("man"):
+        return False
+    out = subprocess.run(["man", "-l", "-P", "cat", os.devnull], capture_output=True, text=True, timeout=60)
+    return "minimized" not in (out.stdout + out.stderr) and "unminimize" not in (out.stdout + out.stderr)
+
+
 def check_render(page):
     """Render the page with man or groff, whichever is installed; its warnings
     are errors. Returns the renderer used, or None when neither exists."""
     env = dict(os.environ, MANWIDTH="80", LC_ALL="C")
-    if shutil.which("man"):
+    if man_renders():
         out = subprocess.run(["man", "--warnings=w", "-l", "-P", "cat", str(page)],
                              capture_output=True, text=True, env=env, timeout=60)
         require(out.returncode == 0 and "vtune-lite" in out.stdout.lower(),
-                f"man -l {page} failed ({out.returncode}): {out.stderr.strip()[:300]}")
+                f"man -l {page} failed ({out.returncode}): {(out.stderr or out.stdout).strip()[:300]}")
         require(not out.stderr.strip(), f"man warns about {page}: {out.stderr.strip()[:300]}")
         return "man"
     if shutil.which("groff"):
-        out = subprocess.run(["groff", "-man", "-Tascii", "-ww", str(page)],
+        out = subprocess.run(["groff", "-man", "-Tascii", "-ww"], input=read_man_page(page),
                              capture_output=True, text=True, env=env, timeout=60)
         require(out.returncode == 0 and not out.stderr.strip(),
                 f"groff -man {page} failed ({out.returncode}): {out.stderr.strip()[:300]}")
@@ -153,11 +178,11 @@ def check_render(page):
 
 
 def check_man_page(install_dir, exe):
-    page = install_dir / INSTALLED_MAN_PAGE
-    require(page.is_file(), f"{page} is not installed: the build was not configured with "
-                            "-DVTUNE_LITE_INSTALL_MAN_PAGE=ON")
+    page = find_man_page(install_dir)
+    require(page, f"{install_dir / INSTALLED_MAN_PAGE} is not installed: the build was not configured "
+                  "with -DVTUNE_LITE_INSTALL_MAN_PAGE=ON")
     require(page.stat().st_size, f"{page} is empty")
-    text = page.read_text(encoding="utf-8")
+    text = read_man_page(page)
     header = re.search(r'^\.TH VTUNE-LITE 1 "(\S+)" "vtune-lite (\S+)"', text, re.MULTILINE)
     require(header, f"{page}: no '.TH VTUNE-LITE 1 \"<date>\" \"vtune-lite <version>\"' header")
     leftovers = sorted(set(re.findall(r"@[A-Z_]+@", text)))
@@ -187,6 +212,51 @@ def check_man_page(install_dir, exe):
     return page, header.group(2), len(documented), renderer
 
 
+TOOL_PAGES = ("vtune-lite-view", "vtune-lite-mergetrace", "vtune-lite-perfmetrics")
+TOOL_SECTIONS = ("NAME", "SYNOPSIS", "DESCRIPTION", "OPTIONS", "EXAMPLES", "SEE ALSO")
+
+
+def tool_help_options(exe):
+    """The long options a tool's --help lists (argparse prints them after the short ones).
+    The commands are suffix-free Python files run by their #! on POSIX; on Windows
+    they are given to the interpreter, as the README instructs."""
+    out = run(sys.executable, exe, "--help") if os.name == "nt" else run(exe, "--help")
+    text = out.stdout + out.stderr
+    require(out.returncode == 0, f"{exe} --help failed ({out.returncode}): {out.stderr.strip()[:200]}")
+    return set(re.findall(r"(--[a-zA-Z][a-zA-Z0-9-]*)", text))
+
+
+def check_tool_pages(install_dir, version):
+    """One page per installed command, for this version, documenting every long
+    option of its --help and linking the other pages and vtune-lite(1)."""
+    man1 = install_dir / "share" / "man" / "man1"
+    checked = []
+    for tool in TOOL_PAGES:
+        page = next((p for p in (man1 / f"{tool}.1", man1 / f"{tool}.1.gz") if p.is_file()), None)
+        require(page, f"{man1 / (tool + '.1')} is not installed")
+        text = read_man_page(page)
+        header = re.search(rf'^\.TH {re.escape(tool.upper())} 1 "(\S+)" "vtune-lite (\S+)"', text, re.MULTILINE)
+        require(header, f"{page}: no '.TH {tool.upper()} 1 \"<date>\" \"vtune-lite <version>\"' header")
+        require(not re.findall(r"@[A-Z_]+@", text), f"{page}: template placeholders left")
+        if version:
+            require(header.group(2) == version, f"{page} is for version {header.group(2)}, the tool is {version}")
+        for section in TOOL_SECTIONS:
+            require(re.search(rf'^\.SH "?{section}"?', text, re.MULTILINE), f"{page}: no .SH {section} section")
+        exe = install_dir / "bin" / tool
+        if exe.is_file():
+            documented = set(re.findall(r"\\-\\-([a-zA-Z][a-zA-Z0-9\\-]*)", text))
+            documented = {"--" + d.replace("\\-", "-") for d in documented}
+            missing = sorted(tool_help_options(exe) - documented)
+            require(not missing, f"{page}: option(s) of '{tool} --help' not documented: {', '.join(missing)}")
+        see_also = text[text.index(".SH SEE ALSO"):] if ".SH SEE ALSO" in text else text[text.index('.SH "SEE ALSO"'):]
+        others = [t for t in TOOL_PAGES if t != tool] + ["vtune-lite"]
+        for other in others:
+            require(re.search(rf"\.BR? {re.escape(other)} \(1\)", see_also), f"{page}: SEE ALSO does not link {other}(1)")
+        check_render(page)
+        checked.append(page.name)
+    return checked
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     where = parser.add_mutually_exclusive_group()
@@ -206,7 +276,7 @@ def main():
             print(f"SKIPPED: vtune-lite is not installed under {install_dir}; "
                   "pass --install-dir <prefix> to check an install tree")
             return SKIPPED_RETURN_CODE
-        if not (install_dir / INSTALLED_MAN_PAGE).is_file():
+        if not find_man_page(install_dir):
             print(f"SKIPPED: no manual page under {install_dir}: built without "
                   "-DVTUNE_LITE_INSTALL_MAN_PAGE=ON (pass --expect-man-page to require it)")
             return SKIPPED_RETURN_CODE
@@ -215,8 +285,10 @@ def main():
     if not exe:
         print("[INFO] no vtune-lite executable found; the version and option checks are not made")
     page, version, options, renderer = check_man_page(install_dir, exe)
+    tool_pages = check_tool_pages(install_dir, version)
     rendered = f"renders with {renderer}" if renderer else "no man/groff here to render it"
-    print(f"PASS: {page} (version {version}, {options} options documented; {rendered})")
+    print(f"PASS: {page} (version {version}, {options} options documented; {rendered}); "
+          f"tool pages {', '.join(tool_pages)} (cross-linked, options match --help)")
     return 0
 
 

@@ -81,7 +81,7 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           mkdir -p build
           cd build
-          cmake -GNinja ..
+          cmake -GNinja -DVTUNE_LITE_INSTALL_MAN_PAGE=ON ..
           ninja
 
       - name: Vtune-lite-install-test
@@ -129,9 +129,11 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           source fuzz_venv/bin/activate
           python ./security_runtime_test.py
-          python -m unittest test_dashboard_bridge
+          python -m unittest test_dashboard_bridge test_mergetrace_cli
           python ./result_dir_layout_test.py
           python ./installed_readme_test.py --install-dir ../install_dir
+          python ./installed_layout_test.py --install-dir ../install_dir
+          python ./installed_man_page_test.py --install-dir ../install_dir --expect-man-page
 
       - name: Vtune-lite-trace-format
         working-directory: test

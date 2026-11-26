@@ -63,7 +63,7 @@ in the current directory,
 or
 .BR \-\-result\-dir .
 Open them with Perfetto UI (https://ui.perfetto.dev), chrome://tracing or the
-.B uniview
+.B vtune-lite-view
 viewer shipped with the tool.
 .IP \(bu 3
 Hardware metric reports
@@ -119,6 +119,14 @@ Report append (queued), submit and execute intervals for kernels.
 Report the device timeline: the queuing, submission and execution data of
 each kernel is printed as soon as the kernel completes, which suits
 interactive (for example Python) sessions.
+.TP
+.BI \-\-timestamp\-resync\-interval " interval"
+Query the device timestamp from the driver at most once per
+.I interval
+microseconds per thread and device, and extrapolate it from the host clock in
+between, which lowers the overhead of the device options. From 0 to 1000000;
+the default is 10000. 0 queries the driver on every submission. Level Zero
+only.
 .TP
 .B \-\-opencl
 Trace OpenCL in addition to Level Zero.
@@ -360,7 +368,7 @@ Output the process ID in the host API and device activity traces.
 .TP
 .B \-\-print\-options\-schema
 Print the options, their groups, types, defaults and the features this build
-was made with, as JSON, and exit. Meant for tools (such as the uniview
+was made with, as JSON, and exit. Meant for tools (such as the vtune-lite-view
 viewer) that drive
 .BR vtune-lite .
 .TP
@@ -436,9 +444,27 @@ The launcher.
 The collector loaded into the application, and the MPI support library
 (lib64/ on RPM-based distributions).
 .TP
-.I <prefix>/bin/uniview.py
-Viewer for the recorded timelines, metrics and summaries
-.RB ( "python uniview.py \-t myapp.pftrace" ).
+.IR <prefix>/bin/vtune-lite-view ", " vtune-lite-mergetrace ", " vtune-lite-perfmetrics
+The command-line tools, each with its own manual page: the viewer for the
+recorded timelines and metrics
+.RB ( "vtune-lite-view \-t myapp.pftrace" ),
+the trace merger and the metric analyzer.
+.TP
+.I <prefix>/share/vtune-lite/python/vtune_lite_tools/
+The tools' Python package, which also holds the kernel summary and
+categorization modules and the assembly address annotator, run as
+.BR "python3 \-m vtune_lite_tools.summary.summary" ,
+.B vtune_lite_tools.summary.categorize
+and
+.BR vtune_lite_tools.addrasm .
+.TP
+.I <sysconfdir>/vtune-lite/metrics/config/<platform>/*.txt
+Metric analysis presets for
+.B vtune-lite-perfmetrics \-f
+.RI ( <prefix>/etc ,
+or
+.I /etc
+for a distribution package).
 .TP
 .I <prefix>/share/doc/vtune-lite/README.md
 The user guide: running the tool and viewing its output, metric
@@ -504,7 +530,9 @@ mpirun \-n 4 vtune-lite \-\-chrome\-kernel\-logging \-\-chrome\-mpi\-logging \\
 .RE
 .fi
 .SH SEE ALSO
-.BR uniview.py ,
+.BR vtune-lite-view (1),
+.BR vtune-lite-mergetrace (1),
+.BR vtune-lite-perfmetrics (1),
 the user guide
 .IR <prefix>/share/doc/vtune-lite/README.md ,
 Perfetto UI (https://ui.perfetto.dev).

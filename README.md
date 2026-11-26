@@ -28,6 +28,10 @@ Intel® VTune™ Lite 2.4.1 is the former unitrace tool, renamed. The old names 
 | CMake targets `unitrace`, `unitrace_tool`, `unitrace_mpi` | `vtune_lite`, `vtune_lite_tool`, `vtune_lite_mpi` |
 | `-DUNITRACE_*` CMake options | `-DVTUNE_LITE_*` |
 | `unitraceVersion`, `unitrace_args` keys in the config log | `vtuneLiteVersion`, `vtune_lite_args` |
+| `uniview.py`, `tracemerge/mergetrace.py`, `metrics/analyzeperfmetrics.py` scripts | `vtune-lite-view`, `vtune-lite-mergetrace`, `vtune-lite-perfmetrics` commands in `bin/` (no `.py` suffix), each with a manual page |
+| `addrasm.py`, `summary/summary.py`, `summary/categorize.py` scripts | modules of the `vtune_lite_tools` package: `python3 -m vtune_lite_tools.addrasm`, `vtune_lite_tools.summary.summary`, `vtune_lite_tools.summary.categorize` |
+| `import uniview`, `import analyzeperfmetrics`, `import mergetrace`, ... from `scripts/` | `from vtune_lite_tools import view, perfmetrics, mergetrace, ...` with `share/vtune-lite/python` (or `scripts/`) on `sys.path`; see [Command-line tools and their Python modules](#command-line-tools-and-their-python-modules) |
+| `combined_trace*.json` written by `uniview.py` | same file names, written by `vtune-lite-view` |
 
 The command-line options are unchanged. The repository history and the `unitrace-v*` tags keep the old name.
 
@@ -43,7 +47,7 @@ The command-line options are unchanged. The repository history and the `unitrace
 - CMake 3.22 or above (CMake versions prior to 3.22 are not fully tested or validated)
 - C++ compiler with C++17 support
 - Intel(R) oneAPI Base Toolkits
-- Python 3.9 or later
+- Python 3.10 or later
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
@@ -82,7 +86,58 @@ or
 make install
 ```
 
-Packaged builds add **-DVTUNE_LITE_INSTALL_MAN_PAGE=ON** to install the `vtune-lite(1)` manual page (`doc/vtune-lite.1.in`) under `<installpath>/share/man/man1`; read it with `man -M <installpath>/share/man vtune-lite`.
+Without `-DCMAKE_INSTALL_PREFIX`, `make install` installs under CMake's default, `/usr/local` (`bin/`, `lib/`, `share/`, `etc/` below it). The installed `vtune-lite-*` commands run with `/usr/bin/python3` (their `#!` line); a distribution whose `python3` is older than the 3.10 they need builds with `-DVTUNE_LITE_PYTHON=/usr/bin/python3.11` (or whichever newer interpreter it ships) and makes the package depend on it. Installing runs that interpreter (when present and new enough, else the one found at configure time) to byte-compile the tools' modules; `-DVTUNE_LITE_BYTE_COMPILE=OFF` skips that.
+
+Packaged builds add **-DVTUNE_LITE_INSTALL_MAN_PAGE=ON** to install the manual pages `vtune-lite(1)`, `vtune-lite-view(1)`, `vtune-lite-mergetrace(1)` and `vtune-lite-perfmetrics(1)` (`doc/*.1.in`) under `<installpath>/share/man/man1`; read them with `man -M <installpath>/share/man vtune-lite`. To build a distribution package, configure for the system prefix and stage the install tree with `DESTDIR`:
+
+```sh
+cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_SYSCONFDIR=/etc \
+      -DVTUNE_LITE_INSTALL_MAN_PAGE=ON ..       # add -DCMAKE_INSTALL_LIBDIR=lib64 where the distribution uses it
+make
+DESTDIR=/tmp/stage make install               # /tmp/stage/usr/bin/vtune-lite, /tmp/stage/etc/vtune-lite/...
+```
+
+The install tree follows the GNU/FHS layout: the distribution packages install it under `/usr` (`-DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_SYSCONFDIR=/etc`, and `-DCMAKE_INSTALL_LIBDIR=lib64` where the distribution uses it); a source build defaults to `/usr/local`:
+
+| Installed | Content |
+|---|---|
+| `bin/vtune-lite` | the launcher |
+| `bin/vtune-lite-view`, `vtune-lite-mergetrace`, `vtune-lite-perfmetrics` | the command-line tools (Python entry points) |
+| `lib/libvtune_lite_tool.so` (`lib64/` where applicable) | the collector; `libvtune_lite_mpi.so` with MPI |
+| `share/vtune-lite/python/vtune_lite_tools/` | the tools' Python modules (private package, byte-compiled at install time for `/usr/bin/python3`; `-DVTUNE_LITE_BYTE_COMPILE=OFF` to skip, e.g. for a Debian package built with `dh_python3`, which byte-compiles on the target itself) |
+| `etc/vtune-lite/metrics/config/<platform>/` | metric analysis presets for `vtune-lite-perfmetrics -f` |
+| `share/man/man1/vtune-lite.1`, `vtune-lite-view.1`, `vtune-lite-mergetrace.1`, `vtune-lite-perfmetrics.1`, `share/doc/vtune-lite/` | manual pages, this guide, licenses, examples |
+
+From a source checkout, without installing: `scripts/vtune-lite-view ...` (links to the launcher `scripts/vtune-lite-tool`, which also takes the tool as its first argument: `scripts/vtune-lite-tool view ...`), the same commands in a build tree (`build/scripts/vtune-lite-view ...`), or `python3 -m vtune_lite_tools.<module> ...` with `scripts/` on `PYTHONPATH` (the modules are in `scripts/vtune_lite_tools/`).
+
+### Command-line tools and their Python modules
+
+The post-processing scripts moved into one Python package; the three that users run routinely are installed as commands without a language suffix, each with a manual page (`man vtune-lite-view`), the others are run as modules. If you call the scripts by their former names, use the commands below; if you import them from your own Python code, import the package:
+
+| Former script | Command | Module |
+|---|---|---|
+| `uniview.py` | `vtune-lite-view` | `vtune_lite_tools.view` |
+| `tracemerge/mergetrace.py` | `vtune-lite-mergetrace` | `vtune_lite_tools.mergetrace` |
+| `metrics/analyzeperfmetrics.py` | `vtune-lite-perfmetrics` | `vtune_lite_tools.perfmetrics` |
+| `metrics/perfdashboard.py` | (started by `vtune-lite-view --dashboard`; needs bokeh) | `vtune_lite_tools.perfdashboard` |
+| `addrasm.py` | (module only: `python3 -m vtune_lite_tools.addrasm`) | `vtune_lite_tools.addrasm` |
+| `summary/summary.py` | (module only: `python3 -m vtune_lite_tools.summary.summary`) | `vtune_lite_tools.summary.summary` |
+| `summary/categorize.py` | (module only: `python3 -m vtune_lite_tools.summary.categorize`) | `vtune_lite_tools.summary.categorize` |
+
+The package is private to vtune-lite (it is not in `site-packages`), so a script that imports it adds its directory to the module search path first: `share/vtune-lite/python` under the install prefix (`/usr/share/vtune-lite/python` for a distribution package), or `scripts/` of a source checkout.
+
+```python
+import sys
+sys.path.insert(0, "/usr/share/vtune-lite/python")
+
+from vtune_lite_tools.mergetrace import merge_trace_files
+merge_trace_files(["rank0.json", "rank1.json"], "combined.json")
+
+from vtune_lite_tools import perfmetrics      # needs pandas and matplotlib
+perfmetrics.main(perfmetrics.ParseArguments(["-q", "metrics.csv"]))
+```
+
+Equivalently, `PYTHONPATH=/usr/share/vtune-lite/python python3 myscript.py`, or run a module directly: `python3 -m vtune_lite_tools.view -t myapp.pftrace`. Each command is the module's `main()` / `run()`; `vtune-lite-<tool> --help` lists its options.
 
 ### Windows
 
@@ -224,6 +279,7 @@ The options can be one or more of the following:
 --ccl-summary-report [-r]                     Report CCL execution time summary
 --kernel-submission [-s]                      Report append (queued), submit and execute intervals for kernels
 --device-timeline [-t]                        Report device timeline
+--timestamp-resync-interval <interval>        Query the device timestamp from the driver at most once per <interval> us per thread and device, and extrapolate it in between (Level Zero only; default is 10000 us, 0 queries on every submission)
 --opencl                                      Trace OpenCL
 --chrome-omp-logging                          Trace OpenMP
 --chrome-mpi-logging                          Trace MPI
@@ -288,11 +344,13 @@ By default, only Level Zero tracing/profiling is enabled. To enable OpenCL traci
 
 ## View
 
-If one or more of the **--chrome-** options are used, a Perfetto **.pftrace** file, for example, **myapp.pftrace** is generated (or a **.json** file with **--output-format json**; see [Output Format](#output-format)). You can run the **uniview.py** utility to view the data, assuming all required Python packages are installed:
+If one or more of the **--chrome-** options are used, a Perfetto **.pftrace** file, for example, **myapp.pftrace** is generated (or a **.json** file with **--output-format json**; see [Output Format](#output-format)). You can run the **vtune-lite-view** utility to view the data, assuming all required Python packages are installed:
 
 ```sh
-python uniview.py -t <myapp.pftrace>
+vtune-lite-view -t <myapp.pftrace>
 ```
+
+The `vtune-lite-*` commands are Python programs run by `/usr/bin/python3`. To run one with another interpreter (a venv or conda environment that has pandas, for example), or on Windows, where a file without a suffix is not runnable by name, give it to the interpreter: `python <installpath>/bin/vtune-lite-view -t <myapp.pftrace>`.
 
 This utility launches the default browser and loads **myapp.pftrace** in **https://ui.perfetto.dev/**.
 
@@ -308,7 +366,7 @@ If metric query (**--metric-query [-q]**) or metric sampling (**--metric-samplin
      [INFO] Timeline is stored in testapp.1092793.pftrace
      [INFO] Device metrics are stored in perf.metrics.1092768.csv
 
-     $ python uniview.py -t testapp.1092793.pftrace -m perf.metrics.1092768.csv -f metrics/config/PVC/ComputeBasic.txt
+     $ vtune-lite-view -t testapp.1092793.pftrace -m perf.metrics.1092768.csv -f metrics/config/PVC/ComputeBasic.txt
     ```
     
 ![Performance Metrics Through Event Trace!](/doc/images/perfmetricstrace.png)
@@ -322,10 +380,10 @@ In case of stall sampling, for example:
     ```sh
      $ vtune-lite --stall-sampling --chrome-kernel-logging -o perfstall.csv ./testapp
     ```
-To view the source stall analysis report, pass the metrics file to **uniview.py**:
+To view the source stall analysis report, pass the metrics file to **vtune-lite-view**:
 
     ```sh
-    python uniview.py -t testapp.1092793.pftrace -m ./perfstall.metrics.564289.csv
+    vtune-lite-view -t testapp.1092793.pftrace -m ./perfstall.metrics.564289.csv
     ```
 
 ![Stall Statistics!](/doc/images/stallstatistics.png)
@@ -339,7 +397,7 @@ Please note that **-f <config>** is not needed for viewing stall sampling report
 Only the top 10 most expensive stalls of each type are reported by default. You can change the number of top expensive stalls of each type to report using **-n** option, for example:
 
     ```sh
-    python uniview.py -t testapp.1092793.pftrace -m ./perfstall.metrics.564289.csv -n 5
+    vtune-lite-view -t testapp.1092793.pftrace -m ./perfstall.metrics.564289.csv -n 5
     ```
 
 If you just want to view only the .pftrace/.json trace, alternatively, you can open **https://ui.perfetto.dev/** in either Google Chrome or Microsoft Edge browser and load the .pftrace/.json file manually. **Do NOT use chrome://tracing/**! 
@@ -438,7 +496,7 @@ vtune-lite --output-format json --chrome-kernel-logging <application>
 > [!WARNING]
 > JSON trace timestamps are epoch microseconds stored as floating point, which cannot keep nanosecond resolution. Back-to-back events may therefore appear to overlap in the timeline. vtune-lite prints a warning when **--output-format json** is selected; prefer the protobuf format unless your tooling requires JSON.
 
-Both formats load in **https://ui.perfetto.dev/**, and **uniview.py -t \<file\>** works with either extension. To convert a protobuf trace to JSON for tooling that still expects JSON, use Perfetto's **traceconv** (https://perfetto.dev/docs/quickstart/traceconv):
+Both formats load in **https://ui.perfetto.dev/**, and **vtune-lite-view -t \<file\>** works with either extension. To convert a protobuf trace to JSON for tooling that still expects JSON, use Perfetto's **traceconv** (https://perfetto.dev/docs/quickstart/traceconv):
 
 ```
 traceconv json <trace>.pftrace <trace>.json
@@ -563,7 +621,7 @@ The **--chrome-kmd-logging** can be used together with other options, for exampl
 To view events in both the user space and kernel space, you need to merge them into a single trace: 
 
     ```sh
-     python mergetrace.py -o output.pftrace testapp.1092793.pftrace oskmd.json
+     vtune-lite-mergetrace -o output.pftrace testapp.1092793.pftrace oskmd.json
     ```
  
 ![KMD Logging!](/doc/images/kmd-logging.png)
@@ -896,14 +954,14 @@ If the device has more than one programmable metric with the same name but diffe
 
 #### Analyze Performance Metrics
 
-Once you have the hardware performance metrics data collected, you can use **uniview.py** to analyze and view the metrics if **--chrome-kernel-logging** or **--chrome-device-logging** was used (see [View](#view)). Alternatively, you can use the script **scripts/metrics/analyzeperfmetrics.py** to view and analyze the metrics with more flexibility and control. Plus, this script allows you to analyze and view performance metrics in case that **--chrome-kernel-logging** or **--chrome-device-logging** was absent. This section focuses on the usage of this script.
+Once you have the hardware performance metrics data collected, you can use **vtune-lite-view** to analyze and view the metrics if **--chrome-kernel-logging** or **--chrome-device-logging** was used (see [View](#view)). Alternatively, you can use the **vtune-lite-perfmetrics** command to view and analyze the metrics with more flexibility and control. Plus, it allows you to analyze and view performance metrics in case that **--chrome-kernel-logging** or **--chrome-device-logging** was absent. This section focuses on the usage of this command.
 
 ##### List Contents of the Metric Data File
 
 The first step is to inspect the contents of the metric data file using **-l** or **--list** option. 
 
    ```sh
-   python analyzeperfmetrics.py -l perfmetrics.12345.csv
+   vtune-lite-perfmetrics -l perfmetrics.12345.csv
    ```
 
 This shows the device, metrics and kernels profiled:
@@ -988,7 +1046,7 @@ Device 0
 You can also use the **-o** option to redirect the output to a text file for later reference:
 
    ```sh
-   python analyzeperfmetrics.py -l -o contents.txt perfmetrics.12345.csv
+   vtune-lite-perfmetrics -l -o contents.txt perfmetrics.12345.csv
    ```
 
 ##### Analyze Kernel Performance Metrics
@@ -996,7 +1054,7 @@ You can also use the **-o** option to redirect the output to a text file for lat
 Once you have the knowledge of the device, the metrics and the kernels in the metric data file, you can run the same script to analyze specific performance metrics of a specific instance of a specific kernel, all instances of a specific kernel or all instances of all kernels executed on a specific device. The performance chart will be stored in a PDF file. 
 
    ```sh
-   python analyzeperfmetrics.py -d 0 -k "main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]" -i 2 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -t "Utilization and Stall" -o perfchart.pdf perfmetrics.12345.csv
+   vtune-lite-perfmetrics -d 0 -k "main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]" -i 2 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -t "Utilization and Stall" -o perfchart.pdf perfmetrics.12345.csv
    ```
 
 This command plots a chart of XVE stall and function unit utilizations for the **second** instance of kernel **"main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]"** profiled on device **0** and stores the chart in file **perfchart.pdf**.
@@ -1006,21 +1064,21 @@ This command plots a chart of XVE stall and function unit utilizations for the *
 If the instance is 0, all 5 instances of the kernel **"main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]"** are analyzed.
 
    ```sh
-   python analyzeperfmetrics.py -d 0 -k "main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]" -i 0 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -t "Utilization and Stall" -o perfchart.pdf perfmetrics.12345.csv
+   vtune-lite-perfmetrics -d 0 -k "main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]" -i 0 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -t "Utilization and Stall" -o perfchart.pdf perfmetrics.12345.csv
 
    ```
 
 If **-k** option is not present and instance is 0, all instances of all kernels are analyzed.
 
    ```sh
-   python analyzeperfmetrics.py -d 0 -i 0 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -t "Utilization and Stall" -o perfchart.pdf perfmetrics.12345.csv
+   vtune-lite-perfmetrics -d 0 -i 0 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -t "Utilization and Stall" -o perfchart.pdf perfmetrics.12345.csv
 
    ```
 
 The **-m** option can be repeated multiple times to analyze multiple sets of metrics at the same time, for example:
 
    ```sh
-   python analyzeperfmetrics.py -d 0 -k "main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]" -i 2 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -m "L3_BYTE_READ[bytes],L3_BYTE_WRITE[bytes]" -y "L3 Cache Read/Write (bytes)" -o perfchart.pdf perfmetrics.12345.csv
+   vtune-lite-perfmetrics -d 0 -k "main::{lambda(auto:1)#4}[SIMD32 {4096; 1; 1} {256; 1; 1}]" -i 2 -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Utilization and Stall (%)" -m "L3_BYTE_READ[bytes],L3_BYTE_WRITE[bytes]" -y "L3 Cache Read/Write (bytes)" -o perfchart.pdf perfmetrics.12345.csv
    ```
 
 ![Analyze Multiple Performance Metric Sets!](/doc/images/perfchart-multi-sets.png)
@@ -1028,7 +1086,7 @@ The **-m** option can be repeated multiple times to analyze multiple sets of met
 Instead of typing the command options in every run, you can store the options in a text configuration file and use the **-f** or **--config** option to read the options from the file. For example, the command options above can be stored in a **myconfig.txt**:
 
    ```sh
-   python analyzeperfmetrics.py -f myconfig.txt -o perfchart.pdf perfmetrics.12345.csv
+   vtune-lite-perfmetrics -f myconfig.txt -o perfchart.pdf perfmetrics.12345.csv
    ```
 
 Please note that the input file cannot be present in the command option configuration file.
@@ -1048,7 +1106,7 @@ From this chart, we can easily see that the most stalls are **SbidStalls** at in
 A pre-configured option file **metrics/config/ComputeBasic.txt** for **ComputeBasic** (the default metric group) on PVC is provided. You can use it as it is:
 
    ```sh
-   python analyzeperfmetrics.py -f config/pvc/ComputeBasic.txt -o perfchart.pdf perfmetrics.12345.csv
+   vtune-lite-perfmetrics -f config/pvc/ComputeBasic.txt -o perfchart.pdf perfmetrics.12345.csv
    ```
 
 Or you can customize it to create your own recipes. 
@@ -1068,7 +1126,7 @@ Note that specifying **-g** may lower the default optimization level to **-O0**,
 After you run vtune-lite using **--stall-sampling**, you can run the same script to analyze stalls:
 
     ```sh
-     python analyzeperfmetrics.py -k "main::{lambda(auto:1)#3}" -o stallchart.pdf ./stallmetrics.56789.csv
+     vtune-lite-perfmetrics -k "main::{lambda(auto:1)#3}" -o stallchart.pdf ./stallmetrics.56789.csv
     ```
 
 In addition to the stall statistics chart, a stall analysis report is also generated. The report shows not only the instruction and the location (instruction offset, and source file and line if available) of each stall, but also the instruction and the location if available that causes the stall.
@@ -1077,12 +1135,12 @@ The stall analysis report can also be stored in a text file if you prefer:
 
 
     ```sh
-     python analyzeperfmetrics.py -k "main::{lambda(auto:1)#3}" -o stallchart.pdf -r stallreport.txt ./stallmetrics.56789.csv
+     vtune-lite-perfmetrics -k "main::{lambda(auto:1)#3}" -o stallchart.pdf -r stallreport.txt ./stallmetrics.56789.csv
     ```
 
 ##### View Kernel Performance Metrics in a Browser
 
-If you use **-k** or **-q** or **--stall-sampling** option together with **--chrome-kernel-logging** or **--chrome-device-logging** option, you can use **analyzeperfmetrics.py** to view metrics in a browser.  
+If you use **-k** or **-q** or **--stall-sampling** option together with **--chrome-kernel-logging** or **--chrome-device-logging** option, you can use **vtune-lite-perfmetrics** to view metrics in a browser.  
     
     ```sh
      $ vtune-lite -k --chrome-kernel-logging -o perf.csv ./testapp
@@ -1095,10 +1153,10 @@ If you use **-k** or **-q** or **--stall-sampling** option together with **--chr
 
 The performance metrics are stored in file **perf.metrics.1092768.csv** and the event trace is stored in the .pftrace file. 
 
-Run **analyzeperfmetrics.py** in a shell window with **-q** option, for example:
+Run **vtune-lite-perfmetrics** in a shell window with **-q** option, for example:
 
     ```sh
-     $ python analyzeperfmetrics.py -q -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],
+     $ vtune-lite-perfmetrics -q -m "XVE_STALL[%],XVE_INST_EXECUTED_ALU0_ALL_UTILIZATION[%],XVE_INST_EXECUTED_ALU1_ALL_UTILIZATION[%],XVE_INST_EXECUTED_SEND_ALL_UTILIZATION[%],
      XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Stall and Utilizations" -t "Stall and Utilizations" ./perf.metrics.1092768.csv
     ```
 
@@ -1114,10 +1172,10 @@ Once you click the link next to **metrics:** in the **"Arguments"**, another bro
 
 ![Performance Metrics Browser Window!](/doc/images/perfmetricsbrowser.png)
 
-The metrics shown in the browser are the metrics passed to the **-m** option when you start **analyzeperfmetrics.py**. If you stop and restart **analyzeperfmetrics.py** with a different set of metrics passed to **-m** option, for example:
+The metrics shown in the browser are the metrics passed to the **-m** option when you start **vtune-lite-perfmetrics**. If you stop and restart **vtune-lite-perfmetrics** with a different set of metrics passed to **-m** option, for example:
 
     ```sh
-     $ python analyzeperfmetrics.py -p -m "L3_BYTE_READ[bytes],L3_BYTE_WRITE[bytes]" -y "Bytes" -t "L3 Traffic" ./grfbasic.metrics.1092768.csv
+     $ vtune-lite-perfmetrics -p -m "L3_BYTE_READ[bytes],L3_BYTE_WRITE[bytes]" -y "Bytes" -t "L3 Traffic" ./grfbasic.metrics.1092768.csv
     ```
 
 Refreshing the same link will show the new metrics:
@@ -1130,10 +1188,10 @@ In case of stall sampling, for example:
      $ vtune-lite --stall-sampling --chrome-kernel-logging -o perfstall.csv ./testapp
     ```
 
-The **-m** option is not required for **analyzeperfmetrics.py**:
+The **-m** option is not required for **vtune-lite-perfmetrics**:
 
     ```sh
-    python analyzeperfmetrics.py -p ./perfstall.metrics.564289.csv -t "XVE Stall Statistics and Report"
+    vtune-lite-perfmetrics -p ./perfstall.metrics.564289.csv -t "XVE Stall Statistics and Report"
     ```
 
 Refreshing the same link will show stall statistics by type and instruction address:
@@ -1293,11 +1351,11 @@ The argument `mpi_counter` in the device-initiated communication event is a non-
 ### Merge and View Traces from Multiple MPI Ranks
 
 You can view the result files rank by rank. But often you may want to view the traces from multiple ranks at the same time.
-To view traces from multiple MPI ranks, you can use **scripts/tracemerge/mergetrace.py** script to merge them first and then load the merged trace into
-manually load the merged trace into https://ui.perfetto.dev/ or use **uniview.py**.
+To view traces from multiple MPI ranks, you can use **vtune-lite-mergetrace** tool to merge them first and then load the merged trace into
+manually load the merged trace into https://ui.perfetto.dev/ or use **vtune-lite-view**.
 
 ```sh
-python mergetrace.py -o <output-trace-file> <input-trace-file-1> <input-trace-file-2> <input-trace-file-3> ...
+vtune-lite-mergetrace -o <output-trace-file> <input-trace-file-1> <input-trace-file-2> <input-trace-file-3> ...
 ```
 ![Multiple MPI Ranks Host-Device Timelines!](/doc/images/multipl-ranks-timelines.png)
 
@@ -1398,7 +1456,7 @@ vtune-lite --chrome-kernel-logging --chrome-dnn-logging --conditional-collection
 In case of a large application, for example, LLaMA, there may be a lot of small kernels with long 
 kernel names in the profiled data. To analyze the data at a high level, you may find the kernel categorizing script are helpful.
 
-The summarizing and categorizing script analyzes vtune-lite reports and aggregates kernels by categories. The summary is stored in `JSON` format (see example below) for further analysis or as input to other tools.
+The summarizing and categorizing module (`vtune_lite_tools.summary.summary`, run with `python3 -m` and `/usr/share/vtune-lite/python` - or `scripts/` of a checkout - on `PYTHONPATH`) analyzes vtune-lite reports and aggregates kernels by categories. The summary is stored in `JSON` format (see example below) for further analysis or as input to other tools.
 
 ```json
 {
@@ -1425,7 +1483,7 @@ tar cfz vtune_lite_4_mpi_100iter.tgz output.*
 The summary script takes the `tarball` and a schema file as inputs and aggregates kernels from all processes before categorizing them.
 
 ```sh
-python summary.py --input vtune_lite_4_mpi_100iter.tgz --schema schemas/LLaMA.json --output summary_4_mpi_100iter.json
+python3 -m vtune_lite_tools.summary.summary --input vtune_lite_4_mpi_100iter.tgz --schema schemas/LLaMA.json --output summary_4_mpi_100iter.json
 ```
 
 The schema defines classes of kernels and how the kerenls should be categorized in INI format:
@@ -1447,10 +1505,10 @@ ALLREDUCE_LARGE
 Each section starts with a category name (matmul, allreduce etc.) and a condition followed by a list of kernel names.
 There are 3 kinds of conditions: equals to, starts with and ends with.
 
-Before it can be used with `summary.py`, a schema needs to be converted to JSON format:
+Before it can be used with the summary module, a schema needs to be converted to JSON format:
 
 ```sh
-python categorize.py --input LLaMA.ini --output LLaMA.json
+python3 -m vtune_lite_tools.summary.categorize --input LLaMA.ini --output LLaMA.json
 ```
  
 ## GPU Roofline
@@ -1531,6 +1589,10 @@ It is also recommended to start with device timing (**-d**) and/or host timing (
 Once a kernel is determined to be a performance bottleneck, it is time to figure out why its performance is not optimal. There can be multiple reasons why the kernel is not performant: cache misses, low occupancy, low ALU utilizations, execution unit stalls, etc. You can get answers from metric profiles using **-k"", **-q** or **--stall-sampling** option. In case of execution unit stall analysis, the **--stall-sampling** will give you instruction offsets, source lines and reasons of stalls.
 
 In an interactive, for example Python, session, the **-t** option can be very useful with the kernel queuing, submission and execution data are output immediately after each kernel completes while your session is active.
+
+### Device Profiling Overhead
+
+Host-only options (for example **-h** or **--chrome-call-logging**) add little overhead. Device options (for example **-d** or **--chrome-kernel-logging**) instrument every kernel and command submission. To keep that cost low, vtune-lite queries the device timestamp from the driver at most once every 10 ms per thread and device. In between, it extrapolates the device time from the host clock. It starts extrapolating only after two driver queries agree, and at first resyncs every millisecond, lengthening the interval as it measures the device timer rate. To change the resync interval, use **--timestamp-resync-interval** with a value in microseconds, from **0** to **1000000**. A value of **0** queries the driver on every submission, as older versions did. If the device time cannot be extrapolated reliably on a device, vtune-lite prints a warning once and queries the driver on every submission for that device.
 
 <!-- OSS-STRIP-BEGIN -->
 ## License

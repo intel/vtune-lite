@@ -1,6 +1,4 @@
-#!/usr/bin/env -S python3 -OO
 import sys
-if sys.platform == 'win32': import os; sys.path.append( os.path.dirname( os.path.realpath( __file__ ) ) )
 
 import argparse
 import asyncio
@@ -259,7 +257,7 @@ def main():
    With more than three -v the run is profiled with cProfile instead.
    argparse exits on invalid arguments.
    """
-   parser = argparse.ArgumentParser( description='Process vtune-lite summary and generate JSON file' )
+   parser = argparse.ArgumentParser( prog='python3 -m vtune_lite_tools.summary.summary', description='Process vtune-lite summary and generate JSON file' )
 
    parser.add_argument( '-v', '--verbose', action='count', default=0,
       help='Show verbose messages' )

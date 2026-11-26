@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================
 #
-# Fuzzes scripts/tracemerge/mergetrace.py: merge_trace_files (Chrome JSON,
+# Fuzzes scripts/vtune_lite_tools/mergetrace.py: merge_trace_files (Chrome JSON,
 # including its repair-and-retry of a truncated file) and MergePerfettoTraces.
 # Oracle: a successful JSON merge must itself be valid JSON.
 
@@ -13,9 +13,9 @@ import sys
 import atheris
 import fuzz_common
 
-fuzz_common.add_script_dir("tracemerge")
+fuzz_common.add_script_dir()
 with fuzz_common.instrument():
-    import mergetrace
+    from vtune_lite_tools import mergetrace
 
 
 def TestOneInput(data):

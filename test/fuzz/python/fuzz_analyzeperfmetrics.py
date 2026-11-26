@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: MIT
 # ==============================================================
 #
-# Fuzzes scripts/metrics/analyzeperfmetrics.py on an untrusted metrics CSV, along
+# Fuzzes scripts/vtune_lite_tools/perfmetrics.py on an untrusted metrics CSV, along
 # the two paths that read one:
 #   - perfdashboard.py read_metrics(): ScanDeviceSections + ReadMetricFrame, unguarded
 #   - analyzeperfmetrics.py main(): MetricsInfo, -l listing (print_data), and for a
@@ -25,9 +25,9 @@ import matplotlib.pyplot  # noqa: F401  (pre-imported so only vtune-lite code is
 import pandas  # noqa: F401
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: F401
 
-fuzz_common.add_script_dir("metrics")
+fuzz_common.add_script_dir()
 with fuzz_common.instrument():
-    import analyzeperfmetrics as apm
+    from vtune_lite_tools import perfmetrics as apm
 
 # csv.Error: a field above csv.field_size_limit(); analyzeperfmetrics.main and
 # perfdashboard.upload_csv_input1 both catch it.

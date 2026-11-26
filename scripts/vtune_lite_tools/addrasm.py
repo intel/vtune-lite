@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #==============================================================
 # Copyright (C) 2026 Intel Corporation
 #
@@ -7,10 +6,11 @@
 
 
 import os
+import sys
 import argparse
 
 def ParseArguments():
-    argparser = argparse.ArgumentParser(description = "Add instruction pointers in GPU assembly")
+    argparser = argparse.ArgumentParser(prog = "python3 -m vtune_lite_tools.addrasm", description = "Add instruction pointers in GPU assembly")
     argparser.add_argument('-o', '--output', required = True, help = "output .asm file with instruction pointers")
     argparser.add_argument('input', help = '.asm file withour instruction pointers')
     
@@ -38,5 +38,10 @@ def main(args):
                 else:
                     outf.write(row)
                 
-if __name__=="__main__":
-    main(ParseArguments())
+def run():
+    """Command-line entry point (python3 -m vtune_lite_tools.addrasm)."""
+    return main(ParseArguments())
+
+
+if __name__ == "__main__":
+    sys.exit(run())
