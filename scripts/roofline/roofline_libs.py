@@ -76,9 +76,19 @@ def read_profiles(paths):
 
 
 def read_vtune_lite_report(path_to_flops, path_to_bytes):
+    """The roofline entries of a compute (flops) and a memory (bytes) profile.
+
+    Raises ValueError if either profile has no kernel metrics to read: no file, no
+    metric table, or no kernel rows (without its kernel info file a profile's kernels
+    are unknown, and only named kernels are kept).
+    """
     entry_list = []
     df = read_profiles(path_to_bytes)
+    if df is None or df.empty:
+        raise ValueError(f"no kernel metrics read from the memory profile {path_to_bytes}")
     df_flops = read_profiles(path_to_flops)
+    if df_flops is None or df_flops.empty:
+        raise ValueError(f"no kernel metrics read from the compute profile {path_to_flops}")
     # Memory
 
     grouped_df = df.groupby('Kernel').agg({'GpuTime[ns]': ['sum']})

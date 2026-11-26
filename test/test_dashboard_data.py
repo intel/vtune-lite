@@ -150,6 +150,30 @@ class DataTest(unittest.TestCase):
         self.assertEqual(frame["GlobalInstanceId"].tolist(), [1, 1, 2])
         self.assertEqual(frame["XVE_ACTIVE[%]"].tolist(), [90, 80, 70])
 
+    def test_unparsable_banner_keeps_the_device(self):
+        # As before the split: a banner whose number does not parse continues the
+        # device before it, in the metrics and the kernel info file alike.
+        metrics = (
+            "\n=== Device #1 Metrics ===\n"
+            "GlobalInstanceId, KernelInfoId, GpuTime[ns]\n1, 1, 10\n"
+            "\n=== Device #x Metrics ===\n"
+            "GlobalInstanceId, KernelInfoId, GpuTime[ns]\n2, 2, 20\n"
+        )
+        kernelinfo = (
+            "\n=== Device #1 Metrics ===\n"
+            'KernelInfoId, Kernel\n1, "first"\n'
+            "\n=== Device #x Metrics ===\n"
+            'KernelInfoId, Kernel\n2, "second"\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "metrics_0.csv").write_text(metrics)
+            (Path(directory) / "kernelinfo_0.csv").write_text(kernelinfo)
+            path = str(Path(directory) / "metrics_0.csv")
+            sections = app.apm.ScanDeviceSections(path)
+            self.assertEqual([section[0] for section in sections], [1, 1])
+            frame = app.apm.ReadMetricFrame(path, *sections[1][1:3], "time", 1)
+            self.assertEqual(frame["Kernel"].dropna().tolist(), ["second"])
+
     def test_classify_header_row(self):
         # Only the metrics table headers; kernel info headers open no metrics table.
         for row in ("Pid,KernelId,Source,Offset\n", " Pid , KernelId , Source \n"):

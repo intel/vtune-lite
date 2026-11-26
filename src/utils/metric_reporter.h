@@ -69,8 +69,9 @@ inline void PrintReportFiles(const char* what, const std::shared_ptr<UniLogger>&
 //               full kernel name (UniKernelInfoId, unikernel.h), so a kernel launched
 //               with another group count, or a memory command of another size, has
 //               another one, and so does one launched through the other runtime
-//               (Level Zero or OpenCL). The ids are unique in the process, so across
-//               the devices of a legacy report too.
+//               (Level Zero or OpenCL). The ids are unique in the file, so across
+//               the devices of a legacy report too; the -k report, which merges the
+//               kernels of all the application's processes, renumbers them to be.
 //   kStalls     stall sampling, rows per kernel
 //               kernel info: Pid, KernelId, Kernel
 //               metrics:     Pid, KernelId, <columns>

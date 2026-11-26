@@ -830,26 +830,33 @@ def index_kernels(df):
     metric_plot_layout.children = []
 
 
-# The uploaded files, decoded; either may come first.
+# The uploaded files, as the browser sends them (base64); either may come first. They
+# are decoded in load_uploads(), where a bad file is reported rather than raised.
 uploaded_metrics = None
 uploaded_kernel_info = None
+# Whether uploaded_kernel_info has been read with a metrics file. A metrics file uploaded
+# after that is another report, so it does not take the previous one's kernel names.
+kernel_info_used = False
 
 
 def upload_csv_input1(attr, old, new):
-    global uploaded_metrics
-    uploaded_metrics = base64.b64decode(new)
+    global uploaded_metrics, uploaded_kernel_info
+    if kernel_info_used:
+        uploaded_kernel_info = None
+    uploaded_metrics = new
     load_uploads()
 
 
 def upload_kernel_info_input(attr, old, new):
-    global uploaded_kernel_info
-    uploaded_kernel_info = base64.b64decode(new)
+    global uploaded_kernel_info, kernel_info_used
+    uploaded_kernel_info = new
+    kernel_info_used = False
     if uploaded_metrics is not None:  # re-read the metrics with the kernel names
         load_uploads()
 
 
 def load_uploads():
-    global df_input1, df_kernel, df_kernel2, csv1_col_map
+    global df_input1, df_kernel, df_kernel2, csv1_col_map, kernel_info_used
 
     try:
         # The parsers read by line number from a path, so the uploads go to files, named
@@ -857,16 +864,17 @@ def load_uploads():
         with tempfile.TemporaryDirectory() as tmpdir:
             path = osp.join(tmpdir, "upload.metrics.csv")
             with open(path, "wb") as upload:
-                upload.write(uploaded_metrics)
+                upload.write(base64.b64decode(uploaded_metrics))
             if uploaded_kernel_info is not None:
                 with open(osp.join(tmpdir, "upload.kernelinfo.csv"), "wb") as upload:
-                    upload.write(uploaded_kernel_info)
+                    upload.write(base64.b64decode(uploaded_kernel_info))
             df_input1 = read_metrics(path)
     except Exception as e:
         print("Error: Could not read file as CSV.", e)
         status_div.text = "<b style='color:red'>Error: Could not read file as CSV.</b>"
         metric_plot_layout.children = []
         return
+    kernel_info_used = uploaded_kernel_info is not None
 
     csv1_col_map = build_counter_column_map(df_input1)
     df_col_map_dict[id(df_input1)] = csv1_col_map
@@ -881,6 +889,7 @@ def load_uploads():
     status_div.text = (
         f"<b>CSV loaded:</b> {df_input1.shape[0]} rows × {df_input1.shape[1]} columns. "
         f"<b>{len(counter_multi_choice.options)}</b> counters available."
+        + ("" if kernel_info_used else " Upload its kernel info file for the kernel names.")
     )
     print(f"CSV loaded: {df_input1.shape}")
 

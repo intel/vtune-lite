@@ -6,6 +6,7 @@ import glob
 import shlex
 import shutil
 import subprocess
+import sys
 import textwrap 
 
 
@@ -141,11 +142,16 @@ def find_metrics_files(output_dir, pattern):
 
 
 def process_results(compute, memory, device, output_name):
-    """Process the results and generate the roofline plot."""
+    """Process the results and generate the roofline plot. Returns the exit code."""
     current_platform = tools.Platform(device)
-    result = tools.read_vtune_lite_report(compute, memory)
+    try:
+        result = tools.read_vtune_lite_report(compute, memory)
+    except ValueError as error:
+        print(f"Error: {error}")
+        return 1
     tools.summary(result, current_platform)
     tools.plot_html_roofline(result, current_platform, output_name)
+    return 0
 
 
 def main():
@@ -163,19 +169,20 @@ def main():
             # stale partial results.
             shutil.rmtree(output_dir, ignore_errors=True)
             raise
-        flops_paths = find_metrics_files(output_dir, '*_IntelGPUCompute.metrics*')
-        bytes_paths = find_metrics_files(output_dir, '*_IntelGPUBasic.metrics*')
-    else:
-        flops_paths = args.compute
-        bytes_paths = args.memory
+        try:
+            flops_paths = find_metrics_files(output_dir, '*_IntelGPUCompute.metrics*')
+            bytes_paths = find_metrics_files(output_dir, '*_IntelGPUBasic.metrics*')
+            if not flops_paths or not bytes_paths:
+                print(f"Error: vtune-lite wrote no compute or no memory metrics files in {output_dir}")
+                return 1
+            return process_results(flops_paths, bytes_paths, args.device, args.output)
+        finally:
+            # Remove the output directory
+            shutil.rmtree(output_dir, ignore_errors=True)
+            print(f"Output directory {output_dir} has been removed.")
 
-    process_results(flops_paths, bytes_paths, args.device, args.output)
-
-    # Remove the output directory
-    if args.app:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        print(f"Output directory {output_dir} has been removed.")
+    return process_results(args.compute, args.memory, args.device, args.output)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

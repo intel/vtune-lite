@@ -176,7 +176,7 @@ struct ClKernelProfileRecord {
   uint64_t global_instance_id_ = 0;
   uint64_t device_started_;
   uint64_t device_ended_;
-  std::string kernel_name_;
+  std::string kernel_name_;         // the full kernel name (GetVerboseName())
   uint64_t kernel_info_id_ = 0;     // the KernelInfoId of kernel_name_ (cl_kernel_info_ids_)
 };
 
@@ -1128,11 +1128,12 @@ class ClCollector {
         ze_started = static_cast<double>(started) / ns_per_cycle;
         ze_ended = static_cast<double>(ended) / ns_per_cycle;
 
-        // Keyed by the full name even when name is the short one (not verbose)
-        const uint64_t kernel_info_id =
-            cl_kernel_info_ids_.GetKernelInfoId(GetVerboseName(&(instance->props)));
+        // Always the full name, as Level Zero writes it: the kernel info file has a row
+        // per kernel and launch shape, whether or not the console shows the shapes.
+        std::string full_name = options_.verbose ? std::move(name) : GetVerboseName(&(instance->props));
+        const uint64_t kernel_info_id = cl_kernel_info_ids_.GetKernelInfoId(full_name);
         ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended,
-                                  std::move(name), kernel_info_id};
+                                  std::move(full_name), kernel_info_id};
 
         profile_records_.push_back(std::move(rec));
       }

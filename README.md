@@ -729,7 +729,7 @@ GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFr
 | Column | Meaning |
 |--------|---------|
 | GlobalInstanceId | Uniquely identifies a kernel dispatch on a device in the process |
-| KernelInfoId | The kernel, as in the kernel info file. A kernel launched through Level Zero and through OpenCL has two. Unique in the process, also across the devices of one file |
+| KernelInfoId | The kernel, as in the kernel info file. A kernel launched through Level Zero and through OpenCL has two. Unique in the file, also across its devices and the application's processes |
 
 By default, counters in **ComputeBasic** metric group are profiled. You can use the **--group [-g]** option to specify a different group. All available metric groups can be listed by **--metric-list** option.
 

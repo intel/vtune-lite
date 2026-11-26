@@ -18,6 +18,7 @@ class TimeseriesTest(unittest.TestCase):
         app.df_kernel2 = None
         app.uploaded_metrics = None
         app.uploaded_kernel_info = None
+        app.kernel_info_used = False
         app.df_input1 = pd.DataFrame({
             "Kernel": ["first"] * 3 + ["second"] * 3,
             "GlobalInstanceId": [4] * 3 + [9] * 3,
@@ -103,6 +104,20 @@ class TimeseriesTest(unittest.TestCase):
         self.assertEqual(set(app.df_input1["Kernel"]), {"unknown"})
         app.upload_kernel_info_input("value", "", kernel_info)
         self.check_uploaded("first")
+
+    def test_new_metrics_do_not_reuse_old_kernel_info(self):
+        metrics, kernel_info = self.upload_texts()
+        app.upload_kernel_info_input("value", "", kernel_info)
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("first")
+        # Another metrics file alone: the first one's kernel info is not its own.
+        app.counter_multi_choice.value = []
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("unknown")
+
+    def test_bad_upload_is_reported(self):
+        app.upload_csv_input1("value", "", "not base64!")
+        self.assertIn("Could not read file", app.status_div.text)
 
     def test_csv_upload_without_kernel_info(self):
         metrics, _ = self.upload_texts()

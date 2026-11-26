@@ -350,10 +350,12 @@ def MetricsRowKey(kind, row):
     """The kernel info key of a metrics row (see KernelInfoKey)."""
     return tuple(row[0:2]) if (kind == "stall") else (row[1],)
 
-def BannerDevice(line):
+def BannerDevice(line, current = 0):
     """The device N of a legacy "=== Device #N Metrics ===" banner line, or None if it is not one.
 
-    A banner whose number does not parse is device 0, with a warning.
+    A banner whose number does not parse is device current, the device of the section
+    before it, with a warning. The metrics and the kernel info reader both pass theirs,
+    so they agree on it.
     """
     if (("=== Device" not in line) or ("Metrics ===" not in line)):
         return None
@@ -364,7 +366,7 @@ def BannerDevice(line):
                 return int(word[1:])
             except ValueError:
                 print(f"Warning: Could not parse device ID from '{word}'")
-                break
+                return current
 
     return 0
 
@@ -381,10 +383,12 @@ def ReadKernelInfo(metrics_path, device, kind = "stall"):
 
     sections = {}		# device (None before any banner) to its key-to-name map
     names = sections.setdefault(None, {})
+    current = 0		# the device of an unparsable banner, as in ScanDeviceSections
     with open(path, "r", newline = "") as f:
         for line in f:
-            banner = BannerDevice(line)
+            banner = BannerDevice(line, current)
             if (banner is not None):
+                current = banner
                 names = sections.setdefault(banner, {})
                 continue
             for fields in csv.reader([line], skipinitialspace = True):
@@ -470,7 +474,7 @@ def ScanDeviceSections(inputfile):
 
     with open(inputfile, "r") as f:
         for row in f:
-            banner = BannerDevice(row)
+            banner = BannerDevice(row, device)
             if (banner is not None):
                 if (header is not None):	# the banner ends the section before it
                     sections.append((device, header, linenum, kind))

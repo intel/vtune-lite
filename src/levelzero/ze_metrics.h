@@ -25,6 +25,7 @@
 #include <memory>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <atomic>
 #include <thread>
@@ -1527,18 +1528,32 @@ class ZeMetricProfiler {
 
     // enumerate all kernel time files
     std::vector<std::string> ktime_file_paths = logger_factory_->SearchFilesByType(LOGGER_TYPE_KTIME, device->device_id_);
+    // The files are of all the application's processes, and a KernelInfoId is unique
+    // only in the process that gave it (UniKernelInfoId): two processes can give one id
+    // to different kernels. A file is one process, so (file, id) is one kernel; the
+    // report renumbers them so that its ids are unique in it. KERNEL_INFO_ID_NO_KERNEL
+    // stays, it is the idle samples' (see the dummy kernels below).
+    uint64_t next_kernel_info_id = KERNEL_INFO_ID_NO_KERNEL + 1;
     for (const auto& ktime_path: ktime_file_paths) {
       std::ifstream kf = std::ifstream(ktime_path);
       if (!kf.is_open()) {
         continue;
       }
 
+      std::unordered_map<uint64_t, uint64_t> file_kernel_info_ids;  // the file's id -> the report's
       KernelTimeRecord record;
       while (ReadKernelTimeRecord(kf, record)) {
         ZeKernelInfo info;
         info.subdevice_id = record.subdevice_id_;
         info.global_instance_id = record.global_instance_id_;
-        info.kernel_info_id = record.kernel_info_id_;
+        info.kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+        if (record.kernel_info_id_ != KERNEL_INFO_ID_NO_KERNEL) {
+          auto [id, inserted] = file_kernel_info_ids.try_emplace(record.kernel_info_id_, 0);
+          if (inserted) {
+            id->second = next_kernel_info_id++;
+          }
+          info.kernel_info_id = id->second;
+        }
         if (info.global_instance_id > max_global_instance_id) {
           max_global_instance_id = info.global_instance_id;
         }
