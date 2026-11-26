@@ -181,6 +181,14 @@ GPUs. Excludes
 and
 .BR \-\-metric\-sampling .
 .TP
+.B \-\-skip\-def\-info
+Skip the dependency analysis behind the stall report's Dependency column,
+which can take long for large kernels. The report rows keep their source and
+instruction, and their Dependency is
+.BR NA .
+Valid only with
+.BR \-\-stall\-sampling .
+.TP
 .B \-\-capture\-source
 Copy the source files of the sampled kernels, as named by their line
 information, into the
