@@ -281,7 +281,7 @@ def ParseArguments(argv):
 # A metric report is split in two tables joined by key columns: the metrics file has one
 # flat table led by the key, and its kernel info file (KernelInfoPath) a row per kernel:
 #     metrics                              kernel info
-#     Pid,KernelId,Source,...              Kernel,Pid,KernelId      stall sampling
+#     Pid,KernelId,Source,...              Pid,KernelId,Kernel      stall sampling
 #     GlobalInstanceId, KernelInfoId, ...  KernelInfoId, Kernel     query, time-based
 # (a query table has a row per sub-device, and a SubDeviceId column after the key only
 # if there is more than one). For query and time-based sampling the kernel info row has
@@ -299,6 +299,8 @@ TIMED_KERNEL_INFO_FIRST_COLUMN = "KernelInfoId"
 
 # The key columns leading a split metrics table, and the stall one's first non-key column.
 STALL_KEY_COLUMNS = STALL_IDENTITY_COLUMNS[1:]
+# A stall kernel info file's header: the key, then the kernel name, as for the timed ones.
+STALL_KERNEL_INFO_COLUMNS = STALL_KEY_COLUMNS + ["Kernel"]
 TIMED_KEY_COLUMNS = ["GlobalInstanceId", "KernelInfoId"]
 STALL_FIRST_COLUMN = "Source"
 
@@ -342,7 +344,7 @@ def KernelInfoPath(metrics_path):
 
 def KernelInfoKey(kind, info_row):
     """The key of a kernel info row: Pid, KernelId for stall sampling, else KernelInfoId."""
-    return tuple(info_row[1:3]) if (kind == "stall") else (info_row[0],)
+    return tuple(info_row[0:2]) if (kind == "stall") else (info_row[0],)
 
 def MetricsRowKey(kind, row):
     """The kernel info key of a metrics row (see KernelInfoKey)."""
@@ -387,10 +389,10 @@ def ReadKernelInfo(metrics_path, device, kind = "stall"):
                 continue
             for fields in csv.reader([line], skipinitialspace = True):
                 fields = NormalizeFields(fields)
-                # A stall row is Kernel,Pid,KernelId; a timed one KernelInfoId, Kernel.
+                # A stall row is Pid,KernelId,Kernel; a timed one KernelInfoId, Kernel.
                 # The headers are skipped.
                 if ((len(fields) < (3 if (kind == "stall") else 2))
-                        or (fields == STALL_IDENTITY_COLUMNS)
+                        or (fields == STALL_KERNEL_INFO_COLUMNS)
                         or (fields[0] == TIMED_KERNEL_INFO_FIRST_COLUMN)):
                     continue
                 names[KernelInfoKey(kind, fields)] = fields
@@ -416,7 +418,7 @@ def ReadSplitRows(inputfile, header, last, kind, device):
         info = infos.get(MetricsRowKey(kind, fields))
         if (info is None):
             return "unknown"
-        return info[0] if (kind == "stall") else info[1]
+        return info[2] if (kind == "stall") else info[1]
 
     def Kept(fields):
         """The fields of a header or row the frame keeps: all but KernelInfoId of a timed one."""

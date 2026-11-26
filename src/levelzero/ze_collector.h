@@ -1100,6 +1100,8 @@ struct ZeKernelCommandProperties {
 // these will not go away when ZeCollector is destructed
 static std::shared_mutex kernel_command_properties_mutex_;
 static std::map<uint64_t, ZeKernelCommandProperties> *kernel_command_properties_ = nullptr;
+// The KernelInfoIds of the kernels launched through Level Zero (see UniKernelInfoId).
+static UniKernelInfoIdMap ze_kernel_info_ids_;
 static std::map<ze_kernel_handle_t, ZeKernelCommandProperties> *active_kernel_properties_ = nullptr;
 static std::map<uint64_t, ZeKernelCommandProperties> *active_command_properties_ = nullptr;
 // The kernel id the stall data knows a kernel by: that of its first creation, keyed by module id
@@ -1234,16 +1236,18 @@ ze_result_t (*ZexKernelGetBaseAddress)(ze_kernel_handle_t hKernel, uint64_t *bas
 // The kernel or command's name, quoted (it may contain ","), with its shapes if detailed:
 // "name[SIMD16 {56; 1; 1} {64; 8; 1}]", "name[128000000]" or "name"; "" if id is unknown.
 // If kernel_info_id is given and id is known, it receives the KernelInfoId of the full
-// (detailed) name (see UniKernelInfoId), whether or not detailed is set.
+// (detailed) name (see ze_kernel_info_ids_), whether or not detailed is set.
 inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size,
                                           bool detailed = true, uint64_t* kernel_info_id = nullptr) {
   std::string str;
   kernel_command_properties_mutex_.lock_shared();
   auto it = kernel_command_properties_->find(id);
   if (it != kernel_command_properties_->end()) {
-    const std::string name = utils::Demangle(it->second.name_.c_str());
-    std::string shapes;
+    // str is the name, then the name with its shapes (the full name), then the result.
+    str = utils::Demangle(it->second.name_.c_str());
+    const size_t name_size = str.size();
     if (detailed || (kernel_info_id != nullptr)) {
+      std::string shapes;
       if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
         if (it->second.simd_width_ > 0) {
           shapes += "[SIMD";
@@ -1264,11 +1268,16 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
       else if ((it->second.type_ == KERNEL_COMMAND_TYPE_MEMORY) && (size > 0)) {
         shapes = "[" + std::to_string(size) + "]";
       }
+      str += shapes;
     }
     if (kernel_info_id != nullptr) {
-      *kernel_info_id = UniKernelInfoId::GetKernelInfoId(name + shapes);
+      *kernel_info_id = ze_kernel_info_ids_.GetKernelInfoId(str);
     }
-    str = "\"" + name + (detailed ? shapes : std::string()) + "\"";  // quote kernel name
+    if (!detailed) {
+      str.resize(name_size);
+    }
+    str.insert(str.begin(), '"');  // quote kernel name which may contain ","
+    str += '"';
   }
 
   kernel_command_properties_mutex_.unlock_shared();

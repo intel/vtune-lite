@@ -1344,9 +1344,9 @@ class ZeMetricProfiler {
 
     // The columns of every kernel's rows. metric_list[0] is the IP (reported as Offset);
     // the rest are the stall types, in row order.
-    std::string column_header("Source,Offset,Instruction,Dependency");
+    std::string column_header("Source, Offset, Instruction, Dependency");
     for (size_t i = 1; i < metric_list.size(); i++) {
-      column_header += "," + metric_list[i];
+      column_header += ", " + metric_list[i];
     }
 
     // Fetched on the first .asm file, since fetching it creates the directory.
@@ -1476,7 +1476,7 @@ class ZeMetricProfiler {
         // Open the new kernel: its demangled name, keyed by pid and kernel id (which also
         // name its .asm file).
         writer.BeginStallKernel(QuoteField(utils::Demangle(std::get<0>(props).c_str())),
-                           std::to_string(current_module->first.second) + "," +
+                           std::to_string(current_module->first.second) + ", " +
                                std::to_string(std::get<1>(props)),
                            column_header);
       }
@@ -1500,14 +1500,14 @@ class ZeMetricProfiler {
         current_source_location = FindSourceLocation(std::get<4>(props), offset);
       }
 
-      std::string row = QuoteField(FormatSourceLocation(current_source_location)) + "," +
-                        HexOffset(offset) + "," + QuoteField(text) + "," +
+      std::string row = QuoteField(FormatSourceLocation(current_source_location)) + ", " +
+                        HexOffset(offset) + ", " + QuoteField(text) + ", " +
                         QuoteField(FormatDependencies(std::get<6>(props), std::get<4>(props),
                                                  instruction));
 
       // One count per stall type, in header order.
       for (size_t k = 0; k < (metric_list.size() - 1); k++) {
-        row += "," + std::to_string(stall[k]);
+        row += ", " + std::to_string(stall[k]);
       }
       writer.Row(row);
     }

@@ -155,6 +155,8 @@ struct ClFunction {
 using ClFunctionInfoMap = std::map<std::string, ClFunction>;
 static std::shared_mutex cl_kernel_command_properties_mutex_;
 static std::map<uint64_t, ClKernelProps> cl_kernel_command_properties_;
+// The KernelInfoIds of the kernels launched through OpenCL (see UniKernelInfoId).
+static UniKernelInfoIdMap cl_kernel_info_ids_;
 
 // Names of all active OpenCL devices
 std::map<cl_device_id, std::pair<uint32_t, std::string>>& GetDevicesNameMap() {
@@ -175,7 +177,7 @@ struct ClKernelProfileRecord {
   uint64_t device_started_;
   uint64_t device_ended_;
   std::string kernel_name_;
-  uint64_t kernel_info_id_ = 0;     // the KernelInfoId of kernel_name_ (UniKernelInfoId)
+  uint64_t kernel_info_id_ = 0;     // the KernelInfoId of kernel_name_ (cl_kernel_info_ids_)
 };
 
 typedef void (*OnClFunctionFinishCallback)(std::vector<uint64_t> *kids, FLOW_DIR flow_dir, API_TRACING_ID api_id, uint64_t started, uint64_t ended);
@@ -1128,7 +1130,7 @@ class ClCollector {
 
         // Keyed by the full name even when name is the short one (not verbose)
         const uint64_t kernel_info_id =
-            UniKernelInfoId::GetKernelInfoId(GetVerboseName(&(instance->props)));
+            cl_kernel_info_ids_.GetKernelInfoId(GetVerboseName(&(instance->props)));
         ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended,
                                   std::move(name), kernel_info_id};
 

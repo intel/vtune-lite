@@ -80,17 +80,17 @@ _CMD = None
 # gemm_helper.h). Its rows are the only ones expected to name more than one file.
 MULTI_FILE_KERNEL = "GEMM_Call"
 
-# The kernel info file's header. Its last two columns lead every metrics row as the key,
+# The kernel info file's header. Its first two columns lead every metrics row as the key,
 # matched exactly, so a report that stops writing them fails check_header rather than
 # quietly reducing every content check to "nothing to check".
-KERNEL_BLOCK_HEADER = ["Kernel", "Pid", "KernelId"]
-KEY_COLUMNS = KERNEL_BLOCK_HEADER[1:]
+KERNEL_BLOCK_HEADER = ["Pid", "KernelId", "Kernel"]
+KEY_COLUMNS = KERNEL_BLOCK_HEADER[:2]
 
-# The identity line itself: the kernel, then the two values that name its .asm file
+# The identity line itself: the two values that name its .asm file, then the kernel
 # (see LoggerFactory::GetDisasmFileName), which is what a row is traced back through.
-KERNEL_FIELD = 0
-PID_FIELD = 1
-KERNEL_ID_FIELD = 2
+PID_FIELD = 0
+KERNEL_ID_FIELD = 1
+KERNEL_FIELD = 2
 IDENTITY_FIELDS = 3
 
 # Column layout of a stall-sampling row within a block (see ComputeStallMetrics):
@@ -230,7 +230,8 @@ def read_kernel_info(path):
     if not info_path or not os.path.isfile(info_path):
         return identities
     with open(info_path, "r", errors="replace", newline="") as handle:
-        for fields in csv.reader(handle):
+        for fields in csv.reader(handle, skipinitialspace=True):
+            fields = [field.strip() for field in fields]
             if len(fields) == IDENTITY_FIELDS and fields != KERNEL_BLOCK_HEADER:
                 identities[(fields[PID_FIELD], fields[KERNEL_ID_FIELD])] = fields
     return identities
@@ -264,7 +265,9 @@ def read_blocks(path):
         blocks.append(KernelBlock(kernel, values[0], values[1], identity, columns, rows))
 
     with open(path, "r", errors="replace", newline="") as handle:
-        for fields in csv.reader(handle):
+        # skipinitialspace lets the ", " separator through, quoted cells included.
+        for fields in csv.reader(handle, skipinitialspace=True):
+            fields = [field.strip() for field in fields]
             if fields[:len(KEY_COLUMNS)] == KEY_COLUMNS:
                 flush()
                 columns, key, rows = fields[len(KEY_COLUMNS):], None, []

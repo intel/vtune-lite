@@ -713,23 +713,23 @@ The report is split in two files in the same directory. The kernel info file (**
 
 ```sh
 KernelInfoId, Kernel
-0, "GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]"
-1, "GEMM[SIMD32 {4096; 1; 1} {128; 1; 1}]"
+1, "GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]"
+2, "GEMM[SIMD32 {4096; 1; 1} {128; 1; 1}]"
 ```
 
 The metrics file has the metric data, one row per kernel instance, led by the instance's global instance id and its kernel info id:
 
 ```sh
 GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-4, 0, 41360937, 74196135, 1793, 82.172699, 17.319138
-5, 0, 41425831, 74306291, 1794, 82.201385, 17.290176
-6, 1, 20734417, 37193307, 1793, 81.921303, 17.587211
+4, 1, 41360937, 74196135, 1793, 82.172699, 17.319138
+5, 1, 41425831, 74306291, 1794, 82.201385, 17.290176
+6, 2, 20734417, 37193307, 1793, 81.921303, 17.587211
 ```
 
 | Column | Meaning |
 |--------|---------|
 | GlobalInstanceId | Uniquely identifies a kernel dispatch on a device in the process |
-| KernelInfoId | The kernel, as in the kernel info file. Unique in the process, also across the devices of one file |
+| KernelInfoId | The kernel, as in the kernel info file. A kernel launched through Level Zero and through OpenCL has two. Unique in the process, also across the devices of one file |
 
 By default, counters in **ComputeBasic** metric group are profiled. You can use the **--group [-g]** option to specify a different group. All available metric groups can be listed by **--metric-list** option.
 
@@ -753,7 +753,7 @@ GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFr
 1, 2, 26666, 31998, 1199, 0.000000, 0.000000
 ```
 
-With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file; each gap has its own global instance id.
+With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file, with kernel info id 0, which no real kernel has; each gap has its own global instance id.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option, for example:
 
@@ -769,19 +769,19 @@ The **--metric-sampling [-k]** option alone samples all devices, but it can be u
 
 The **--stall-sampling** option works on Intel(R) Data Center GPU Max Series and later products.
 
-The report is split in two files as for **--metric-query [-q]**. The kernel info file has one row per kernel, with its name, the pid of the process and its kernel id:
+The report is split in two files as for **--metric-query [-q]**. The kernel info file has one row per kernel, with the pid of the process, its kernel id and its name:
 
 ```sh
-Kernel,Pid,KernelId
-"GEMM",3315113,120
+Pid, KernelId, Kernel
+3315113, 120, "GEMM"
 ```
 
 The metrics file has the stall data, one row per sampled instruction, each led by the pid and kernel id of its kernel:
 
 ```sh
-Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Events],SbidStall[Events]
-3315113,120,"gemm.cl:12",0x00000080,"(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}","NA",0,2,0
-3315113,120,"gemm.cl:17:41",0x000001b8,"(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}","0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}",4,0,3
+Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], ControlStall[Events], SbidStall[Events]
+3315113, 120, "gemm.cl:12", 0x00000080, "(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}", "NA", 0, 2, 0
+3315113, 120, "gemm.cl:17:41", 0x000001b8, "(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}", "0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}", 4, 0, 3
 ```
 
 | Column | Meaning |

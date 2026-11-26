@@ -68,11 +68,14 @@ inline void PrintReportFiles(const char* what, const std::shared_ptr<UniLogger>&
 //               The KernelInfoId comes with the kernel: the collector gets it for the
 //               full kernel name (UniKernelInfoId, unikernel.h), so a kernel launched
 //               with another group count, or a memory command of another size, has
-//               another one. The ids are unique in the process, so across the devices
-//               of a legacy report too.
+//               another one, and so does one launched through the other runtime
+//               (Level Zero or OpenCL). The ids are unique in the process, so across
+//               the devices of a legacy report too.
 //   kStalls     stall sampling, rows per kernel
-//               kernel info: Kernel,Pid,KernelId
-//               metrics:     Pid,KernelId,<columns>
+//               kernel info: Pid, KernelId, Kernel
+//               metrics:     Pid, KernelId, <columns>
+// Both layouts separate fields with ", ", and lead each kernel info row with the key
+// and end it with the kernel name.
 class MetricReporter {
  public:
   enum class Layout { kInstances, kStalls };
@@ -101,10 +104,10 @@ class MetricReporter {
     BeginKernel(id, id + sep_ + name, std::to_string(instance_id) + sep_ + id, columns);
   }
 
-  // Opens a kernel (kStalls): name is quoted, key its "pid,kernel id".
+  // Opens a kernel (kStalls): name is quoted, key its "pid, kernel id".
   void BeginStallKernel(const std::string& name, const std::string& key,
                         const std::string& columns) {
-    BeginKernel(key, name + sep_ + key, key, columns);
+    BeginKernel(key, key + sep_ + name, key, columns);
   }
 
   // A row of the current kernel, without its key.
@@ -149,7 +152,7 @@ class MetricReporter {
   };
   static constexpr LayoutText kInstancesText{", ", "KernelInfoId, Kernel",
                                              "GlobalInstanceId, KernelInfoId"};
-  static constexpr LayoutText kStallsText{",", "Kernel,Pid,KernelId", "Pid,KernelId"};
+  static constexpr LayoutText kStallsText{", ", "Pid, KernelId, Kernel", "Pid, KernelId"};
 
   const LayoutText& text_;
   const std::string sep_;  // text_.sep_, as a string to concatenate with

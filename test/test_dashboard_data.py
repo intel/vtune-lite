@@ -79,7 +79,7 @@ class DataTest(unittest.TestCase):
             '7,1,"gemm.cl:12",0x00000080,"mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud","NA",1,2\n'
             '7,2,"NA",0x000001a8,"unknown","NA",0,5\n'
         )
-        kernelinfo = 'Kernel,Pid,KernelId\n"GEMM",7,1\n"COPY",7,2\n'
+        kernelinfo = 'Pid,KernelId,Kernel\n7,1,"GEMM"\n7,2,"COPY"\n'
         frame = self.read(metrics, kernelinfo)
         self.assertEqual(frame["Kernel"].tolist(), ["GEMM", "COPY"])
         self.assertEqual(frame["Pid"].tolist(), [7, 7])
@@ -95,7 +95,7 @@ class DataTest(unittest.TestCase):
             'Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], SbidStall[Events]\n'
             '7, 1, "gemm.cl:12", 0x00000080, "mov (1|M0) r1.0<1>:ud r0.0<0;1,0>:ud", "NA", 1, 2\n'
         )
-        kernelinfo = 'Kernel, Pid, KernelId\n"GEMM", 7, 1\n'
+        kernelinfo = 'Pid, KernelId, Kernel\n7, 1, "GEMM"\n'
         frame = self.read(metrics, kernelinfo)
         self.assertEqual(frame["Kernel"].tolist(), ["GEMM"])
         self.assertEqual(frame["Pid"].tolist(), [7])
@@ -107,12 +107,12 @@ class DataTest(unittest.TestCase):
         metrics = ('Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events],Active[Events]\n'
                    '7,1,"NA",0x00000080,"unknown","NA",1,2\n')
         with self.assertRaises(ValueError):    # no frame with data: "No metric data rows"
-            self.read(metrics, 'Kernel,Pid,KernelId\n"GEMM",7,1\n')
+            self.read(metrics, 'Pid,KernelId,Kernel\n7,1,"GEMM"\n')
 
     def test_stall_table_without_instruction_is_skipped(self):
         metrics = 'Pid,KernelId,Source,Offset,Dependency,Active[Events]\n7,1,"NA",0x00000080,"NA",1\n'
         with self.assertRaises(ValueError):
-            self.read(metrics, 'Kernel,Pid,KernelId\n"GEMM",7,1\n')
+            self.read(metrics, 'Pid,KernelId,Kernel\n7,1,"GEMM"\n')
 
     def test_timed_table_with_repeated_columns_is_skipped(self):
         metrics = "GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuTime[ns]\n1, 0, 10, 11\n"
@@ -156,7 +156,7 @@ class DataTest(unittest.TestCase):
             self.assertEqual(app.apm.ClassifyHeaderRow(row), "stall", row)
         for row in ("GlobalInstanceId, KernelInfoId, GpuTime[ns]\n", "GlobalInstanceId ,KernelInfoId,X\n"):
             self.assertEqual(app.apm.ClassifyHeaderRow(row), "time", row)
-        for row in ("Kernel,Pid,KernelId\n", "Kernel, GlobalInstanceId\n", "KernelInfoId, Kernel\n",
+        for row in ("Pid,KernelId,Kernel\n", "Kernel, GlobalInstanceId\n", "KernelInfoId, Kernel\n",
                     "Source,Offset\n", "\n", "pid,kernelid,source\n"):
             self.assertIsNone(app.apm.ClassifyHeaderRow(row), row)
 
@@ -180,7 +180,7 @@ class DataTest(unittest.TestCase):
             '7,1,"gemm.cl:12",0x00000080,"mov r1, r2","NA",1,2\n'
             '7,2,"NA",0x000001a8,"unknown","NA",0,5\n'
         )
-        kernelinfo = 'Kernel,Pid,KernelId\n"GEMM",7,1\n"COPY",7,2\n'
+        kernelinfo = 'Pid,KernelId,Kernel\n7,1,"GEMM"\n7,2,"COPY"\n'
         frame = self.read_frames({"metrics_0.csv": metrics, "kernelinfo_0.csv": kernelinfo}, "metrics_0.csv")
         self.assertEqual(list(frame.columns), ["Kernel", "Pid", "KernelId", "Source", "Offset", "Instruction",
                                                "Dependency", "Active[Events]", "SbidStall[Events]"])
