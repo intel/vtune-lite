@@ -319,7 +319,7 @@ The options can be one or more of the following:
 --gen-metric-config <filename>                Generate a metric configuration file template with all supported predefined and programmable metrics
 --stall-sampling                              Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs
 --skip-def-info                               Skip the dependency analysis behind the stall report's Dependency column, which can take long
-                                              for large kernels. Valid only with --stall-sampling
+                                              for large kernels. Needs --stall-sampling
 --capture-source                              Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
@@ -783,7 +783,7 @@ Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Events],SbidSta
 | Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known |
 | the rest | One column per stall type, counting the sampled events of that type at this instruction. `Active[Events]` counts executing rather than stalling |
 
-The Dependency column comes from a whole-kernel dependency analysis, done after the application exits, that takes longer than the kernel grows: seconds for a few thousand instructions, minutes past ten thousand. vtune-lite names each kernel as it disassembles it, so a long post-processing step shows which kernel it is on. With **--skip-def-info** the analysis is skipped: the rows keep their Source and Instruction, and Dependency is `NA`.
+The Dependency column comes from a whole-kernel dependency analysis, done after the application exits, whose time grows faster than the kernel's size: seconds for a few thousand instructions, minutes past ten thousand. vtune-lite names each kernel as it disassembles it, so a long post-processing step shows which kernel it is on. With **--skip-def-info** the analysis is skipped: the rows keep their Source and Instruction, and Dependency is `NA`.
 
 The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its section). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
 

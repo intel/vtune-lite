@@ -433,6 +433,10 @@ inline constexpr CliOption kCliOptions[] = {
         "Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs",
         OnStallSampling)
       .Conflicts("--metric-query,--metric-sampling"),
+  Opt::Bool("--skip-def-info", nullptr, "metrics",
+       "Skip the dependency analysis behind the stall report's Dependency column, which can take long for large kernels. Needs --stall-sampling",
+       "VTUNE_LITE_SkipDefInfo")
+      .Requires("--stall-sampling"),
   Opt::Bool("--capture-source", nullptr, "metrics",
        "Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling",
        "VTUNE_LITE_CaptureSource")
@@ -440,10 +444,6 @@ inline constexpr CliOption kCliOptions[] = {
   Opt::Value("--group", "-g", "enum", "metrics", "metric-group",
         "Hardware metric group (ComputeBasic by default)", "VTUNE_LITE_MetricGroup", nullptr, "ComputeBasic")
       .ChoicesFrom("metric-groups").Requires("--metric-query,--metric-sampling,--stall-sampling"),
-  Opt::Bool("--skip-def-info", nullptr, "metrics",
-       "Skip the dependency analysis behind the stall report's Dependency column, which can take long for large kernels",
-       "VTUNE_LITE_SkipDefInfo")
-      .Requires("--stall-sampling"),
   Opt::Value("--metric-config", nullptr, "path", "metrics", "filename",
         "Configuration file with metrics to collect", "VTUNE_LITE_MetricConfig")
       .PathFile().Requires("--metric-query,--metric-sampling"),
@@ -674,17 +674,22 @@ static int FinalizeParse(ArgParseState& st) {
       utils::SetEnv("VTUNE_LITE_MetricGroup", "EuStallSampling");
     }
     utils::SetEnv("VTUNE_LITE_KernelMetrics", "1");
-  } else if (utils::GetEnv("VTUNE_LITE_SkipDefInfo") == "1") {
-    // The Dependency column exists only in the stall report.
+  }
+
+  // Stall sampling is either --stall-sampling or --metric-sampling --group EuStallSampling;
+  // both write the stall report.
+  const bool stall_report = utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1" &&
+                            utils::GetEnv("VTUNE_LITE_MetricGroup") == "EuStallSampling";
+
+  // The Dependency column exists only in the stall report.
+  if (utils::GetEnv("VTUNE_LITE_SkipDefInfo") == "1" && !stall_report) {
     std::cerr << "[ERROR] --skip-def-info is valid only with --stall-sampling" << std::endl;
     return kParseErrorReported;
   }
 
   // The sources are copied from the line tables of the sampled kernels while the stall
   // report is written (SourceCapture), so there is nothing to copy without stall sampling.
-  if (utils::GetEnv("VTUNE_LITE_CaptureSource") == "1" &&
-      (utils::GetEnv("VTUNE_LITE_KernelMetrics") != "1" ||
-       utils::GetEnv("VTUNE_LITE_MetricGroup") != "EuStallSampling")) {
+  if (utils::GetEnv("VTUNE_LITE_CaptureSource") == "1" && !stall_report) {
     std::cerr << "[ERROR] --capture-source requires --stall-sampling" << std::endl;
     return kParseErrorReported;
   }
