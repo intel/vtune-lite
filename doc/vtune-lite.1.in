@@ -189,7 +189,7 @@ GPUs. Excludes
 and
 .BR \-\-metric\-sampling .
 .TP
-.B \-\-skip\-def\-info
+.B \-\-skip\-def\-analysis
 Skip the dependency analysis behind the stall report's Dependency column,
 which can take long for large kernels. The report rows keep their source and
 instruction, and their Dependency is
