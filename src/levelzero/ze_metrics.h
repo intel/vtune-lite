@@ -1156,9 +1156,9 @@ class ZeMetricProfiler {
     }
 
     // IGA's dependency analysis, which fills the Dependency column, takes a long time for
-    // large and complex kernels, so --skip-def-info disables it. The rows then
+    // large and complex kernels, so --skip-def-analysis disables it. The rows then
     // keep their Source and Instruction, with an NA Dependency.
-    const bool with_defs = utils::GetEnv("VTUNE_LITE_SkipDefInfo") != "1";
+    const bool with_defs = utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") != "1";
 
     // Post-processing can take long on a large kernel; name the one in progress so
     // the run does not look hung.
@@ -1166,7 +1166,7 @@ class ZeMetricProfiler {
     std::cerr << "[INFO] Disassembling kernel " << kname << " of process "
               << entry.first.second
               << (with_defs ? " with dependency info (skip it with "
-                              "--skip-def-info)"
+                              "--skip-def-analysis)"
                             : " without dependency info")
               << std::endl;
 
@@ -1319,7 +1319,7 @@ class ZeMetricProfiler {
   std::string FormatDependencies(const DefsAndUses& defs,
                                  const std::vector<SourceLocation>& locations,
                                  const UsedBy* instruction) const {
-    // NA too when the defs were not computed (--skip-def-info).
+    // NA too when the defs were not computed (--skip-def-analysis).
     if (instruction == nullptr || !defs.with_defs_) {
       return "NA";
     }
@@ -1417,7 +1417,7 @@ class ZeMetricProfiler {
     if (defs.Empty()) {
       file << "// None\n";
     } else if (!defs.with_defs_) {
-      file << "// Not computed: disabled with --skip-def-info\n";
+      file << "// Not computed: disabled with --skip-def-analysis\n";
     } else {
       for (const UsedBy& instruction : defs.instructions_) {
         file << "// " << std::hex << instruction.offset_ << std::dec << " #" << instruction.id_;
