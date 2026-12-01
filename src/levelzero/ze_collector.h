@@ -18,6 +18,7 @@
 #include <shared_mutex>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <cmath>
 #include <fstream>
@@ -44,6 +45,7 @@
 #include "common_header.gen"
 #include "logger_factory.h"
 #include "ze_metrics_config.h"
+#include "kernel_extractor.h"
 
 struct ZeMetricQueryPoolKey {
   ze_context_handle_t context_;
@@ -1111,6 +1113,10 @@ struct ZeModule {
   // dumped binary (LoggerFactory::GetModuleBinaryFileName). The binary itself is not
   // kept, so it does not stay resident for the whole run.
   uint32_t id_;
+  // Stall sampling only: the module has shared functions (kSharedFunctionsKernelName)
+  // whose record could not be written yet because the module was not linked. Retried, and
+  // cleared, at the module's next kernel creation (RecordSharedFunctionsKernel).
+  bool shared_functions_pending_ = false;
 };
 
 static std::shared_mutex modules_on_devices_mutex_;
@@ -2948,15 +2954,8 @@ class ZeCollector {
 
     uint64_t device_submit_time = (command->submit_time_device_ & device_mask);
 
-    uint64_t time_shift;
-
-    if (device_start > device_submit_time) {
-      time_shift = static_cast<double>(device_start - device_submit_time) * ns_per_cycle;
-    }
-    else {
-      // overflow
-      time_shift = static_cast<double>(device_mask - device_submit_time + 1 + device_start) * ns_per_cycle;
-    }
+    uint64_t time_shift = static_cast<double>(GetSubmitToStartTicks(device_submit_time, device_start, device_mask, ns_per_cycle,
+                                                                    GetSubmitTimeTolerance(GetTimestampResyncInterval()))) * ns_per_cycle;
 
     uint64_t duration = ComputeDuration(device_start, device_end, device_freq, device_mask, ns_per_cycle);
 
@@ -3388,28 +3387,17 @@ class ZeCollector {
       return;
     }
 
-    bool found = false;
-    bool immediate = false;
-    bool in_order = false;
-    uintptr_t generation = 0;
-    ze_context_handle_t context = nullptr;
-    ze_device_handle_t device = nullptr;
-    command_lists_mutex_.lock_shared();
+    std::shared_lock<std::shared_mutex> list_lock(command_lists_mutex_);
     auto it = command_lists_.find(command_list);
-    if (it != command_lists_.end()) {
-      found = true;
-      generation = it->second->generation_;
-      immediate = it->second->immediate_;
-      in_order = it->second->in_order_;
-      context = it->second->context_;
-      device = it->second->device_;
-    }
-    command_lists_mutex_.unlock_shared();
     // A graph appended to a non-immediate command list runs when that list is
     // executed, not here; graph replays are only tracked on immediate lists.
-    if (!found || !immediate) {
+    if (it == command_lists_.end() || !it->second->immediate_) {
       return;
     }
+    const uintptr_t generation = it->second->generation_;
+    const bool in_order = it->second->in_order_;
+    ze_context_handle_t context = it->second->context_;
+    ze_device_handle_t device = it->second->device_;
 
     std::lock_guard<std::shared_mutex> graph_lock(graphs_mutex_);
     bool marked = false;
@@ -3799,10 +3787,8 @@ class ZeCollector {
 
     uint64_t host_timestamp;
     uint64_t device_timestamp;
-    ze_result_t status;
 
-    status = ZE_FUNC(zeDeviceGetGlobalTimestamps)(device, &host_timestamp, &device_timestamp);
-    VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
+    GetExtrapolatedDeviceTimestamps(device, host_timestamp, device_timestamp);
 
     for (uint32_t i = 0; i < count; i++) {
       ze_command_list_handle_t cmdlist = cmdlists[i];
@@ -4269,20 +4255,17 @@ class ZeCollector {
     uint64_t host_timestamp;
     uint64_t device_timestamp;  // in ticks
 
-    status = ZE_FUNC(zeDeviceGetGlobalTimestamps)(device, &host_timestamp, &device_timestamp);
-    VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
+    GetExtrapolatedDeviceTimestamps(device, host_timestamp, device_timestamp);
 
     ze_instance_data.timestamp_host = host_timestamp;
     ze_instance_data.timestamp_device = device_timestamp;
   }
 
   static void PrepareToAppendKernelCommand(ZeCommandList *cl) {
-    ze_result_t status;
     uint64_t host_timestamp;
     uint64_t device_timestamp;  // in ticks
 
-    status = ZE_FUNC(zeDeviceGetGlobalTimestamps)(cl->device_, &host_timestamp, &device_timestamp);
-    VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
+    GetExtrapolatedDeviceTimestamps(cl->device_, host_timestamp, device_timestamp);
 
     ze_instance_data.timestamp_host = host_timestamp;
     ze_instance_data.timestamp_device = device_timestamp;
@@ -5463,8 +5446,7 @@ class ZeCollector {
     uint64_t host_timestamp = 0;
     uint64_t device_timestamp = 0;
 
-    ze_result_t status = ZE_FUNC(zeDeviceGetGlobalTimestamps)(device, &host_timestamp, &device_timestamp);
-    VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
+    GetExtrapolatedDeviceTimestamps(device, host_timestamp, device_timestamp);
 
     // Get graph captured commands and clone them for this execution
     graphs_mutex_.lock_shared();
@@ -6546,6 +6528,82 @@ class ZeCollector {
     }
   }
 
+  // For stall sampling, writes the .kprops record of the module's shared functions
+  // (kSharedFunctionsKernelName), as OnExitKernelCreate does for a kernel. The app never
+  // creates that kernel, so without this, samples in shared functions match no kernel and
+  // are dropped. The kernel is created only to read its base address and destroyed at
+  // once: its code belongs to the module, so the address outlives the handle. Called from
+  // a tracing callback, so the L0 tracing layer does not trace these calls
+  // (ZE_HANDLE_TRACER_RECURSION): no kernel callback of ours sees this kernel, and it
+  // never shows up in the trace.
+  //
+  // --include-kernels/--exclude-kernels do not apply: shared functions belong to every
+  // kernel calling them, so they are always recorded.
+  //
+  // Returns false only if the module is not linked yet: then it is to be retried once the
+  // app has linked it. True when done, recorded or not.
+  static bool RecordSharedFunctionsKernel(ZeCollector* collector, ze_module_handle_t mod,
+                                          ze_device_handle_t device, uint32_t module_id) {
+    if (ZexKernelGetBaseAddress == nullptr) {
+      return true;
+    }
+
+    ze_kernel_desc_t desc = {ZE_STRUCTURE_TYPE_KERNEL_DESC, nullptr, 0, kSharedFunctionsKernelName};
+    ze_kernel_handle_t kernel = nullptr;
+    ze_result_t status = ZE_FUNC(zeKernelCreate)(mod, &desc, &kernel);
+    if (status == ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED) {
+      return false;
+    }
+    if (status != ZE_RESULT_SUCCESS || kernel == nullptr) {
+      std::cerr << "[WARNING] Unable to create " << kSharedFunctionsKernelName << " of module "
+                << module_id << " (status 0x" << std::hex << status << std::dec
+                << "), stall samples in its shared functions will not be attributed" << std::endl;
+      return true;
+    }
+    uint64_t base_addr = 0;
+    status = ZexKernelGetBaseAddress(kernel, &base_addr);
+    ZE_FUNC(zeKernelDestroy)(kernel);
+    if (status != ZE_RESULT_SUCCESS || base_addr == 0) {
+      std::cerr << "[WARNING] Unable to get the base address of " << kSharedFunctionsKernelName
+                << " of module " << module_id
+                << ", stall samples in its shared functions will not be attributed" << std::endl;
+      return true;
+    }
+
+    int did = -1;
+    devices_mutex_.lock_shared();
+    auto dit = devices_->find(device);
+    if (dit != devices_->end()) {
+      did = dit->second.id_;
+    }
+    devices_mutex_.unlock_shared();
+    if (did < 0) {
+      return true;
+    }
+
+    // Same lock, id map and record format as OnExitKernelCreate, so records never
+    // splice and a repeated record carries the same id.
+    kernel_command_properties_mutex_.lock();
+    auto sit = stall_kernel_ids_->find({module_id, base_addr});
+    if (sit == stall_kernel_ids_->end()) {
+      sit = stall_kernel_ids_->insert({{module_id, base_addr}, UniKernelId::GetKernelId()}).first;
+    }
+    const uint64_t kernel_id = sit->second;
+    std::shared_ptr<UniLogger> kprops_logger =
+        collector->logger_factory_->GetDeviceLogger(LOGGER_TYPE_KPROPS, did, true, false);
+    if (kprops_logger) {
+      kprops_logger->Log("\"" + std::string(kSharedFunctionsKernelName) + "\"\n" +
+                         std::to_string(base_addr) + "\n" + std::to_string(kernel_id) + "\n" +
+                         std::to_string(module_id) + "\n");
+      kprops_logger->Flush();
+    } else {
+      std::cerr << "[ERROR] Failed to create kernel properties data file, samples of "
+                << kSharedFunctionsKernelName << " will not be attributed" << std::endl;
+    }
+    kernel_command_properties_mutex_.unlock();
+    return true;
+  }
+
   static void OnExitModuleCreate(ze_module_create_params_t* params, ze_result_t result, void* global_data, void** /* instance_user_data */) {
     if (result == ZE_RESULT_SUCCESS) {
       ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
@@ -6563,6 +6621,7 @@ class ZeCollector {
       // the run; the module handle is gone by then. It is written rather than kept, so no
       // binary stays resident, and not decoded, since only the reader knows which kernels
       // were sampled. No lock is held across the I/O.
+      bool shared_functions = false;
       if (collector->options_.stall_sampling) {
         size_t binary_size = 0;
         if ((ZE_FUNC(zeModuleGetNativeBinary)(mod, &binary_size, nullptr) == ZE_RESULT_SUCCESS) &&
@@ -6570,6 +6629,9 @@ class ZeCollector {
           std::vector<uint8_t> native_binary(binary_size);
           if (ZE_FUNC(zeModuleGetNativeBinary)(mod, &binary_size, native_binary.data()) ==
               ZE_RESULT_SUCCESS) {
+            // Reads only the section headers of the binary already in hand. Without a
+            // binary there is nothing to attribute shared-function samples to anyway.
+            shared_functions = HasSharedFunctions(native_binary.data(), native_binary.size());
             // A failed write is not recorded: the reader finds no binary, and the
             // module's kernels match no sample.
             WriteOutModuleNativeBinary(collector->logger_factory_, collector->data_dir_name_,
@@ -6579,6 +6641,12 @@ class ZeCollector {
                       << ", its kernels will not be disassembled" << std::endl;
           }
         }
+      }
+
+      // Recorded now if the module is linked, else at its first kernel creation.
+      if (shared_functions) {
+        m.shared_functions_pending_ =
+            !RecordSharedFunctionsKernel(collector, mod, device, m.id_);
       }
 
       modules_on_devices_mutex_.lock();
@@ -6645,14 +6713,37 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       bool aot = false;
       // Id of the kernel's module; 0 if the module was created before tracing started.
       uint32_t module = 0;
+      bool shared_functions_pending = false;
       modules_on_devices_mutex_.lock_shared();
       auto mit = modules_on_devices_.find(mod);
       if (mit != modules_on_devices_.end()) {
         device = mit->second.device_;
         aot = mit->second.aot_;
         module = mit->second.id_;
+        shared_functions_pending = mit->second.shared_functions_pending_;
       }
       modules_on_devices_mutex_.unlock_shared();
+
+      // The module's shared functions could not be recorded at its creation because it
+      // was not linked; a kernel created from it means it is now. Claimed under the
+      // exclusive lock so concurrent kernel creations record it once.
+      if (shared_functions_pending) {
+        modules_on_devices_mutex_.lock();
+        mit = modules_on_devices_.find(mod);
+        shared_functions_pending =
+            (mit != modules_on_devices_.end()) && mit->second.shared_functions_pending_;
+        if (shared_functions_pending) {
+          mit->second.shared_functions_pending_ = false;
+        }
+        modules_on_devices_mutex_.unlock();
+        if (shared_functions_pending &&
+            !RecordSharedFunctionsKernel(collector, mod, device, module)) {
+          // Still unlinked (cannot happen once a kernel was created): give up rather
+          // than retry at every kernel creation.
+          std::cerr << "[WARNING] Module " << module << " is not linked, stall samples in its"
+                    << " shared functions will not be attributed" << std::endl;
+        }
+      }
 
       int did = -1;
       if (device != nullptr) {

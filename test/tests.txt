@@ -206,8 +206,19 @@ command           = installed_man_page_test.py --vtune-lite {vtune_lite}
 requires          = none
 defaults-scenario = False
 
+[installed_layout]
+command           = installed_layout_test.py --vtune-lite {vtune_lite}
+requires          = none
+platform          = Linux
+defaults-scenario = False
+
 [sanitize_path]
 command           = cpp_test/sanitize_path/check_sanitize_path.py {bin}
+requires          = none
+defaults-scenario = False
+
+[timestamp_anchor]
+command           = cpp_test/timestamp_anchor/check_timestamp_anchor.py {bin}
 requires          = none
 defaults-scenario = False
 
@@ -275,6 +286,11 @@ scenario = --stall-sampling
 [gemm_stall_sampling_scenario4]
 platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario4 gemm_stall_sampling --scenario 4 --size 256 --iterations 2
+scenario = --stall-sampling
+
+[gemm_stall_sampling_scenario5]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario5 gemm_stall_sampling --scenario 5 --size 512 --iterations 4
 scenario = --stall-sampling
 
 [gemm_stall_sampling_capture_source]
@@ -398,26 +414,31 @@ skip-scenario = -q
 # by default; the _regular_events variant forces the previous regular-event path.
 [ze_graph_api_in_order_sync_each]
 platform = Linux
+requires = L0 PERFETTO
 command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --sync-each --rounds 3
 scenario = --chrome-kernel-logging --output-format json
 
 [ze_graph_api_in_order_pipelined]
 platform = Linux
+requires = L0 PERFETTO
 command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --rounds 2
 scenario = --chrome-kernel-logging --output-format json
 
 [ze_graph_api_in_order_eager]
 platform = Linux
+requires = L0 PERFETTO
 command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --eager --sync-each --rounds 3
 scenario = --chrome-kernel-logging --output-format json
 
 [ze_graph_api_in_order_eager_pipelined]
 platform = Linux
+requires = L0 PERFETTO
 command  = run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --eager --rounds 2
 scenario = --chrome-kernel-logging --output-format json
 
 [ze_graph_api_in_order_regular_events]
 platform = Linux
+requires = L0 PERFETTO
 command  = VTUNE_LITE_CounterBasedEvents=0 run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --sync-each --rounds 3
 scenario = --chrome-kernel-logging --output-format json
 
@@ -434,6 +455,24 @@ command  = run_test.py -t vec_add {python} python_test/vec_add/vecAdd.py
 platform      = Linux
 command       = run_test.py -t mat_mul {python} python_test/mat_mul/matMul.py
 skip-scenario = -q
+
+[ze_timestamp_sync]
+platform = Linux
+command  = run_test.py -e cpp_test/ze_timestamp_sync/check_timestamps.py ze_timestamp_sync -i 10 -d 100 -s 20
+#
+# --chrome-kernel-logging --chrome-call-logging and --output-format json are mandatory.
+# add also --chrome-itt-logging to check timestamp values against system time (currently disabled since we use CLOCK_MONOTONIC_RAW which skews from system time)
+scenario = --chrome-kernel-logging --chrome-call-logging --output-format json
+
+#
+# Check that the epoch host timestamp is correlated with host system time.
+# Accumulated drifts are treated as warning and not failure for now since it is expected on Linux
+# using CLOCK_MONOTONIC_RAW which is not synchronized with the system time.
+# moving to use CLOCK_MONOTONIC will fix this.
+[host_timestamp]
+command           = cpp_test/host_timestamp/check_host_timestamp.py {bin}
+requires          = none
+defaults-scenario = False
 
 # ----------------------------------------------------------------------------
 # Fuzz tests (part of cpp-test, test/fuzz/README.md): replay each target's seed

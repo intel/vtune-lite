@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #==============================================================
 # Copyright (C) 2026 Intel Corporation
 #
@@ -18,7 +17,7 @@ def ParseCommandLineArgs():
     parser.add_argument('inputFiles', nargs = '*', help = 'list of files to merge')
     parser.add_argument('--result-dir', help = 'path to result directory containing trace files')    
     parser.add_argument('--ranks', type=int, nargs = '+', help = 'list of MPI ranks to include in merge (e.g., --ranks 0 1 2)')
-    parser.add_argument('-o', '--outputFile', default = 'vtune-lite.all.json', help = 'output file')
+    parser.add_argument('-o', '--outputFile', help = 'output file (default: vtune-lite.all.pftrace or vtune-lite.all.json in the current directory, after the input format)')
 
     args = parser.parse_args()
 
@@ -72,6 +71,11 @@ def MergePerfettoTraces(inputFiles, outputFile):
     # concatenation of valid traces is itself a valid trace, and vtune-lite emits
     # all ranks on a shared clock domain (REALTIME/BOOTTIME), so they align.
     # Merging is therefore a plain byte concatenation -- no JSON repair needed.
+    # The inputs are checked first, so a missing one leaves no empty output behind.
+    missing = [f for f in inputFiles if not os.path.isfile(f)]
+    if missing:
+        print(f"Error merging trace files: no such file: {', '.join(missing)}")
+        return False
     try:
         with open(outputFile, 'wb') as ofp:
             for f in inputFiles:
@@ -172,28 +176,35 @@ def merge_trace_files(input_files, output_file):
         print(f"Error merging trace files: {e}")
         return False
 
-if __name__ == "__main__":
-
+def main():
+    """Command-line entry point: merge the given trace files into one."""
     inputFiles, outputFile = ParseCommandLineArgs()
 
     # Route by format: .pftrace inputs merge by byte concatenation;
     # legacy .json inputs by the JSON path below. The two formats cannot be
     # merged together, so reject a mixed set
     perfetto_inputs = [f for f in inputFiles if f.endswith(".pftrace")]
+    if outputFile is None:
+        outputFile = "vtune-lite.all.pftrace" if perfetto_inputs else "vtune-lite.all.json"
     if perfetto_inputs or outputFile.endswith(".pftrace"):
         if len(perfetto_inputs) != len(inputFiles):
             json_inputs = [f for f in inputFiles if f not in perfetto_inputs]
             print("[ERROR] cannot merge mixed trace formats; got .pftrace "
                   "inputs {} and non-perfetto inputs {}. Merge each format "
                   "separately.".format(perfetto_inputs, json_inputs))
-            sys.exit(1)
-        MergePerfettoTraces(perfetto_inputs, outputFile)
-        sys.exit(0)
+            return 1
+        if not MergePerfettoTraces(perfetto_inputs, outputFile):
+            return 1
+        print(f"Successfully merged {len(perfetto_inputs)} files into {outputFile}")
+        return 0
 
     success = merge_trace_files(inputFiles, outputFile)
     if success:
         print(f"Successfully merged {len(inputFiles)} files into {outputFile}")
-        sys.exit(0)
-    else:
-        print("Failed to merge trace files")
-        sys.exit(1)
+        return 0
+    print("Failed to merge trace files")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

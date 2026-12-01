@@ -12,8 +12,19 @@ coverage) are meant to be added as functions in CHECKS below, without restructur
 anything else.
 
 Only the metrics file is read; of the .asm files only the location of their directory
-is checked - see CHECKS for why. With --capture-source, the copied sources and their
-manifest are compared against the sources that exist on this machine (source-capture).
+is checked - see CHECKS for why. The one exception is scenario 5's
+shared-function-calls and shared-function-lines, which read only the "Calls shared
+functions" and "Shared function" sections. With
+--capture-source, the copied sources and their manifest are compared against the
+sources that exist on this machine (source-capture).
+
+Scenario 5 adds checks for functions that are not inlined and so live in the
+module's Intel_Symbol_Table_Void_Program instead of in a kernel:
+shared-functions-attributed (their stall samples are reported, not dropped) and
+shared-function-calls (each kernel's .asm lists exactly the shared functions it calls,
+directly or through another one). A third, shared-function-lines, checks that the
+instructions in each kernel's "Shared function" sections map to that function's own
+source lines.
 
 The report is CSV, one block per kernel (see ComputeStallMetrics): a
 "Kernel,Pid,KernelId" line, that kernel's identity, its column header, then its
@@ -78,6 +89,49 @@ _CMD = None
 # The kernel that calls a device function defined in another source file (see
 # gemm_helper.h). Its rows are the only ones expected to name more than one file.
 MULTI_FILE_KERNEL = "GEMM_Call"
+
+# Scenario 5's shared function (see kSharedModule in main.cc), and the pseudo-kernel of
+# the module that holds it. A report may name either, per section or per function.
+SHARED_FUNCTIONS_SCENARIO = 5
+SHARED_FUNCTION = "gemm_shared_dot"
+SHARED_FUNCTIONS_KERNEL = "Intel_Symbol_Table_Void_Program"
+
+# Scenario 5's call graph (see gemm_shared.cl): the shared functions each kernel calls,
+# directly or through another shared function. Deterministic, since vtune-lite reads it
+# from the kernels' relocations, not from the samples.
+EXPECTED_SHARED_CALLS = {
+    "GEMM_Shared1": {"gemm_shared_dot"},
+    "GEMM_Shared2": {"gemm_shared_dot", "gemm_shared_scale"},
+    "GEMM_Shared3": {"gemm_shared_dot", "gemm_shared_scale_twice", "gemm_shared_scale"},
+}
+# In the void program but called by no kernel: never a callee.
+UNCALLED_SHARED_FUNCTION = "gemm_shared_unused"
+
+# The section of a kernel's .asm listing the shared functions it calls
+# (WriteOutKernelAssembly): this heading, then one "//   <name> [0x<start>-0x<end>)"
+# line per function.
+SHARED_CALLS_HEADING = "// Calls shared functions"
+SHARED_CALL_LINE_RE = re.compile(r"^//\s+(?P<name>[A-Za-z_][A-Za-z_0-9]*)\s+\[0x[0-9a-fA-F]+-")
+
+# The source lines of each called shared function in gemm_shared.cl, signature first:
+# every instruction of the function's listing must map into its own range, and its
+# first instruction to the signature. Fixed by gemm_shared.cl; update with it.
+SHARED_SOURCE_FILE = "gemm_shared.cl"
+SHARED_FUNCTION_LINES = {
+    "gemm_shared_dot": (27, 33),
+    "gemm_shared_scale": (39, 40),
+    "gemm_shared_scale_twice": (45, 46),
+}
+# A kernel's .asm section listing one shared function's instructions
+# (WriteOutKernelAssembly): this heading, then one instruction per line, each ending
+# in "// <file>:<line>[:<column>]" when the line table maps it.
+SHARED_LISTING_RE = re.compile(
+    r"^// Shared function (?P<name>[A-Za-z_][A-Za-z_0-9]*)\S*\s+\[0x[0-9a-fA-F]+-")
+INSTRUCTION_SOURCE_RE = re.compile(r"//\s*(?P<file>[^\s:]+):(?P<line>\d+)(?::\d+)?\s*$")
+
+# The application's --scenario, from the command run_test.py passes; None if unknown.
+# Set by main() before any check runs.
+SCENARIO = None
 
 # The line that opens a kernel's block, and the header of the identity line under it.
 # Matched exactly, so a report that stops writing blocks fails check_header rather than
@@ -160,6 +214,21 @@ def metrics_glob_from_cmd(cmd):
             if pos == -1:
                 return out_file + ".metrics.*"
             return out_file[:pos] + ".metrics.*"
+    return None
+
+
+def scenario_from_cmd(cmd):
+    """The application's --scenario N (or --scenario=N) in the command, or None."""
+    if not cmd:
+        return None
+    for index, token in enumerate(cmd):
+        value = None
+        if token == "--scenario" and index + 1 < len(cmd):
+            value = cmd[index + 1]
+        elif token.startswith("--scenario="):
+            value = token.split("=", 1)[1]
+        if value is not None:
+            return int(value) if value.isdigit() else None
     return None
 
 
@@ -623,6 +692,23 @@ def legacy_artifact_dirs(path, prefix):
     return os.path.dirname(os.path.abspath(path)), names
 
 
+def find_asm_dir(path):
+    """The disassembly directory next to the report, and the names tried for it.
+
+    Returns (directory or None, candidate names); no candidates when the report's name
+    is not a legacy metrics file name. See legacy_artifact_dirs for the naming.
+    """
+    located = legacy_artifact_dirs(path, "asm")
+    if located is None:
+        return None, []
+    parent, names = located
+    for candidate in names:
+        directory = os.path.join(parent, candidate)
+        if os.path.isdir(directory):
+            return directory, names
+    return None, names
+
+
 def check_asm_dir(path):
     """The kernels' disassembly directory must be next to the report.
 
@@ -632,14 +718,176 @@ def check_asm_dir(path):
     """
     if not kernel_blocks(path):
         return True, "no kernel blocks, so no disassembly expected"
-    located = legacy_artifact_dirs(path, "asm")
-    if located is None:
+    directory, names = find_asm_dir(path)
+    if not names:
         return True, f"{os.path.basename(path)} is not a legacy metrics file name; nothing to check"
-    parent, names = located
-    for candidate in names:
-        if os.path.isdir(os.path.join(parent, candidate)):
-            return True, f"{candidate} is next to the report"
+    if directory is not None:
+        return True, f"{os.path.basename(directory)} is next to the report"
+    parent = os.path.dirname(os.path.abspath(path))
     return False, f"none of {', '.join(names)} found in {parent}"
+
+
+def check_shared_functions_attributed(path):
+    """Scenario 5: the shared function's stall samples must be reported.
+
+    gemm_shared_dot() does the whole inner loop of all three kernels, so nearly every
+    sample lands in it, outside every kernel, in the module's
+    Intel_Symbol_Table_Void_Program. A report that drops samples there has kernel
+    blocks with almost nothing in them and no block for the shared code.
+
+    Unlike the content checks, this one requires a block: since the function does all
+    the work it is sampled on every run (see the workload in tests.txt), so a missing
+    block means its samples were dropped, not that sampling missed it. A block named
+    after either the pseudo-kernel or the function itself passes, whichever way the
+    report labels shared code.
+
+    Other scenarios launch no shared function and have nothing to check here.
+    """
+    if SCENARIO != SHARED_FUNCTIONS_SCENARIO:
+        return True, f"not scenario {SHARED_FUNCTIONS_SCENARIO}"
+    blocks = kernel_blocks(path)
+    for block in blocks:
+        name = block.kernel or ""
+        if (SHARED_FUNCTIONS_KERNEL in name or SHARED_FUNCTION in name) and block.rows:
+            return True, f"{block_label(block)} has {len(block.rows)} row(s)"
+    reported = ", ".join(sorted({block_label(b) for b in blocks})) or "none"
+    return False, (f"no rows for {SHARED_FUNCTION} or {SHARED_FUNCTIONS_KERNEL}: the stall "
+                   "samples of the shared non-inlined function were dropped. Kernels "
+                   f"reported: {reported}")
+
+
+def read_shared_calls(asm_path):
+    """The shared functions an .asm file's "Calls shared functions" section lists, or
+    None if it has no such section."""
+    calls = None
+    with open(asm_path, "r", errors="replace") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if calls is None:
+                if line.startswith(SHARED_CALLS_HEADING):
+                    calls = set()
+                continue
+            match = SHARED_CALL_LINE_RE.match(line)
+            if match is None:
+                break
+            calls.add(match.group("name"))
+    return calls
+
+
+def check_shared_function_calls(path):
+    """Scenario 5: each kernel's .asm must list exactly the shared functions it calls.
+
+    vtune-lite finds them from the kernel's relocations into
+    Intel_Symbol_Table_Void_Program, following calls between shared functions, so the
+    sets are fixed by gemm_shared.cl (EXPECTED_SHARED_CALLS). gemm_shared_unused, which
+    no kernel calls, must never be listed.
+
+    Only kernels that were sampled get an .asm, so every expected kernel with a block is
+    checked, and at least one must be: a run with none would pass vacuously.
+    """
+    if SCENARIO != SHARED_FUNCTIONS_SCENARIO:
+        return True, f"not scenario {SHARED_FUNCTIONS_SCENARIO}"
+    directory, names = find_asm_dir(path)
+    if directory is None:
+        return False, f"no disassembly directory ({', '.join(names) or 'no candidates'})"
+
+    checked = 0
+    problems = []
+    for block in kernel_blocks(path):
+        expected = EXPECTED_SHARED_CALLS.get(block.kernel)
+        if expected is None or block.pid is None or block.kernel_id is None:
+            continue
+        matches = glob.glob(os.path.join(directory, f"*.{block.pid}.{block.kernel_id}.asm"))
+        if not matches:
+            problems.append(f"{block_label(block)}: no .asm file")
+            continue
+        calls = read_shared_calls(matches[0])
+        checked += 1
+        if calls is None:
+            problems.append(f"{block_label(block)}: no \"{SHARED_CALLS_HEADING}\" section")
+        elif calls != expected:
+            problems.append(f"{block_label(block)}: lists {sorted(calls)}, "
+                            f"expected {sorted(expected)}")
+        if calls and UNCALLED_SHARED_FUNCTION in calls:
+            problems.append(f"{block_label(block)}: lists {UNCALLED_SHARED_FUNCTION}, "
+                            "which no kernel calls")
+
+    if problems:
+        return False, "; ".join(problems)
+    if checked == 0:
+        return False, f"no block for any of {', '.join(sorted(EXPECTED_SHARED_CALLS))}"
+    return True, f"{checked} kernel(s) list exactly the shared functions they call"
+
+
+def read_shared_listing_lines(asm_path):
+    """{shared function: [source line of each mapped instruction, in offset order]}
+    from an .asm file's "Shared function" sections. Lines in other files are left out."""
+    listings = {}
+    current = None
+    with open(asm_path, "r", errors="replace") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            match = SHARED_LISTING_RE.match(line)
+            if match is not None:
+                current = listings.setdefault(match.group("name"), [])
+                continue
+            if current is None:
+                continue
+            if not line.strip():
+                current = None  # The section ends at a blank line
+                continue
+            source = INSTRUCTION_SOURCE_RE.search(line)
+            if source is not None and os.path.basename(source.group("file")) == SHARED_SOURCE_FILE:
+                current.append(int(source.group("line")))
+    return listings
+
+
+def check_shared_function_lines(path):
+    """Scenario 5: each shared function's instructions must map to its own source lines.
+
+    The void program's line table is anchored at the DW_LNE_set_address relocation
+    (symbol + addend), since the first function does not start at the section's start.
+    A table read from offset 0 instead shifts every line by the code before the first
+    function, so the first instruction no longer maps to the signature and the last ones
+    map into the next function. Checked through each kernel's "Shared function"
+    sections, which use the void program's table.
+    """
+    if SCENARIO != SHARED_FUNCTIONS_SCENARIO:
+        return True, f"not scenario {SHARED_FUNCTIONS_SCENARIO}"
+    directory, names = find_asm_dir(path)
+    if directory is None:
+        return False, f"no disassembly directory ({', '.join(names) or 'no candidates'})"
+
+    checked = 0
+    problems = []
+    for block in kernel_blocks(path):
+        if (block.kernel not in EXPECTED_SHARED_CALLS or block.pid is None
+                or block.kernel_id is None):
+            continue
+        matches = glob.glob(os.path.join(directory, f"*.{block.pid}.{block.kernel_id}.asm"))
+        if not matches:
+            continue  # Reported by shared-function-calls
+        for name, lines in read_shared_listing_lines(matches[0]).items():
+            expected = SHARED_FUNCTION_LINES.get(name)
+            if expected is None:
+                continue
+            first, last = expected
+            if not lines:
+                continue  # No debug info: nothing to constrain (see the module docstring)
+            checked += 1
+            if lines[0] != first:
+                problems.append(f"{block_label(block)}: {name} starts at line {lines[0]}, "
+                                f"expected its signature, line {first}")
+            stray = sorted({line for line in lines if not first <= line <= last})
+            if stray:
+                problems.append(f"{block_label(block)}: {name} maps to line(s) "
+                                f"{', '.join(map(str, stray))}, outside {first}-{last}")
+
+    if problems:
+        return False, "; ".join(problems)
+    if checked == 0:
+        return True, "no shared-function listing with source lines"
+    return True, f"{checked} shared-function listing(s) map to their own source lines"
 
 
 def split_source_path(value):
@@ -733,6 +981,8 @@ def check_source_capture(path):
 # Only the metrics file is read. Of the per-kernel .asm files the run also writes,
 # only the location of their directory is checked (asm-dir): their layout is not
 # settled yet, and a test pinning it would have to be rewritten with every change.
+# The exceptions are shared-function-calls and shared-function-lines, which read only
+# the sections they need.
 # The captured sources (source-capture) are compared with their originals, since the
 # copy is the whole point of them.
 #
@@ -747,6 +997,9 @@ CHECKS = [
     ("offsets-aligned", check_offsets_aligned),
     ("depends-on-wellformed", check_depends_on_wellformed),
     ("asm-dir", check_asm_dir),
+    ("shared-functions-attributed", check_shared_functions_attributed),
+    ("shared-function-calls", check_shared_function_calls),
+    ("shared-function-lines", check_shared_function_lines),
     ("source-capture", check_source_capture),
 ]
 
@@ -764,6 +1017,9 @@ def main():
     args = parser.parse_args()
     global _CMD
     _CMD = args.cmd
+
+    global SCENARIO
+    SCENARIO = scenario_from_cmd(args.cmd)
 
     # There is nothing to validate if the run never sampled. Only bail out when
     # the command line is known: with no --cmd, a missing file is still a failure.

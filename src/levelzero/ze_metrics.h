@@ -16,6 +16,7 @@
 #include "ze_loader.h"
 
 #include <algorithm>
+#include <sstream>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -983,11 +984,13 @@ class ZeMetricProfiler {
   // 5: view of the kernel's bytes in ModuleProps::native_binary_
   // 6: defs and uses read from the listing
   // 7: IGA refused to disassemble the kernel, so it is not retried
-  // 2 and 5 are filled when the search first reaches the kernel, 3, 4 and 6 when a sample
-  // is first attributed to it.
+  // 8: the module's shared functions the kernel calls, directly or not, as indices into
+  //    ModuleProps::shared_functions_ (kernel_extractor.h); empty if none
+  // 2 and 5 are filled when the search first reaches the kernel, 3, 4, 6 and 8 when a
+  // sample is first attributed to it (PrepareKernel()).
   using KernelProps = std::tuple<std::string, uint64_t, uint64_t, std::string,
                                  std::vector<SourceLocation>, KernelBinaryView, DefsAndUses,
-                                 bool>;
+                                 bool, std::vector<size_t>>;
 
   // native_binary_ is read once, when a kernel of the module first needs it, and shared by
   // all its kernels. native_binary_loaded_ records that it was read, since a missing binary
@@ -996,6 +999,16 @@ class ZeMetricProfiler {
     bool native_binary_loaded_ = false;
     std::vector<uint8_t> native_binary_;
     std::map<uint64_t, KernelProps> kernels_;
+
+    // The base address of the module's shared functions (kSharedFunctionsKernelName,
+    // recorded like a kernel), or 0 if it has none. Modules without them do none of the
+    // work below.
+    uint64_t shared_functions_base_ = 0;
+    // Read once, on first use, by ModuleSharedFunctions(): the binary's sections (views
+    // into native_binary_, which is never modified once read) and its shared functions.
+    bool shared_functions_loaded_ = false;
+    std::vector<Elf64Section> sections_;
+    SharedFunctions shared_functions_;
   };
 
   // One device's modules, keyed by (module id, pid): ids are only unique within a process,
@@ -1042,12 +1055,17 @@ class ZeMetricProfiler {
           continue;
         }
 
+        ModuleProps& module = props[{mod, pid}];
+        if (kname == kSharedFunctionsKernelName && module.shared_functions_base_ == 0) {
+          module.shared_functions_base_ = base_addr;
+        }
+
         // Everything but the name and id is filled in from the module binary during the
         // walk, for the kernels samples land in.
-        props[{mod, pid}].kernels_.insert(
+        module.kernels_.insert(
             {base_addr, std::make_tuple(std::move(kname), kernel_id, uint64_t{0}, std::string(),
                                         std::vector<SourceLocation>(), KernelBinaryView(),
-                                        DefsAndUses(), false)});
+                                        DefsAndUses(), false, std::vector<size_t>())});
       }
       kpf.close();
     }
@@ -1078,6 +1096,192 @@ class ZeMetricProfiler {
     // Set even on failure, so a missing binary is not looked for again.
     module.native_binary_loaded_ = true;
     return module.native_binary_;
+  }
+
+  // The module's shared functions, read from its binary on first use, or nullptr if it has
+  // none (or they cannot be read). Cheap after the first call.
+  const SharedFunctions* ModuleSharedFunctions(DeviceModuleProps::value_type& entry) const {
+    ModuleProps& module = entry.second;
+    if (module.shared_functions_base_ == 0) {
+      return nullptr;
+    }
+    if (!module.shared_functions_loaded_) {
+      module.shared_functions_loaded_ = true;
+      const std::vector<uint8_t>& binary = GetModuleBinary(entry);
+      if (binary.empty() ||
+          ReadElf64Sections(binary.data(), binary.size(), module.sections_) != Elf64Status::kOk ||
+          !ReadSharedFunctions(module.sections_, module.shared_functions_)) {
+        module.sections_.clear();
+        module.shared_functions_ = SharedFunctions();
+      }
+    }
+    return module.shared_functions_.functions_.empty() ? nullptr : &module.shared_functions_;
+  }
+
+  // The module's shared functions as a kernel, or nullptr if it has none.
+  static KernelProps* SharedFunctionsKernel(ModuleProps& module) {
+    if (module.shared_functions_base_ == 0) {
+      return nullptr;
+    }
+    auto it = module.kernels_.find(module.shared_functions_base_);
+    return (it == module.kernels_.end()) ? nullptr : &it->second;
+  }
+
+  // Readies a kernel for its report rows and .asm file, once: its source locations, its
+  // disassembly and, if its module has shared functions, the ones it calls. A kernel IGA
+  // refuses is marked and not retried; it keeps its source locations, which need no
+  // disassembly. Also readies a kernel no sample reached (the shared functions shown in a
+  // caller's .asm), so its code is looked up here if the walk never did.
+  void PrepareKernel(DeviceModuleProps::value_type& entry, KernelProps& props) {
+    if (!std::get<3>(props).empty() || std::get<7>(props)) {
+      return;
+    }
+    const std::vector<uint8_t>& binary = GetModuleBinary(entry);
+    if (!std::get<2>(props)) {
+      if (binary.empty() || !GetKernelBinary(binary.data(), binary.size(), std::get<0>(props),
+                                             std::get<5>(props))) {
+        std::get<7>(props) = true;
+        return;
+      }
+      std::get<2>(props) = std::get<5>(props).Size();
+    }
+
+    // Source locations from the module's line information; none without -g.
+    if (!ResolveAllKernelInstructions(binary.data(), binary.size(), std::get<0>(props),
+                                      std::get<4>(props))) {
+      std::get<4>(props).clear();
+    } else if (SourceCapture::Enabled()) {
+      // --capture-source: note the files slot 4's source locations name.
+      source_capture_.Add(std::get<4>(props));
+    }
+
+    // IGA's dependency analysis, which fills the Dependency column, takes a long time for
+    // large and complex kernels, so --skip-def-info disables it. The rows then
+    // keep their Source and Instruction, with an NA Dependency.
+    const bool with_defs = utils::GetEnv("VTUNE_LITE_SkipDefInfo") != "1";
+
+    // Post-processing can take long on a large kernel; name the one in progress so
+    // the run does not look hung.
+    const std::string kname = utils::Demangle(std::get<0>(props).c_str());
+    std::cerr << "[INFO] Disassembling kernel " << kname << " of process "
+              << entry.first.second
+              << (with_defs ? " with dependency info (skip it with "
+                              "--skip-def-info)"
+                            : " without dependency info")
+              << std::endl;
+
+    if (DisassembleKernelInstructions(std::get<5>(props), std::get<3>(props), with_defs)) {
+      // Parse the listing into records looked up by offset; the defs only if asked,
+      // else the Dependency column is NA.
+      ConstructDefsAndUses(std::get<3>(props), std::get<6>(props), with_defs);
+    } else {
+      // Drop any partial listing and mark the kernel so it is not retried. Its rows
+      // report source and counts only.
+      std::get<3>(props).clear();
+      std::get<7>(props) = true;
+      std::cerr << "[ERROR] Unable to disassemble kernel " << kname << " of process "
+                << entry.first.second << std::endl;
+    }
+
+    // The shared functions it calls: its relocations into the void program, then the
+    // calls among shared functions. Only for a module that has them. Needs no
+    // disassembly, so a kernel IGA refuses still lists them.
+    if (std::get<0>(props) != kSharedFunctionsKernelName) {
+      if (const SharedFunctions* shared = ModuleSharedFunctions(entry)) {
+        std::get<8>(props) =
+            FindSharedFunctionCalls(entry.second.sections_, std::get<0>(props), *shared);
+      }
+    }
+  }
+
+  // " [0x<start>-0x<end>)": where a shared function is in the void program.
+  static std::string FormatSharedRange(const SharedFunction& function) {
+    std::stringstream range;
+    range << " [0x" << std::hex << function.offset_ << "-0x"
+          << (function.offset_ + function.size_) << ")";
+    return range.str();
+  }
+
+  // The .asm sections of a kernel calling shared functions: a list of them after its
+  // header (one "//   <name> [0x<start>-0x<end>)" line each), and, after its own
+  // listing, each one's instructions, sliced out of the void program's listing. Both
+  // empty if it calls none.
+  void FormatSharedCalls(DeviceModuleProps::value_type& entry, const KernelProps& props,
+                         std::string& out_list, std::string& out_listings) {
+    out_list.clear();
+    out_listings.clear();
+    const std::vector<size_t>& callees = std::get<8>(props);
+    const SharedFunctions* shared = callees.empty() ? nullptr : ModuleSharedFunctions(entry);
+    KernelProps* void_program = SharedFunctionsKernel(entry.second);
+    if (shared == nullptr || void_program == nullptr) {
+      return;
+    }
+    // At most once per module, however many kernels call into it.
+    PrepareKernel(entry, *void_program);
+
+    out_list = "// Calls shared functions (" + std::string(kSharedFunctionsKernelName) +
+               ", kernel id " + std::to_string(std::get<1>(*void_program)) + "):\n";
+    for (const size_t index : callees) {
+      const SharedFunction& function = shared->functions_[index];
+      out_list += "//   " + function.name_ + FormatSharedRange(function) + "\n";
+    }
+
+    const DefsAndUses& defs = std::get<6>(*void_program);
+    const std::vector<SourceLocation>& locations = std::get<4>(*void_program);
+    for (const size_t index : callees) {
+      const SharedFunction& function = shared->functions_[index];
+      out_listings += "\n// Shared function " + utils::Demangle(function.name_.c_str()) +
+                      FormatSharedRange(function) + ", offsets in " +
+                      kSharedFunctionsKernelName + ":\n";
+      const auto end = defs.index_by_offset_.lower_bound(function.offset_ + function.size_);
+      bool any = false;
+      for (auto it = defs.index_by_offset_.lower_bound(function.offset_); it != end; ++it) {
+        const UsedBy& instruction = defs.instructions_[it->second];
+        out_listings += HexOffset(instruction.offset_) + "  " + instruction.text_;
+        const SourceLocation* location = FindSourceLocation(locations, instruction.offset_);
+        if (location != nullptr && !location->file_path_.empty() && location->line_ != 0) {
+          out_listings += "  // " + FormatSourceLocation(location);
+        }
+        out_listings += "\n";
+        any = true;
+      }
+      if (!any) {
+        out_listings += "// None (" + std::string(kSharedFunctionsKernelName) +
+                        " could not be disassembled)\n";
+      }
+    }
+  }
+
+  // The .asm section of the void program itself: each shared function with its range and
+  // the kernels found calling it, among those samples landed in. Empty for a kernel.
+  std::string FormatSharedFunctions(
+      DeviceModuleProps::value_type& entry, const KernelProps& props,
+      const std::vector<std::pair<DeviceModuleProps::iterator, KernelProps*>>& found) const {
+    if (std::get<0>(props) != kSharedFunctionsKernelName) {
+      return std::string();
+    }
+    const SharedFunctions* shared = ModuleSharedFunctions(entry);
+    if (shared == nullptr) {
+      return std::string();
+    }
+    std::vector<std::string> callers(shared->functions_.size());
+    for (const auto& [module, kernel] : found) {
+      if (&*module != &entry) {
+        continue;
+      }
+      for (const size_t index : std::get<8>(*kernel)) {
+        callers[index] += (callers[index].empty() ? "" : ", ") +
+                          utils::Demangle(std::get<0>(*kernel).c_str()) + " (kernel id " +
+                          std::to_string(std::get<1>(*kernel)) + ")";
+      }
+    }
+    std::string text = "// Shared functions, by offset (callers among the sampled kernels):\n";
+    for (size_t i = 0; i < shared->functions_.size(); ++i) {
+      const SharedFunction& function = shared->functions_[i];
+      text += "//   " + function.name_ + FormatSharedRange(function) + " called by: " +
+              (callers[i].empty() ? std::string("no sampled kernel") : callers[i]) + "\n";
+    }
+    return text;
   }
 
   // A CSV string cell (RFC 4180): quoted, with embedded quotes doubled. Every string cell
@@ -1147,7 +1351,9 @@ class ZeMetricProfiler {
                               uint64_t kernel_id, const std::string& kname,
                               const std::string& disassembly,
                               const std::vector<SourceLocation>& locations,
-                              const KernelBinaryView& isa, const DefsAndUses& defs) const {
+                              const KernelBinaryView& isa, const DefsAndUses& defs,
+                              const std::string& prologue = std::string(),
+                              const std::string& epilogue = std::string()) const {
     const std::string path =
         logger_factory_->GetDisasmFileName(disasm_dir, device_id, pid, kernel_id, "asm");
     std::ofstream file(path, std::ios::out | std::ios::trunc);
@@ -1162,6 +1368,12 @@ class ZeMetricProfiler {
          << "\n";
     file << "// ISA: " << isa.size_ << " bytes of code in section " << isa.section_name_
          << "\n\n";
+
+    // Shared functions this kernel calls, or those the void program holds; see
+    // FormatSharedCalls() and FormatSharedFunctions().
+    if (!prologue.empty()) {
+      file << prologue << "\n";
+    }
 
     // Empty when IGA refused the kernel, which it has already said.
     file << "// Assembly\n";
@@ -1225,6 +1437,9 @@ class ZeMetricProfiler {
         file << "\n";
       }
     }
+
+    // The instructions of the shared functions this kernel calls.
+    file << epilogue;
 
     // Checked after close(), which flushes, so write errors such as a full disk show.
     file.close();
@@ -1365,14 +1580,6 @@ class ZeMetricProfiler {
     // Fetched on the first .asm file, since fetching it creates the directory.
     std::string disasm_dir;
 
-    // IGA's dependency analysis, which fills the Dependency column, takes a long time for
-    // large and complex kernels, so --skip-def-info disables it. The rows then
-    // keep their Source and Instruction, with an NA Dependency.
-    const bool with_defs = utils::GetEnv("VTUNE_LITE_SkipDefInfo") != "1";
-    // --capture-source: collect the files the kernels' line tables name. They are copied
-    // beside the report once every device is done (ComputeMetricsSampled).
-    const bool capture_source = SourceCapture::Enabled();
-
     // The kernel the walk is on and its module. No kernel is current while current_props
     // is null; current_module and current_base are only valid otherwise. A base address
     // and a KernelProps pointer are kept instead of a map iterator so there is no
@@ -1383,6 +1590,9 @@ class ZeMetricProfiler {
 
     // The last source location found in the current kernel's locations, or null.
     const SourceLocation* current_source_location = nullptr;
+
+    // The kernels samples landed in, in the order found, for their .asm files.
+    std::vector<std::pair<DeviceModuleProps::iterator, KernelProps*>> found;
 
     for (auto [ip, stall] : eustalls) {
       // Samples come in ascending IP order, so most fall in the current kernel. Search only
@@ -1448,53 +1658,11 @@ class ZeMetricProfiler {
 
         KernelProps& props = *current_props;
 
-        // First time this kernel is found: resolve its source and disassemble it, unless
-        // IGA already refused.
+        // First time this kernel is found: ready it, and note it for its .asm file,
+        // written after the walk, once every kernel calling a shared function is known.
         if (std::get<3>(props).empty() && !std::get<7>(props)) {
-          // Source locations from the module's line information; none without -g. Needs
-          // no disassembly, so a kernel IGA refuses still has them.
-          const std::vector<uint8_t>& binary = GetModuleBinary(*current_module);
-          if (!ResolveAllKernelInstructions(binary.data(), binary.size(),
-                                            std::get<0>(props), std::get<4>(props))) {
-            std::get<4>(props).clear();
-          } else if (capture_source) {
-            // slot 4 is the resolved source locations for the kernel's instructions.
-            source_capture_.Add(std::get<4>(props));
-          }
-
-          // Post-processing can take long on a large kernel; name the one in progress so
-          // the run does not look hung.
-          const std::string kname = utils::Demangle(std::get<0>(props).c_str());
-          std::cerr << "[INFO] Disassembling kernel " << kname << " of process "
-                    << current_module->first.second
-                    << (with_defs ? " with dependency info (skip it with "
-                                    "--skip-def-info)"
-                                  : " without dependency info")
-                    << std::endl;
-
-          if (DisassembleKernelInstructions(std::get<5>(props), std::get<3>(props),
-                                            with_defs)) {
-            // Parse the listing into records looked up by offset; the defs only if asked,
-            // else the Dependency column is NA.
-            ConstructDefsAndUses(std::get<3>(props), std::get<6>(props), with_defs);
-          } else {
-            // Drop any partial listing and mark the kernel so it is not retried. Its rows
-            // report source and counts only.
-            std::get<3>(props).clear();
-            std::get<7>(props) = true;
-            std::cerr << "[ERROR] Unable to disassemble kernel " << kname << " of process "
-                      << current_module->first.second << std::endl;
-          }
-
-          // Write the kernel's .asm file, creating the directory on the first one.
-          if (disasm_dir.empty()) {
-            disasm_dir = logger_factory_->GetDisasmDirPath();
-          }
-          WriteOutKernelAssembly(disasm_dir, device->device_id_,
-                                 current_module->first.second,
-                                 std::get<1>(props), std::get<0>(props),
-                                 std::get<3>(props), std::get<4>(props),
-                                 std::get<5>(props), std::get<6>(props));
+          PrepareKernel(*current_module, props);
+          found.push_back({current_module, &props});
         }
 
         // Open a self-contained section for the new kernel: its demangled name, pid and
@@ -1537,6 +1705,23 @@ class ZeMetricProfiler {
       }
       row += "\n";
       metric_logger->Log(row);
+    }
+
+    // One .asm file per kernel samples landed in, the directory created on the first.
+    if (!found.empty()) {
+      disasm_dir = logger_factory_->GetDisasmDirPath();
+    }
+    for (const auto& [module, kernel] : found) {
+      std::string prologue;
+      std::string epilogue;
+      FormatSharedCalls(*module, *kernel, prologue, epilogue);
+      if (prologue.empty()) {
+        prologue = FormatSharedFunctions(*module, *kernel, found);
+      }
+      WriteOutKernelAssembly(disasm_dir, device->device_id_, module->first.second,
+                             std::get<1>(*kernel), std::get<0>(*kernel), std::get<3>(*kernel),
+                             std::get<4>(*kernel), std::get<5>(*kernel), std::get<6>(*kernel),
+                             prologue, epilogue);
     }
 
     return true;

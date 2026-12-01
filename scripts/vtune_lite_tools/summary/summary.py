@@ -1,6 +1,4 @@
-#!/usr/bin/env -S python3 -OO
 import sys
-if sys.platform == 'win32': import os; sys.path.append( os.path.dirname( os.path.realpath( __file__ ) ) )
 
 import argparse
 import asyncio
@@ -111,24 +109,24 @@ def categorize( schema:dict[str,int|str|dict], name:str, default='other' ):
 
 def min_p_1( val_iter:Iterator[float|int] ):
    values = sorted( val_iter )
-   match len( values ):
-      case 1: return values[0]
-      case 2: return 0.5 * fsum( values ) if isinstance( values[0], float ) else sum( values ) // 2
-      case 0: return 0
-      case _: 
-         values.sort()
-         return values[1]
+   if not values:
+      return 0
+   if len( values ) == 1:
+      return values[0]
+   if len( values ) == 2:
+      return 0.5 * fsum( values ) if isinstance( values[0], float ) else sum( values ) // 2
+   return values[1]
 
 
 def max_m_1( val_iter:Iterator[float|int] ):
    values = sorted( val_iter )
-   match len( values ):
-      case 1: return values[-1]
-      case 2: return 0.5 * fsum( values ) if isinstance( values[-1], float ) else sum( values ) // 2
-      case 0: return 0
-      case _: 
-         values.sort()
-         return values[-2]
+   if not values:
+      return 0
+   if len( values ) == 1:
+      return values[-1]
+   if len( values ) == 2:
+      return 0.5 * fsum( values ) if isinstance( values[-1], float ) else sum( values ) // 2
+   return values[-2]
 
 
 SUMMARY_LABELS = ( 'API Timing Summary',               # 0
@@ -259,7 +257,7 @@ def main():
    With more than three -v the run is profiled with cProfile instead.
    argparse exits on invalid arguments.
    """
-   parser = argparse.ArgumentParser( description='Process vtune-lite summary and generate JSON file' )
+   parser = argparse.ArgumentParser( prog='python3 -m vtune_lite_tools.summary.summary', description='Process vtune-lite summary and generate JSON file' )
 
    parser.add_argument( '-v', '--verbose', action='count', default=0,
       help='Show verbose messages' )

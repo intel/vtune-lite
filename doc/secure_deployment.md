@@ -66,10 +66,10 @@ Enable these only for the run that needs them.
 
 ## Analysis scripts
 
-The Python scripts in `bin/` (`analyzeperfmetrics.py`, `perfdashboard.py`,
-`uniview.py`, …) read the tool's output files and render reports.
+The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
+`vtune_lite_tools` package under `share/vtune-lite/python`) read the tool's output files and render reports.
 
-* The metrics server (`analyzeperfmetrics.py` with a web view) and the Bokeh
+* The metrics server (`vtune-lite-perfmetrics` with a web view) and the Bokeh
   dashboard bind to **`localhost`** only and never to all interfaces. To view
   from another machine, tunnel the port (e.g. `ssh -L 8000:localhost:8000`)
   rather than changing the bind address.

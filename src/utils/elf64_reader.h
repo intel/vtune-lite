@@ -317,14 +317,18 @@ constexpr size_t kElf64ShEntSizeOffset = 0x38;  // sh_entsize, u64
 // Elf64_Sym and Elf64_Rel/Elf64_Rela, for callers reading symbol or relocation tables.
 constexpr uint64_t kElf64SymSize = 24;
 constexpr size_t kElf64SymNameOffset = 0x00;   // st_name,  u32 (into sh_link's table)
+constexpr size_t kElf64SymInfoOffset = 0x04;   // st_info,  u8 (type in the low 4 bits)
 constexpr size_t kElf64SymShndxOffset = 0x06;  // st_shndx, u16
 constexpr size_t kElf64SymValueOffset = 0x08;  // st_value, u64
+constexpr size_t kElf64SymSizeOffset = 0x10;   // st_size,  u64
+constexpr uint8_t kElf64SttFunc = 2;           // STT_FUNC
 constexpr uint64_t kElf64RelaSize = 24;
 constexpr uint64_t kElf64RelSize = 16;
 constexpr size_t kElf64RelOffsetOffset = 0x00;   // r_offset, u64
 constexpr size_t kElf64RelInfoOffset = 0x08;     // r_info,   u64
 constexpr size_t kElf64RelaAddendOffset = 0x10;  // r_addend, i64 (SHT_RELA only)
 
+constexpr uint32_t kElf64ShtSymTab = 2;    // SHT_SYMTAB
 constexpr uint32_t kElf64ShtNoBits = 8;    // SHT_NOBITS: occupies no file space
 constexpr uint32_t kElf64ShtRela = 4;      // SHT_RELA
 constexpr uint32_t kElf64ShtRel = 9;       // SHT_REL

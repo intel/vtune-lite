@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: MIT
 # =============================================================
 
+from __future__ import annotations
+
 import os
 import io
 import csv
@@ -15,12 +17,33 @@ import shlex
 import subprocess
 import argparse
 import tempfile
-import pandas as pd
-import matplotlib.pyplot as plt
+
+# pandas and matplotlib are needed for the analysis, not for importing this module
+# or for --help: a missing one is reported when the analysis starts
+# (require_dependencies), so vtune-lite-view can import this module for the CSV
+# header classification without them.
+try:
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages as pdf
+except ModuleNotFoundError as _error:
+    pd = plt = pdf = None
+    _MISSING_DEPENDENCY = _error
+else:
+    _MISSING_DEPENDENCY = None
+
+
+def require_dependencies():
+    """Raise ModuleNotFoundError, naming the package, when pandas or matplotlib
+    is not installed."""
+    if _MISSING_DEPENDENCY is not None:
+        raise ModuleNotFoundError(
+            f"metric analysis needs the Python package '{_MISSING_DEPENDENCY.name}' "
+            "(install python3-pandas and python3-matplotlib)",
+            name=_MISSING_DEPENDENCY.name) from _MISSING_DEPENDENCY
 
 from itertools import islice
 
-from matplotlib.backends.backend_pdf import PdfPages as pdf
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import unquote
 from pathlib import Path
@@ -1495,5 +1518,15 @@ def main(args):
     else:
         AnalyzeStallMetrics(args, device_data_df, args.kernel)
 
-if __name__== "__main__":
-    main(ParseArguments(sys.argv[1:]))  # skip sys.argv[0]
+def run(argv=None):
+    """Command-line entry point (vtune-lite-perfmetrics)."""
+    args = ParseArguments(sys.argv[1:] if argv is None else argv)
+    try:
+        require_dependencies()
+    except ModuleNotFoundError as error:
+        raise SystemExit(f"vtune-lite-perfmetrics: {error}") from error
+    return main(args)
+
+
+if __name__ == "__main__":
+    sys.exit(run())
