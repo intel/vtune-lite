@@ -367,7 +367,8 @@ def select_eustall_kernel(frame, gid=None, kernel_name=None, trace_path=None, pi
                             and "metrics" in event.get("args", {})), None)
     if not kernel_name:
         raise ValueError(f"Cannot resolve kernel for GID {gid}; provide the matching trace JSON.")
-    kernel_name = re.sub(r"\[SIMD.*\]$", "", kernel_name.strip().strip('"'))
+    # The shapes: "[SIMD16 {..} {..}]", or "[{..} {..}]" without a SIMD width.
+    kernel_name = re.sub(r"\[(SIMD|\{).*\]$", "", kernel_name.strip().strip('"'))
     names = frame.iloc[:, 0].astype(str).str.strip().str.strip('"')
     selected = frame.loc[names == kernel_name].copy()
     if selected.empty:
@@ -795,7 +796,7 @@ def read_metrics(path):
               for device, header, last, kind in apm.ScanDeviceSections(path)]
     frames = [frame.dropna(how="all") for frame in frames if not frame.empty]
     if not frames:
-        raise ValueError("No metric data rows found in CSV")
+        raise ValueError(apm.PreSplitFormatError(path) or "No metric data rows found in CSV")
     return pd.concat(frames, ignore_index=True, sort=False)
 
 
@@ -837,6 +838,10 @@ uploaded_kernel_info = None
 # Whether uploaded_kernel_info has been read with a metrics file. A metrics file uploaded
 # after that is another report, so it does not take the previous one's kernel names.
 kernel_info_used = False
+# Whether the metrics on screen were read with a kernel info file. A kernel info file
+# uploaded after that belongs to the next report, so it waits for that report's metrics
+# rather than relabelling the one on screen.
+metrics_have_kernel_info = False
 
 
 def upload_csv_input1(attr, old, new):
@@ -851,12 +856,14 @@ def upload_kernel_info_input(attr, old, new):
     global uploaded_kernel_info, kernel_info_used
     uploaded_kernel_info = new
     kernel_info_used = False
-    if uploaded_metrics is not None:  # re-read the metrics with the kernel names
-        load_uploads()
+    if uploaded_metrics is not None and not metrics_have_kernel_info:
+        load_uploads()  # re-read the metrics with the kernel names
+    elif uploaded_metrics is not None:
+        status_div.text = "<b>Kernel info loaded.</b> It will be used with the next metrics file."
 
 
 def load_uploads():
-    global df_input1, df_kernel, df_kernel2, csv1_col_map, kernel_info_used
+    global df_input1, df_kernel, df_kernel2, csv1_col_map, kernel_info_used, metrics_have_kernel_info
 
     try:
         # The parsers read by line number from a path, so the uploads go to files, named
@@ -871,10 +878,12 @@ def load_uploads():
             df_input1 = read_metrics(path)
     except Exception as e:
         print("Error: Could not read file as CSV.", e)
-        status_div.text = "<b style='color:red'>Error: Could not read file as CSV.</b>"
+        status_div.text = ("<b style='color:red'>Error: Could not read file as CSV.</b> "
+                           + escape(str(e)))
         metric_plot_layout.children = []
         return
     kernel_info_used = uploaded_kernel_info is not None
+    metrics_have_kernel_info = kernel_info_used
 
     csv1_col_map = build_counter_column_map(df_input1)
     df_col_map_dict[id(df_input1)] = csv1_col_map

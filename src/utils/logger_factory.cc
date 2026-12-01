@@ -15,6 +15,7 @@
 #define CXX_STD_FILESYSTEM_NAMESPACE std::filesystem
 #endif /* CXX_STD_FILESYSTEM_EXPERIMENTAL */
 
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <thread>
@@ -421,6 +422,30 @@ std::string LegacyLoggerFactory::GetMetricsFileName(const std::string& log_file,
     return result;
 }
 
+std::string LegacyLoggerFactory::GetMetricsReportFileName(uint32_t app_id, const std::string& tag) const {
+    std::string name = GetMetricsFileName(metrics_base_, app_id, tag);
+    if (!log_file_.empty()) {
+        // An explicit -o: failing to write it stays an error.
+        return name;
+    }
+    // Probe by creating the file, and remove it again if the probe made it, so that
+    // asking for the name leaves nothing behind.
+    const bool existed = std::ifstream(name).good();
+    {
+        std::ofstream probe(name, std::ios::app);
+        if (probe.is_open()) {
+            probe.close();
+            if (!existed) {
+                std::remove(name.c_str());
+            }
+            return name;
+        }
+    }
+    std::cerr << "[WARNING] Cannot create " << name << ", writing the " << tag
+              << " report to stderr. Use -o or --output-dir-path to choose a writable location." << std::endl;
+    return std::string();
+}
+
 std::string LegacyLoggerFactory::GetChromeTraceFileName() const {
     std::string filename = app_path_name_;
     if (!dir_path_.empty()) {
@@ -448,9 +473,9 @@ std::string LegacyLoggerFactory::GenerateLogFileName(LoggerType type, int32_t de
             return GetChromeTraceFileName();
         case LOGGER_TYPE_METRICS_QUERY:
         case LOGGER_TYPE_METRICS_SAMPLING:
-            return GetMetricsFileName(metrics_base_, app_id_);
+            return GetMetricsReportFileName(app_id_, "metrics");
         case LOGGER_TYPE_KERNEL_INFO:
-            return GetMetricsFileName(metrics_base_, app_id_, "kernelinfo");
+            return GetMetricsReportFileName(app_id_, "kernelinfo");
         case LOGGER_TYPE_KPROPS:
             return GetDataDirPath() + "/.kprops."  + std::to_string(device_id) + "." + std::to_string(app_id_) + ".txt";
         case LOGGER_TYPE_KTIME:
@@ -475,8 +500,8 @@ std::string LegacyLoggerFactory::GenerateLogFileName(LoggerType type, int32_t de
 RawMetricFiles LegacyLoggerFactory::SearchRawMetricFiles(uint32_t pid) const {
     RawMetricFiles result;
     result.temp_ = GetDataDirPath() + "/.metrics." + std::to_string(pid) + ".q";
-    result.metrics_ = GetMetricsFileName(metrics_base_, pid);
-    result.kernel_info_ = GetMetricsFileName(metrics_base_, pid, "kernelinfo");
+    result.metrics_ = GetMetricsReportFileName(pid, "metrics");
+    result.kernel_info_ = GetMetricsReportFileName(pid, "kernelinfo");
     return result;
 }
 #endif // _WIN32
@@ -502,10 +527,12 @@ std::vector<std::string> LegacyLoggerFactory::SearchFilesByType(LoggerType type,
             return result;
     }
     
+    // The '.' after the device id: device 1 must not match device 10's files.
+    const std::string file_prefix = prefix + std::to_string(device_id) + ".";
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            if (e.path().filename().string().find(prefix + std::to_string(device_id)) == 0) {
+            if (e.path().filename().string().find(file_prefix) == 0) {
                 result.push_back(e.path().string());
             }
         }
@@ -711,10 +738,12 @@ std::vector<std::string> ResultDirLoggerFactory::SearchFilesByType(LoggerType ty
             return result;
     }
 
+    // The '.' after the device id: device 1 must not match device 10's files.
+    const std::string file_prefix = prefix + std::to_string(device_id) + ".";
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            if (e.path().filename().string().find(prefix + std::to_string(device_id)) == 0) {
+            if (e.path().filename().string().find(file_prefix) == 0) {
                 result.push_back(e.path().string());
             }
         }

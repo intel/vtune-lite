@@ -1239,7 +1239,8 @@ typedef void (*OnZeKernelFinishCallback)(uint64_t kid, uint64_t tid, uint64_t st
 ze_result_t (*ZexKernelGetBaseAddress)(ze_kernel_handle_t hKernel, uint64_t *baseAddress) = nullptr;
 
 // The kernel or command's name, quoted (it may contain ","), with its shapes if detailed:
-// "name[SIMD16 {56; 1; 1} {64; 8; 1}]", "name[128000000]" or "name"; "" if id is unknown.
+// "name[SIMD16 {56; 1; 1} {64; 8; 1}]" ("name[{56; 1; 1} {64; 8; 1}]" if the SIMD width is
+// unknown), "name[128000000]" or "name"; "" if id is unknown.
 // If kernel_info_id is given and id is known, it receives the KernelInfoId of the full
 // (detailed) name (see ze_kernel_info_ids_), whether or not detailed is set.
 inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size,
@@ -1254,15 +1255,18 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
     if (detailed || (kernel_info_id != nullptr)) {
       std::string shapes;
       if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
+        // "[SIMD16 {..} {..}]", or "[{..} {..}]" when the SIMD width is unknown.
+        shapes = "[";
         if (it->second.simd_width_ > 0) {
-          shapes += "[SIMD";
+          shapes += "SIMD";
           if (it->second.simd_width_ == 1) {
             shapes += "_ANY";
           } else {
             shapes += std::to_string(it->second.simd_width_);
           }
+          shapes += " ";
         }
-        shapes = shapes + " {" +
+        shapes = shapes + "{" +
           std::to_string(group_count.groupCountX) + "; " +
           std::to_string(group_count.groupCountY) + "; " +
           std::to_string(group_count.groupCountZ) + "} {" +
@@ -1875,7 +1879,13 @@ class ZeCollector {
 
 #ifndef _WIN32
   // Called from the atfork child handler (see tracer.cc).
-  void MarkForkedChild() { in_forked_child_ = true; }
+  void MarkForkedChild() {
+    in_forked_child_ = true;
+    // The child's loggers are reopened on its own files, which the writers have not
+    // written to.
+    query_reporters_.clear();
+    query_report_device_ = -1;
+  }
 #endif /* _WIN32 */
 
   void DisableTracing() {
@@ -2739,7 +2749,7 @@ class ZeCollector {
       zet_metric_group_handle_t group = nullptr;
       std::vector<std::string> metric_names;
       std::string counter_header;
-      std::unique_ptr<MetricReporter> writer;
+      MetricReporter* writer = nullptr;
       for (auto it = global_kernel_profiles_.begin(); it != global_kernel_profiles_.end();) {
         if ((it->second.metrics_ == nullptr) || it->second.metrics_->empty()) {
           it = global_kernel_profiles_.erase(it);
@@ -2776,11 +2786,18 @@ class ZeCollector {
             exit(-1);
           }
           kernel_info_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KERNEL_INFO, did, true, true);
-          writer = std::make_unique<MetricReporter>(metric_logger, kernel_info_logger,
-                                                    MetricReporter::Layout::kInstances);
+          std::unique_ptr<MetricReporter>& reporter = query_reporters_[did];
+          if (reporter == nullptr) {
+            reporter = std::make_unique<MetricReporter>(metric_logger, kernel_info_logger,
+                                                        MetricReporter::Layout::kInstances);
+          }
+          writer = reporter.get();
 
-          if (logger_factory_->IsLegacy()) {
+          // Legacy: the devices share the files, so a device's rows after another
+          // device's start a section of their own.
+          if (logger_factory_->IsLegacy() && query_report_device_ != did) {
             writer->BeginDevice(did);
+            query_report_device_ = did;
           }
 
           // Keyed by GlobalInstanceId (see MetricReporter); the columns are
@@ -2803,6 +2820,11 @@ class ZeCollector {
 
         uint64_t kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
         std::string kname = GetZeKernelCommandName(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_, true, &kernel_info_id);
+        if (kname.empty()) {
+          // skip invalid kernels, as on Windows; should never get here
+          it = global_kernel_profiles_.erase(it);
+          continue;
+        }
         uint32_t num_samples = 0;
         uint32_t num_metrics = 0;
         ze_result_t status = ZE_FUNC(zetMetricGroupCalculateMultipleMetricValuesExp)(
@@ -7202,6 +7224,13 @@ typedef struct _zex_kernel_register_file_size_exp_t {
 
   zel_tracer_handle_t tracer_ = nullptr;
   bool in_forked_child_ = false;  // set by the atfork child handler
+  // The metric query report's writers, one per device, kept across DumpKernelProfiles()
+  // calls (an explicit flush, then Finalize()) so that a later call goes on with the
+  // headers and kernel info rows already written rather than writing them again.
+  // Guarded by global_kernel_profiles_mutex_.
+  std::unordered_map<int32_t, std::unique_ptr<MetricReporter>> query_reporters_;
+  // Legacy: the device whose section the shared report files end with, -1 for none.
+  int32_t query_report_device_ = -1;
 
   mutable std::shared_mutex images_mutex_;
   std::map<ze_image_handle_t, size_t> images_;

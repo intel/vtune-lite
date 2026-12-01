@@ -393,6 +393,18 @@ def is_split_profile(rows):
     return False
 
 
+def is_pre_split_profile(rows):
+    """Whether this is a report of an earlier vtune-lite: the first table after the metrics
+    banner is led by Kernel, GlobalInstanceId, the kernel name in every row."""
+    reading = False
+    for fields in rows:
+        if banner_device(fields) is not None:
+            reading = True
+        elif reading and fields:
+            return fields[0:2] == ['Kernel', SPLIT_KEY_COLUMN]
+    return False
+
+
 def split_to_frame(file_name, rows):
     """Read a split metrics report into one frame for file_to_json.
 
@@ -467,6 +479,11 @@ def file_to_json(file_name):
             lines = file.readlines()
 
         if not is_split_profile(csv.reader(lines, skipinitialspace=True)):
+            if is_pre_split_profile(csv.reader(lines, skipinitialspace=True)):
+                print(f"Error: {file_name} was written by an earlier vtune-lite, with the kernel "
+                      "names in the metrics file. Only reports split into a metrics and a kernel "
+                      "info file are read: collect the profile again with this vtune-lite.")
+                return None
             print(f"Warning: no 'Metrics ==' banner followed by a GlobalInstanceId table in {file_name}.")
             return None
         df = split_to_frame(file_name, csv.reader(lines, skipinitialspace=True))

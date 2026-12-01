@@ -259,12 +259,12 @@ class DataTest(unittest.TestCase):
             "GlobalInstanceId, KernelInfoId, QueryBeginTime, XVE_ACTIVE[%]\n"
             "1000001, 0, 5, 0\n1, 1, 6, 90\n1, 1, 7, 80\n"
         )
-        kernelinfo = 'KernelInfoId, Kernel\n0, "NoKernel"\n1, "k {2; 1; 1} {8; 1; 1}]"\n'
+        kernelinfo = 'KernelInfoId, Kernel\n0, "NoKernel"\n1, "k[{2; 1; 1} {8; 1; 1}]"\n'
         frame = self.read_frames({"metrics_0.csv": metrics, "kernelinfo_0.csv": kernelinfo}, "metrics_0.csv")
         nan = "-"  # the all-NaN row ending each instance
         self.assertEqual(list(frame.columns), ["Kernel", "GlobalInstanceId", "QueryBeginTime", "XVE_ACTIVE[%]"])
         self.assertEqual(frame["Kernel"].fillna(nan).tolist(),
-                         ["NoKernel", nan, "k {2; 1; 1} {8; 1; 1}]", "k {2; 1; 1} {8; 1; 1}]", nan])
+                         ["NoKernel", nan, "k[{2; 1; 1} {8; 1; 1}]", "k[{2; 1; 1} {8; 1; 1}]", nan])
         self.assertEqual(frame["QueryBeginTime"].dropna().tolist(), [5, 6, 7])
         self.assertEqual(frame["XVE_ACTIVE[%]"].dropna().tolist(), [0, 90, 80])
 
@@ -310,6 +310,17 @@ class DataTest(unittest.TestCase):
         self.assertEqual(app.apm.ClassifyHeaderRow("Pid,KernelId,Source,Offset\n"), "stall")
         self.assertEqual(app.apm.ClassifyHeaderRow("GlobalInstanceId, KernelInfoId, GpuTime[ns]\n"), "time")
         self.assertIsNone(app.apm.ClassifyHeaderRow("GlobalInstanceId, KernelInfoId\n"))
+
+    def test_pre_split_report_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for header in ("Kernel, GlobalInstanceId, GpuTime[ns]", "Kernel,Pid,KernelId,Source"):
+                path = Path(directory) / "old.metrics.1.csv"
+                path.write_text(f"\n=== Device #0 Metrics ===\n{header}\n\"k\", 1, 10\n")
+                self.assertIn("earlier vtune-lite", app.apm.PreSplitFormatError(path))
+                with self.assertRaisesRegex(ValueError, "earlier vtune-lite"):
+                    app.read_metrics(path)
+            path.write_text("GlobalInstanceId, KernelInfoId, GpuTime[ns]\n1, 4, 10\n")
+            self.assertIsNone(app.apm.PreSplitFormatError(path))
 
     def test_kernel_info_path(self):
         for metrics, kernelinfo in (("r/metrics/metrics_0.csv", "r/metrics/kernelinfo_0.csv"),

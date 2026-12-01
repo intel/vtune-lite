@@ -1703,9 +1703,11 @@ class ZeMetricProfiler {
 
   // The time-based half of ComputeMetricsSampled: line one device's metric samples up
   // against the intervals the kernels ran in and write the report. raw_metrics is the
-  // caller's buffer, reused across devices.
+  // caller's buffer, reused across devices. next_kernel_info_id is the report's next
+  // KernelInfoId, also shared across devices, since in a legacy report all the devices
+  // share the one kernel info file.
   void ComputeTimedMetrics(const ZeDeviceDescriptor* device, MetricReporter& writer,
-                           uint8_t* raw_metrics) {
+                           uint8_t* raw_metrics, uint64_t& next_kernel_info_id) {
     std::vector<ZeKernelInfo> kinfo;
     uint64_t max_global_instance_id = 0;
     double device_ns_per_cycle = (static_cast<double>(NSEC_IN_SEC) / static_cast<double>(device->device_timer_frequency_));
@@ -1718,7 +1720,6 @@ class ZeMetricProfiler {
     // to different kernels. A file is one process, so (file, id) is one kernel; the
     // report renumbers them so that its ids are unique in it. KERNEL_INFO_ID_NO_KERNEL
     // stays, it is the idle samples' (see the dummy kernels below).
-    uint64_t next_kernel_info_id = KERNEL_INFO_ID_NO_KERNEL + 1;
     for (const auto& ktime_path: ktime_file_paths) {
       std::ifstream kf = std::ifstream(ktime_path);
       if (!kf.is_open()) {
@@ -1943,6 +1944,8 @@ class ZeMetricProfiler {
     std::cerr << "[INFO] Post-processing metric data is in progress. "
               << "This may take a while, please do not interrupt." << std::endl;
 
+    // The -k report's KernelInfoIds, unique across its devices (see ComputeTimedMetrics()).
+    uint64_t next_kernel_info_id = KERNEL_INFO_ID_NO_KERNEL + 1;
     for (auto [handle, device] : device_descriptors_) {
       if (device->parent_device_ != nullptr) {
         // subdevice
@@ -1962,7 +1965,7 @@ class ZeMetricProfiler {
         }
       }
       else {
-        ComputeTimedMetrics(device, writer, raw_metrics);
+        ComputeTimedMetrics(device, writer, raw_metrics, next_kernel_info_id);
       }
       writer.Flush();
     }

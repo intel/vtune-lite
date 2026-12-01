@@ -173,7 +173,7 @@ class MetricsInfo:
                 # One device per file, named by the file; its table runs to the end.
                 header_line, kind = ScanFirstHeader(metrics_file)
                 if kind is None:
-                    print(f"Warning: No metrics table found in {metrics_file}")
+                    print(PreSplitFormatError(metrics_file) or f"Warning: No metrics table found in {metrics_file}")
                     continue
                 self.devices[device_id] = DeviceInfo(device_id=device_id,
                                                      metrics_file=metrics_file,
@@ -190,6 +190,10 @@ class MetricsInfo:
                                                  header_line=header_line,
                                                  last_line=last_line,
                                                  kind=kind)
+        if not self.devices:
+            message = PreSplitFormatError(self.input_path)
+            if message is not None:
+                print(f"Error: {message}", file = sys.stderr)
 
     def _validate_input(self):
         if isinstance(self.input_path, str):
@@ -328,6 +332,28 @@ def SplitHeaderKind(fields):
             and (fields[0 : len(TIMED_KEY_COLUMNS)] == TIMED_KEY_COLUMNS)):
         return "time"
 
+    return None
+
+# The key columns of the one-file report earlier vtune-lite versions wrote, the kernel
+# name in every metrics section; this version does not read it (PreSplitFormatError).
+PRE_SPLIT_KEY_COLUMNS = (["Kernel", "Pid", "KernelId"], ["Kernel", "GlobalInstanceId"])
+
+def PreSplitFormatError(inputfile):
+    """A message saying why inputfile cannot be read if it is a report of an earlier
+    vtune-lite, which had no separate kernel info file, else None."""
+    try:
+        with open(inputfile, "r", newline = "") as f:
+            for fields in csv.reader(f, skipinitialspace = True):
+                fields = NormalizeFields(fields)
+                if (SplitHeaderKind(fields) is not None):
+                    return None
+                if any(fields[0 : len(key)] == key for key in PRE_SPLIT_KEY_COLUMNS):
+                    return (f"{inputfile} was written by an earlier vtune-lite, in the format with "
+                            "the kernel names in the metrics file. This version reads only "
+                            "reports split into a metrics and a kernel info file: collect "
+                            "the profile again with this vtune-lite.")
+    except (OSError, UnicodeDecodeError, csv.Error):
+        pass
     return None
 
 def KernelInfoPath(metrics_path):

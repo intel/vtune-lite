@@ -116,6 +116,13 @@ def run_and_signal(command, signal_name, signal_after):
         err.seek(0)
         return subprocess.CompletedProcess(command, proc.returncode, out.read(), err.read()), error
 
+def kernel_info_path(metrics_path):
+    """The kernelinfo file beside a metrics file: the last "metrics" in its name becomes
+    "kernelinfo", as in perfmetrics.KernelInfoPath(), since the app name or -o stem may
+    contain "metrics" too."""
+    head, sep, tail = metrics_path.name.rpartition("metrics")
+    return metrics_path.with_name(head + "kernelinfo" + tail) if sep else metrics_path
+
 def contains_non_whitespace(path):
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return any(not ch.isspace() for ch in f.read())
@@ -408,7 +415,7 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
                 # Each metrics file's kernel names are in a kernelinfo file beside it.
                 for metrics_file in output_files:
                     path = result_dir / metrics_file
-                    kernel_info = path.with_name(path.name.replace("metrics", "kernelinfo", 1))
+                    kernel_info = kernel_info_path(path)
                     if path.stat().st_size > 0 and not kernel_info.is_file():
                         print(f"[ERROR] {kernel_info.name} not found beside {metrics_file}.", file = sys.stderr)
                         output_files = []
@@ -517,7 +524,7 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
                 root_dir = result_dir if is_result_dir else output_dir
                 path = Path(root_dir) / output_file
                 # The kernel names are in the kernelinfo file beside it.
-                if not path.with_name(path.name.replace("metrics", "kernelinfo", 1)).is_file():
+                if not kernel_info_path(path).is_file():
                     print(f"[ERROR] No kernelinfo file beside metric file '{output_file}'.")
                     return 1
                 with open(path, 'r') as outfile:

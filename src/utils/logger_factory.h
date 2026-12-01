@@ -241,6 +241,11 @@ public:
 
     std::string GetLogFileName(const std::string& logfile, uint32_t pid = (std::numeric_limits<uint32_t>::max)()) const;
     std::string GetMetricsFileName(const std::string& log_file, uint32_t app_id, const std::string& tag = "metrics") const;
+    // The metric report file (tag "metrics" or "kernelinfo") of process app_id. When
+    // there is no -o and the default file cannot be created (e.g. a read-only working
+    // directory), warns and returns "" so the report goes to stderr instead of the
+    // logger exiting, as it did before reports always went to files.
+    std::string GetMetricsReportFileName(uint32_t app_id, const std::string& tag) const;
 
     std::string GetChromeTraceFileName() const;
     std::shared_ptr<UniLogger> GetDeviceLogger(LoggerType type, int32_t device_id, bool lazy_flush = false, bool lock_free = false, bool binary = false) const override;

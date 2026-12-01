@@ -111,11 +111,17 @@ other users. Its inputs are:
    `resume_epoch_` is atomic. Unknown state values are ignored.
 8. **Intermediate files.** Written and read by the same user in the private
    data directory, so they are trusted input; the readers are robust rather
-   than strict. The `.kprops`/`.ktime` readers check the record shape (four
-   lines, field count) and drop incomplete records, but parse numbers with
-   `strtoull`/`strtol` without end-pointer checks, so a malformed number
-   yields 0 or an accepted prefix. The KMD trace and JSON readers validate
-   their fields. Covered by `fuzz_kernel_props`, `fuzz_kmd_trace`,
+   than strict. The `.kprops`/`.ktime` readers check the record shape (a
+   `.kprops` record is four lines: name, base address, kernel id, module id;
+   a `.ktime` record is six: sub-device, global instance id, kernel info id,
+   metric start, metric end, then the kernel name) and drop incomplete
+   records, but parse numbers with `strtoull`/`strtol` without end-pointer
+   checks, so a malformed number yields 0 or an accepted prefix. A `.q`
+   record (Windows metric query) is the device id, the kernel name size and
+   name, the instance id, the kernel info id, then the metric data size and
+   data; the reader bounds the name and data sizes and stops at a truncated
+   record. The KMD trace and JSON readers validate their fields. Covered by
+   `fuzz_kernel_props`, `fuzz_metric_query`, `fuzz_kmd_trace`,
    `fuzz_trace_json` (crash/hang coverage, not value validation).
 9. **Analysis scripts.** Operate on the tool's own output. CSV is read with
    the standard library parser; JSON is loaded with the standard library

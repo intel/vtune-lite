@@ -19,6 +19,7 @@ class TimeseriesTest(unittest.TestCase):
         app.uploaded_metrics = None
         app.uploaded_kernel_info = None
         app.kernel_info_used = False
+        app.metrics_have_kernel_info = False
         app.df_input1 = pd.DataFrame({
             "Kernel": ["first"] * 3 + ["second"] * 3,
             "GlobalInstanceId": [4] * 3 + [9] * 3,
@@ -114,6 +115,21 @@ class TimeseriesTest(unittest.TestCase):
         app.counter_multi_choice.value = []
         app.upload_csv_input1("value", "", metrics)
         self.check_uploaded("unknown")
+
+    def test_next_report_kernel_info_waits_for_its_metrics(self):
+        metrics, kernel_info = self.upload_texts()
+        other_info = base64.b64encode(
+            'KernelInfoId, Kernel\n0, "other"\n1, "second"\n'.encode()).decode()
+        app.upload_kernel_info_input("value", "", kernel_info)
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("first")
+        # The next report's kernel info first: the report on screen keeps its names...
+        app.counter_multi_choice.value = []
+        app.upload_kernel_info_input("value", "", other_info)
+        self.assertEqual(set(app.df_input1["Kernel"]), {"first", "second"})
+        # ...and the next report's metrics take it.
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("other")
 
     def test_bad_upload_is_reported(self):
         app.upload_csv_input1("value", "", "not base64!")
