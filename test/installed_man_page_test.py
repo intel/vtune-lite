@@ -248,7 +248,9 @@ def check_tool_pages(install_dir, version):
             documented = {"--" + d.replace("\\-", "-") for d in documented}
             missing = sorted(tool_help_options(exe) - documented)
             require(not missing, f"{page}: option(s) of '{tool} --help' not documented: {', '.join(missing)}")
-        see_also = text[text.index(".SH SEE ALSO"):] if ".SH SEE ALSO" in text else text[text.index('.SH "SEE ALSO"'):]
+        see_also_heading = re.search(r'^\.SH "?SEE ALSO"?', text, re.MULTILINE)
+        require(see_also_heading, f"{page}: no .SH SEE ALSO section")
+        see_also = text[see_also_heading.start():]
         others = [t for t in TOOL_PAGES if t != tool] + ["vtune-lite"]
         for other in others:
             require(re.search(rf"\.BR? {re.escape(other)} \(1\)", see_also), f"{page}: SEE ALSO does not link {other}(1)")
