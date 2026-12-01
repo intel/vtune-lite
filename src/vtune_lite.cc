@@ -433,7 +433,7 @@ inline constexpr CliOption kCliOptions[] = {
         "Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs",
         OnStallSampling)
       .Conflicts("--metric-query,--metric-sampling"),
-  Opt::Bool("--skip-def-info", nullptr, "metrics",
+  Opt::Bool("--skip-def-analysis", nullptr, "metrics",
        "Skip the dependency analysis behind the stall report's Dependency column, which can take long for large kernels. Needs --stall-sampling",
        "VTUNE_LITE_SkipDefInfo")
       .Requires("--stall-sampling"),
@@ -683,7 +683,7 @@ static int FinalizeParse(ArgParseState& st) {
 
   // The Dependency column exists only in the stall report.
   if (utils::GetEnv("VTUNE_LITE_SkipDefInfo") == "1" && !stall_report) {
-    std::cerr << "[ERROR] --skip-def-info is valid only with --stall-sampling" << std::endl;
+    std::cerr << "[ERROR] --skip-def-analysis is valid only with --stall-sampling" << std::endl;
     return kParseErrorReported;
   }
 
