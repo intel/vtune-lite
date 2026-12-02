@@ -141,7 +141,7 @@ inline bool FindKernelBinary(const std::vector<uint8_t>& binary, KernelProps& pr
 
 // Resolves source locations (4), disassembles (3) and parses defs (6); needs the ISA (5).
 // If IGA refuses, the kernel is marked (7) so it is not retried; locations are kept.
-// Without with_defs (--skip-def-info) IGA's dependency analysis, which takes long for
+// Without with_defs (--skip-def-analysis) IGA's dependency analysis, which takes long for
 // large kernels, is skipped: the listing has no defs and the Dependency column is NA.
 inline void DisassembleKernel(const std::vector<uint8_t>& binary, uint32_t pid,
                               KernelProps& props, bool with_defs = true) {
@@ -241,7 +241,7 @@ inline bool WriteOutKernelAssembly(const LoggerFactory* logger_factory,
   if (defs.Empty()) {
     file << "// None\n";
   } else if (!defs.with_defs_) {
-    file << "// Not computed: disabled with --skip-def-info\n";
+    file << "// Not computed: disabled with --skip-def-analysis\n";
   } else {
     for (const UsedBy& instruction : defs.instructions_) {
       file << "// " << std::hex << instruction.offset_ << std::dec << " #" << instruction.id_;
