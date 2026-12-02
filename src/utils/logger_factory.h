@@ -176,6 +176,19 @@ public:
     // that way, which no file this searches for can.
     static uint32_t GetFileNamePid(const std::string& path);
 
+    // Returns the device id from a per-device file name, the number just before the pid:
+    //   .kprops.0.12345.txt (legacy) or kprops_0.12345.txt (--result-dir)  ->  0
+    //
+    // Used after SearchFilesByType(type, kAnyDevice), which returns the files of all
+    // devices, to tell which device each file belongs to. Returns false and leaves
+    // device_id unchanged if the name does not have this form.
+    static bool GetFileNameDeviceId(const std::string& path, int32_t& device_id);
+
+    // Pass as device_id to SearchFilesByType() to get the files of all devices.
+    // Not -1, because -1 is a real device id: GetLogger() uses it for a file that
+    // belongs to no particular device.
+    static constexpr int32_t kAnyDevice = (std::numeric_limits<int32_t>::min)();
+
     std::shared_ptr<UniLogger> GetLogger(LoggerType type, bool lazy_flush = false, bool lock_free = false, bool binary = false) const {
         int32_t device_id = -1;
         return GetDeviceLogger(type, device_id, lazy_flush, lock_free, binary);

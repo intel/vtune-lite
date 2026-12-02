@@ -167,6 +167,11 @@ static CollectorOptions ReadArgs() {
     }
   }
 
+  value = utils::GetEnv("VTUNE_LITE_CaptureAssembly");
+  if (value == "1") {
+    options.capture_assembly = 1;
+  }
+
   value = utils::GetEnv("VTUNE_LITE_ChromeMpiLogging");
   if (!value.empty()) {
     options.chrome_mpi_logging = 1;

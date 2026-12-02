@@ -197,6 +197,42 @@ uint32_t LoggerFactory::GetFileNamePid(const std::string& path) {
     return static_cast<uint32_t>(std::strtoul(path.substr(begin, end - begin).c_str(), nullptr, 10));
 }
 
+// See the declaration: the field before the one GetFileNamePid() reads.
+bool LoggerFactory::GetFileNameDeviceId(const std::string& path, int32_t& device_id) {
+    if (GetFileNamePid(path) == 0) {
+        return false;
+    }
+
+    // Everything before ".<pid>.txt", then the field after the type's '.' or '_'.
+    const std::string name = CXX_STD_FILESYSTEM_NAMESPACE::path(path).filename().string();
+    const size_t end = name.rfind('.', name.size() - sizeof(".txt"));
+    if (end == std::string::npos || end == 0) {
+        return false;
+    }
+    const size_t separator = name.find_last_of("._", end - 1);
+    if (separator == std::string::npos) {
+        return false;
+    }
+    const size_t begin = separator + 1;
+
+    // An optional minus sign, then digits only, as GetFileNamePid() requires of the pid.
+    size_t i = begin;
+    if (i < end && name[i] == '-') {
+        ++i;
+    }
+    if (i == end) {
+        return false;
+    }
+    for (; i < end; ++i) {
+        if (name[i] < '0' || name[i] > '9') {
+            return false;
+        }
+    }
+
+    device_id = static_cast<int32_t>(std::strtol(name.substr(begin, end - begin).c_str(), nullptr, 10));
+    return true;
+}
+
 // LoggerFactory singleton implementation
 LoggerFactory* LoggerFactory::Create(uint32_t app_id) {
     static std::unique_ptr<LoggerFactory> instance;
@@ -527,12 +563,15 @@ std::vector<std::string> LegacyLoggerFactory::SearchFilesByType(LoggerType type,
             return result;
     }
     
-    // The '.' after the device id: device 1 must not match device 10's files.
-    const std::string file_prefix = prefix + std::to_string(device_id) + ".";
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            if (e.path().filename().string().find(file_prefix) == 0) {
+            const std::string name = e.path().filename().string();
+            // The device id compared whole: a prefix match would give device 1 the files
+            // of devices 10-19 too.
+            int32_t file_device_id = 0;
+            if (name.find(prefix) == 0 && GetFileNameDeviceId(name, file_device_id) &&
+                (device_id == kAnyDevice || file_device_id == device_id)) {
                 result.push_back(e.path().string());
             }
         }
@@ -738,12 +777,15 @@ std::vector<std::string> ResultDirLoggerFactory::SearchFilesByType(LoggerType ty
             return result;
     }
 
-    // The '.' after the device id: device 1 must not match device 10's files.
-    const std::string file_prefix = prefix + std::to_string(device_id) + ".";
     std::string data_dir_path = GetDataDirPath(false);
     if (!data_dir_path.empty() && CXX_STD_FILESYSTEM_NAMESPACE::exists(data_dir_path) && CXX_STD_FILESYSTEM_NAMESPACE::is_directory(data_dir_path)) {
         for (const auto& e : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir_path))) {
-            if (e.path().filename().string().find(file_prefix) == 0) {
+            const std::string name = e.path().filename().string();
+            // The device id compared whole: a prefix match would give device 1 the files
+            // of devices 10-19 too.
+            int32_t file_device_id = 0;
+            if (name.find(prefix) == 0 && GetFileNameDeviceId(name, file_device_id) &&
+                (device_id == kAnyDevice || file_device_id == device_id)) {
                 result.push_back(e.path().string());
             }
         }
@@ -786,13 +828,15 @@ void LoggerFactory::ReopenAfterFork() {
     for (const auto& entry : loggers_) {
         const LoggerType type = std::get<0>(entry.first);
         switch (type) {
+            // Left to the parent, which finalizes them (see CloseTraceLoggers()).
+            // .kprops and .ktime are not among them: they are per process, read with
+            // the module binaries the child names by its own pid, so the child must
+            // not write into the parent's, where the two streams would also splice.
             case LOGGER_TYPE_METRICS_SAMPLING:
             case LOGGER_TYPE_METRICS_SAMPLING_TEMP:
             case LOGGER_TYPE_METRICS_QUERY:
             case LOGGER_TYPE_METRICS_QUERY_TEMP:
             case LOGGER_TYPE_KERNEL_INFO:
-            case LOGGER_TYPE_KPROPS:
-            case LOGGER_TYPE_KTIME:
                 continue;
             default:
                 if (entry.second) {

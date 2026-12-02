@@ -24,6 +24,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 
 #if !defined(_WIN32) && (defined(__gnu_linux__) || defined(__unix__))
 #include <dlfcn.h>
@@ -2109,6 +2110,20 @@ class ZeCollector {
         include_kernels_(include_kernels),
         exclude_kernels_(exclude_kernels) {
     data_dir_name_ = data_dir_name;
+    // --capture-assembly writes into vtune-lite's data directory, which this process may
+    // not see (an MPI rank on another node, a private /tmp). Capture nothing then: opening
+    // the first .kprops file there would exit the application (UniLogger). Stall sampling
+    // has always needed the directory, so it is left alone.
+    if (options_.capture_assembly && !options_.stall_sampling) {
+      struct stat dir_stat;
+      if (data_dir_name_.empty() || stat(data_dir_name_.c_str(), &dir_stat) != 0 ||
+          !(dir_stat.st_mode & S_IFDIR)) {
+        std::cerr << "[WARNING] Data directory " << data_dir_name_
+                  << " is not accessible from process " << utils::GetPid()
+                  << ", its kernel assembly will not be captured" << std::endl;
+        options_.capture_assembly = 0;
+      }
+    }
     // Create loggers using the factory
     if (options_.call_logging) {
       logger_ = logger_factory_->GetLogger(LOGGER_TYPE_TRACE_CALL_LOGGING);
@@ -2759,6 +2774,10 @@ class ZeCollector {
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
     std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
+    // A --result-dir run has a metrics and a kernel info file per device, a legacy run one
+    // pair for all of them. Keyed by metrics file name; announced only if written to, since
+    // an empty file is removed on close.
+    std::map<std::string, std::pair<std::shared_ptr<UniLogger>, std::shared_ptr<UniLogger>>> report_files;
 
     std::cerr << "[INFO] Post-processing metric data is in progress. "
               << "This may take a while, please do not interrupt." << std::endl;
@@ -2808,6 +2827,8 @@ class ZeCollector {
             exit(-1);
           }
           kernel_info_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KERNEL_INFO, did, true, true);
+          report_files.emplace(metric_logger->GetLogFileName(),
+                               std::make_pair(metric_logger, kernel_info_logger));
           std::unique_ptr<MetricReporter>& reporter = query_reporters_[did];
           if (reporter == nullptr) {
             reporter = std::make_unique<MetricReporter>(metric_logger, kernel_info_logger,
@@ -2899,9 +2920,8 @@ class ZeCollector {
     }
     std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
 
-    // In legacy mode all devices share the one metrics and the one kernel info file.
-    if (logger_factory_->IsLegacy()) {
-      PrintReportFiles("Kernel", metric_logger, kernel_info_logger);
+    for (const auto& [file, loggers] : report_files) {
+      PrintReportFiles("Kernel", loggers.first, loggers.second);
     }
 #endif /* _WIN32 */
   }
@@ -6679,12 +6699,12 @@ class ZeCollector {
       // Every module gets an id, stall sampling or not; the binary below is named by it.
       m.id_ = UniModuleId::GetModuleId();
 
-      // For stall sampling, write out the module's native binary now, for disassembly after
-      // the run; the module handle is gone by then. It is written rather than kept, so no
-      // binary stays resident, and not decoded, since only the reader knows which kernels
-      // were sampled. No lock is held across the I/O.
+      // For stall sampling and --capture-assembly, write out the module's native binary now:
+      // its handle is gone when vtune-lite disassembles the kernels after the run. It is
+      // written rather than kept, so no binary stays resident, and not decoded, since only
+      // the reader knows which kernels it needs. No lock is held across the I/O.
       bool shared_functions = false;
-      if (collector->options_.stall_sampling) {
+      if (collector->options_.stall_sampling || collector->options_.capture_assembly) {
         size_t binary_size = 0;
         if ((ZE_FUNC(zeModuleGetNativeBinary)(mod, &binary_size, nullptr) == ZE_RESULT_SUCCESS) &&
             (binary_size > 0)) {
@@ -6692,10 +6712,12 @@ class ZeCollector {
           if (ZE_FUNC(zeModuleGetNativeBinary)(mod, &binary_size, native_binary.data()) ==
               ZE_RESULT_SUCCESS) {
             // Reads only the section headers of the binary already in hand. Without a
-            // binary there is nothing to attribute shared-function samples to anyway.
-            shared_functions = HasSharedFunctions(native_binary.data(), native_binary.size());
+            // binary there is nothing to attribute shared-function samples to anyway, and
+            // only stall sampling attributes samples to them.
+            shared_functions = collector->options_.stall_sampling &&
+                               HasSharedFunctions(native_binary.data(), native_binary.size());
             // A failed write is not recorded: the reader finds no binary, and the
-            // module's kernels match no sample.
+            // module's kernels are not disassembled.
             WriteOutModuleNativeBinary(collector->logger_factory_, collector->data_dir_name_,
                                        m.id_, native_binary.data(), native_binary.size());
           } else {
@@ -6920,13 +6942,11 @@ typedef struct _zex_kernel_register_file_size_exp_t {
         }
       }
 
-      // For stall sampling, write the kernel's record now: it is final here, so repeated
-      // flushes need no special handling. The reader derives the rest from the module
-      // binary (ZeMetricProfiler::ReadModuleAndKernelProps). Kernels skipped by
-      // --include-kernels/--exclude-kernels get no record, so their samples are attributed
-      // to no known kernel. A kernel created repeatedly writes identical records, which
-      // the reader merges.
-      if (collector->options_.stall_sampling && base_addr != 0 && !desc.skip_) {
+      // For stall sampling and --capture-assembly, write the kernel's record; vtune-lite reads
+      // it after the run with the module binary. Kernels skipped by --include-kernels/
+      // --exclude-kernels get no record. Without stall sampling base_addr is 0.
+      if (!desc.skip_ && ((collector->options_.stall_sampling && base_addr != 0) ||
+                          collector->options_.capture_assembly)) {
         // Not lock-free: concurrent zeKernelCreate calls would splice records. Lazy flush:
         // an abnormal exit loses at most a partial last record, which the reader drops.
         std::shared_ptr<UniLogger> kprops_logger =
@@ -6938,8 +6958,12 @@ typedef struct _zex_kernel_register_file_size_exp_t {
                              std::to_string(desc.kernel_id_) + "\n" + std::to_string(module) + "\n");
           kprops_logger->Flush();
         } else {
-          std::cerr << "[ERROR] Failed to create kernel properties data file, samples of kernel "
-                    << desc.name_ << " will not be attributed" << std::endl;
+          std::cerr << "[ERROR] Failed to create kernel properties data file, kernel "
+                    << desc.name_
+                    << (collector->options_.stall_sampling
+                            ? ": its stall samples will not be attributed"
+                            : " will not be disassembled")
+                    << std::endl;
         }
       }
 

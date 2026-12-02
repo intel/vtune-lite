@@ -29,6 +29,7 @@ struct CollectorOptions {
   unsigned int metric_query : 1;
   unsigned int metric_stream : 1;
   unsigned int stall_sampling : 1;
+  unsigned int capture_assembly : 1;
   unsigned int opencl : 1;
   unsigned int start_paused : 1;
   // Chrome logging flags

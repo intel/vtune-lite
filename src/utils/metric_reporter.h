@@ -41,7 +41,7 @@ inline std::string QuoteField(const std::string& value) {
   return cell;
 }
 
-// Names the files of a legacy report on stderr; what is "Kernel" or "Device". A file
+// Names the files of a report on stderr; what is "Kernel" or "Device". A file
 // nothing was written to is removed when its logger closes (UniLogger::Close()), so only
 // one with data is named.
 inline void PrintReportFiles(const char* what, const std::shared_ptr<UniLogger>& metrics,

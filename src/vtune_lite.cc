@@ -51,6 +51,7 @@
 #include <csignal>
 #include <stdlib.h>
 #include "ze_metrics.h"
+#include "kernel_asm_writer.h"
 #include "utils/utils.h"
 #include "cli_options.h"
 #include "metric_config_validator.h"
@@ -433,6 +434,10 @@ inline constexpr CliOption kCliOptions[] = {
         "Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs",
         OnStallSampling)
       .Conflicts("--metric-query,--metric-sampling"),
+  Opt::Bool("--capture-assembly", nullptr, "metrics",
+       "Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling",
+       "VTUNE_LITE_CaptureAssembly")
+      .Requires("--metric-query,--metric-sampling,--stall-sampling"),
   Opt::Bool("--capture-source", nullptr, "metrics",
        "Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling",
        "VTUNE_LITE_CaptureSource")
@@ -606,6 +611,12 @@ int ParseArgs(int argc, char* argv[]) {
   return FinalizeParse(st);
 }
 
+// True when stall sampling is on: by --stall-sampling, or by -k with the EuStallSampling group.
+static bool IsStallSampling() {
+  return utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1" &&
+         utils::GetEnv("VTUNE_LITE_MetricGroup") == "EuStallSampling";
+}
+
 // True when a metric run should behave as if -d were given, either to turn on
 // the kernel tracing that metric attribution needs, or to get the device-timing
 // report a stall capture into a result directory wants.
@@ -672,11 +683,17 @@ static int FinalizeParse(ArgParseState& st) {
     utils::SetEnv("VTUNE_LITE_KernelMetrics", "1");
   }
 
+  // --capture-assembly needs -q/-k (or --stall-sampling, which already writes the sampled kernels'
+  // assembly). Checked before MPI rank gating, so all ranks agree; it is resolved further below.
+  if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1" && !st.stall_sampling_ &&
+      utils::GetEnv("VTUNE_LITE_MetricQuery") != "1" && !st.metric_sampling_) {
+    std::cerr << "[ERROR] Option --capture-assembly requires --metric-query (-q) or --metric-sampling (-k)" << std::endl;
+    return kParseErrorReported;
+  }
+
   // The sources are copied from the line tables of the sampled kernels while the stall
   // report is written (SourceCapture), so there is nothing to copy without stall sampling.
-  if (utils::GetEnv("VTUNE_LITE_CaptureSource") == "1" &&
-      (utils::GetEnv("VTUNE_LITE_KernelMetrics") != "1" ||
-       utils::GetEnv("VTUNE_LITE_MetricGroup") != "EuStallSampling")) {
+  if (utils::GetEnv("VTUNE_LITE_CaptureSource") == "1" && !IsStallSampling()) {
     std::cerr << "[ERROR] --capture-source requires --stall-sampling" << std::endl;
     return kParseErrorReported;
   }
@@ -747,6 +764,15 @@ static int FinalizeParse(ArgParseState& st) {
       std::cerr << "[ERROR] Hardware performance metric query mode cannot be used together with time-based mode" << std::endl;
       return -1;
     }
+  }
+
+  // Resolve --capture-assembly now that the metric flags are final. It is a no-op with stall
+  // sampling (--stall-sampling or -k -g EuStallSampling), whose report already writes the sampled
+  // kernels' assembly, and off when -k was turned off on this MPI rank or for lack of devices to sample.
+  if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1" &&
+      (IsStallSampling() ||
+       (utils::GetEnv("VTUNE_LITE_MetricQuery") != "1" && utils::GetEnv("VTUNE_LITE_KernelMetrics") != "1"))) {
+    utils::SetEnv("VTUNE_LITE_CaptureAssembly", "");
   }
 
   if ((utils::GetEnv("VTUNE_LITE_MetricQuery") == "1") || (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1")) {
@@ -864,6 +890,26 @@ void DisableProfiling() {
 }
 
 #ifndef _WIN32
+// The forked process whose exit status vtune-lite exits with, or 0 for none; and that
+// status once it is reaped, as a shell reports it (128 + signal for a signal).
+static pid_t reported_child = 0;
+static int reported_exit_code = 0;
+
+// waitpid(-1, ..., options), noting reported_child's exit status if it is the one reaped.
+// Returns what waitpid() returns.
+static pid_t ReapChild(int options) {
+  int status = 0;
+  const pid_t pid = waitpid(-1, &status, options);
+  if (pid > 0 && pid == reported_child) {
+    if (WIFEXITED(status)) {
+      reported_exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+      reported_exit_code = 128 + WTERMSIG(status);
+    }
+  }
+  return pid;
+}
+
 static void TerminateProcess(pid_t pid) {
   if (pid <= 0) {
     return;
@@ -1559,6 +1605,9 @@ int main(int argc, char *argv[]) {
   // --stop (named session) or from within the application (nameless session).
   const bool stoppable_session = named_session || app_can_stop_collection;
 
+  // Whether the children report flushing their profile data on a stop (see
+  // CreateMetricFlushControl()), so that the parent can wait for it.
+  bool flush_handshake = false;
   if (named_session) {
     UniController::CreateTemporalControl(utils::GetEnv("VTUNE_LITE_Session").c_str());
     if (!utils::GetEnv("VTUNE_LITE_StartPaused").empty()) {
@@ -1570,12 +1619,14 @@ int main(int argc, char *argv[]) {
     if (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1" || utils::GetEnv("VTUNE_LITE_ChromeKmdLogging") == "1") {
 #endif /* _WIN32 */
       UniController::CreateMetricFlushControl();
+      flush_handshake = true;
     }
   } else if (app_can_stop_collection) {
     // Nameless start-paused session: enable the flush handshake so the
     // parent can wait for the child to flush metric data on an in-application
     // __itt_detach()/VTUNE_LITE_ENABLE_COLLECTION=-1 stop, just like a named session.
     UniController::CreateMetricFlushControl();
+    flush_handshake = true;
   }
 
   std::string preload = utils::GetEnv("LD_PRELOAD");
@@ -1646,7 +1697,10 @@ int main(int argc, char *argv[]) {
   utils::SetEnv("LD_PRELOAD", preload.c_str());
 
 
-  if (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1" || !utils::GetEnv("VTUNE_LITE_ChromeKmdLogging").empty()) {
+  // With --capture-assembly, -q forks too: the kernels are disassembled here after the run,
+  // since the collector carries no IGA.
+  if (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1" || !utils::GetEnv("VTUNE_LITE_ChromeKmdLogging").empty() ||
+      utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1") {
 
     // static: data_dir points into it, and TearDown() runs after this block.
     static char pattern[] = "/tmp/tmpdir.XXXXXX";
@@ -1721,6 +1775,10 @@ int main(int argc, char *argv[]) {
 
       if (!utils::GetEnv("VTUNE_LITE_ChromeKmdLogging").empty()) {
         bpftrace_pid = child;
+      } else if (utils::GetEnv("VTUNE_LITE_KernelMetrics") != "1") {
+        // Forked only for --capture-assembly: the child is the application, which -q
+        // would otherwise exec, so its exit status stays vtune-lite's.
+        reported_child = child;
       }
       if (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1") {
         // Child threads ignore SIGINT/SIGTERM: the sampling threads started
@@ -1755,7 +1813,7 @@ int main(int argc, char *argv[]) {
         // in-application __itt_detach()/VTUNE_LITE_ENABLE_COLLECTION=-1 (nameless session)
         while (true) {
           // Check if child(ren) have exited
-          if (waitpid(-1, nullptr, WNOHANG) < 0) {
+          if (ReapChild(WNOHANG) < 0) {
             // No more children (ECHILD) or error
             break;
           }
@@ -1767,11 +1825,19 @@ int main(int argc, char *argv[]) {
           // Sleep briefly before polling again
           usleep(100 * 1000);  // 100ms
         }
-        if (session_stopped) {
+        if (session_stopped && !flush_handshake) {
+          // Nothing to wait for: without the handshake the only collection is -q's
+          // --capture-assembly data, each .kprops record flushed as it is written and
+          // each module binary at module creation. Kernels created from here on are
+          // not captured.
+          if (ReapChild(WNOHANG) < 0) {
+            session_stopped = false;
+          }
+        } else if (session_stopped) {
           // Give child processes some time to flush profile data
           usleep(1000 * 1000);  // 1000ms
           // Just like a namesless session if all child processes exited
-          if (waitpid(-1, nullptr, WNOHANG) < 0) {
+          if (ReapChild(WNOHANG) < 0) {
              session_stopped = false;
           }
           else {
@@ -1785,7 +1851,7 @@ int main(int argc, char *argv[]) {
             bool data_ready = false;
             int elapsed_ms = 0;
             for (int i = 0; i < max_iters; ++i) {
-              if (waitpid(-1, nullptr, WNOHANG) < 0) {
+              if (ReapChild(WNOHANG) < 0) {
                 // Just like a namesless session if all child processes exited
                 session_stopped = false;
                 data_ready = true;
@@ -1821,12 +1887,16 @@ int main(int argc, char *argv[]) {
       } else {
         // Collection cannot be stopped before the app exits: just wait for
         // all children to exit
-        while (wait(nullptr) > 0);
+        while (ReapChild(0) > 0);
       }
 
       DisableProfiling();
       if (bpftrace_pid) {
         DumpKmdTraceData(oskmd_data_file_name);
+      }
+      if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1") {
+        // Keyed to the child, as its other output (LoggerFactory::Create is a singleton).
+        DumpKernelAssembly(LoggerFactory::Create(child), data_dir);
       }
 
       if (session_stopped) {
@@ -1839,7 +1909,7 @@ int main(int argc, char *argv[]) {
         // already terminated the bpftrace process above, and because the
         // application runs as bpftrace's -c grandchild it exits along with it.
         // In that case there is nothing left to wait for here.
-        while (wait(nullptr) > 0);
+        while (ReapChild(0) > 0);
       }
     } else {
       std::cerr << "[ERROR] Failed to create child process" << std::endl;
@@ -2021,7 +2091,10 @@ int main(int argc, char *argv[]) {
         DisableProfiling();
         if (metrics_query_enabled) {
           // compute metrics
-	  ZeMetricProfiler::ComputeMetricsQueried(app_pid);
+          ZeMetricProfiler::ComputeMetricsQueried(app_pid);
+        }
+        if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1") {
+          DumpKernelAssembly(LoggerFactory::Create(app_pid), data_dir);
         }
         if (session_stopped) {
           // wait for the application to complete
@@ -2059,6 +2132,12 @@ int main(int argc, char *argv[]) {
 
   TearDown();
 
+#ifdef _WIN32
   return 0;
+#else /* _WIN32 */
+  // The application's exit status where vtune-lite forked it in place of an exec (see
+  // reported_child); 0 otherwise.
+  return reported_exit_code;
+#endif /* _WIN32 */
 }
 #endif /* VTUNE_LITE_FUZZ */
