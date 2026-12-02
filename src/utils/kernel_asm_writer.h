@@ -151,9 +151,11 @@ inline void DisassembleKernel(const std::vector<uint8_t>& binary, uint32_t pid,
     std::get<4>(props).clear();
   }
 
-  // With defs, each instruction names the instructions producing its inputs; see
-  // DisassembleKernelInstructions() for costs.
-  if (DisassembleKernelInstructions(std::get<5>(props), std::get<3>(props), with_defs)) {
+  // With defs (each instruction names the instructions producing its inputs) unless
+  // with_defs is false, without register-level deps; see DisassembleKernelInstructions()
+  // for costs.
+  if (DisassembleKernelInstructions(std::get<5>(props), std::get<3>(props),
+                                    /* with_deps = */ false, with_defs)) {
     // Parse the listing into records looked up by offset; the defs only if asked.
     ConstructDefsAndUses(std::get<3>(props), std::get<6>(props), with_defs);
   } else {

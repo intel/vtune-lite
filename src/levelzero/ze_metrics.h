@@ -1185,8 +1185,9 @@ class ZeMetricProfiler {
   std::string FormatDependencies(const DefsAndUses& defs,
                                  const std::vector<SourceLocation>& locations,
                                  const UsedBy* instruction) const {
-    // NA too when the defs were not computed (--skip-def-analysis).
-    if (instruction == nullptr || !defs.with_defs_) {
+    // NA when the kernel was not disassembled. With --skip-def-analysis the instruction
+    // is there but its defs_ is empty, so the cell is NA too.
+    if (instruction == nullptr) {
       return "NA";
     }
 

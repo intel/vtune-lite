@@ -220,6 +220,8 @@ inline const IgaDisassembler& KernelDisassembler() {
 // instruction prefixed with its kernel-relative PC ("/* [00A0] */"). gen is the
 // architecture to decode as (see ProductConfigToIgaGen()).
 //
+// with_deps (PRINT_DEPS) adds comment lines naming the registers each instruction
+// writes and reads; it roughly doubles the listing and triples the time.
 // with_defs (PRINT_DEFS) names, by "#<id>", the instructions producing each value an
 // instruction reads ("// #12{r10}, IN{r2}", IN for a live-in), and adds the id to the
 // prefix. It is a whole-kernel analysis and much slower than the plain listing.
@@ -227,7 +229,8 @@ inline const IgaDisassembler& KernelDisassembler() {
 // Returns true and fills out_text on success, including a partial listing after a
 // decode error (with a warning). On failure warns and leaves out_text alone.
 inline bool DisassembleKernelInstructions(const uint8_t* isa, size_t isa_size, iga_gen_t gen,
-                                          std::string& out_text, bool with_defs = false) {
+                                          std::string& out_text, bool with_deps = false,
+                                          bool with_defs = false) {
   auto fail = [](const std::string& message) {
     std::cerr << "[WARNING] Unable to disassemble kernel: " << message << std::endl;
     return false;
@@ -271,6 +274,9 @@ inline bool DisassembleKernelInstructions(const uint8_t* isa, size_t isa_size, i
   options.cb = sizeof(options);
   options.formatting_opts = IGA_FORMATTING_OPTS_DEFAULT | IGA_FORMATTING_OPT_PRINT_PC |
                             IGA_FORMATTING_OPT_PRINT_BFNEXPRS;
+  if (with_deps) {
+    options.formatting_opts |= IGA_FORMATTING_OPT_PRINT_DEPS;
+  }
   if (with_defs) {
     options.formatting_opts |= IGA_FORMATTING_OPT_PRINT_DEFS;
   }
@@ -298,10 +304,10 @@ inline bool DisassembleKernelInstructions(const uint8_t* isa, size_t isa_size, i
 // if there is none (ArchitectureToIgaGen()). Without either it fails; a caller can put
 // the device's ipVersion, packed the same way, in architecture_.product_config_.
 inline bool DisassembleKernelInstructions(const KernelBinaryView& isa, std::string& out_text,
-                                          bool with_defs = false) {
+                                          bool with_deps = false, bool with_defs = false) {
   return DisassembleKernelInstructions(isa.data_, isa.size_,
                                        ArchitectureToIgaGen(isa.architecture_),
-                                       out_text, with_defs);
+                                       out_text, with_deps, with_defs);
 }
 
 // ---------------------------------------------------------------------------
