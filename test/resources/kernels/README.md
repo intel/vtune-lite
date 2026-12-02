@@ -31,18 +31,29 @@ To rebuild one, run in this directory (ocloc ships with the GPU driver stack or 
 
 - `-g` is needed for source attribution. `-gline-tables-only` also produces a line
   table, but ocloc then records no file name in it.
-- ocloc records `-file` as given: a relative `-file` gives relative paths in the line
-  table, an absolute one gives the absolute path of this machine.
+- The SPIR-V names `-file` as given, but the device compiler (IGC) does not keep that
+  path in its line table. There each file is a bare name (`gemm_multi.cl`,
+  `gemm_helper.h`) in directory 0, which DWARF 4 defines as the compile unit's
+  `DW_AT_comp_dir`. That directory is the folder of an absolute `-file`, or `.` for a
+  relative one, so the path a report shows depends on how the module was built.
+  vtune-lite puts the directory in front of the name (`CompilationDirectories` in
+  `src/utils/source_resolver.h`).
 
 ## The --capture-source module
 
 `--capture-source` copies the source files a kernel's line table names. The checked-in
 modules name files that exist only on the machine they were built on. So
 `test/cpp_test/gemm_stall_sampling/CMakeLists.txt` compiles `gemm_multi.cl` again at test
-build time, with its absolute path, into `gemm_multi_capture.spv`. That module's line
-tables then name this directory. `GEMM_Call`'s line table spans `gemm_multi.cl` and
-`gemm_helper.h`, so the capture copies both, and `check_outfiles.py` requires them.
+build time, with its absolute path, into `gemm_multi_capture.spv`. That module's
+compilation directory is then this directory. `GEMM_Call`'s line table spans `gemm_multi.cl` and
+`gemm_helper.h`, so the capture copies both whenever GEMM_Call is sampled, and
+`check_outfiles.py` requires every file the sampled kernels name.
 
 The tests have to be built where they run, which `test_vtune_lite.py` does. If ocloc is
-not found at configure time, or the build is configured with `-DVTUNE_LITE_OCLOC=OFF`, the
-module is not built and scenario 6 reports Skipped. The other scenarios are unaffected.
+not found at configure time, cannot compile `gemm_multi.cl` there, or the build is
+configured with `-DVTUNE_LITE_OCLOC=OFF`, the module is not built and scenario 6 reports
+Skipped. The other scenarios are unaffected.
+
+`gemm_stall_sampling_capture_source_absent` runs `--capture-source` on the checked-in
+`gemm_multi.spv` instead. None of its recorded sources exist, so the run must capture
+nothing and leave no `src` directory.

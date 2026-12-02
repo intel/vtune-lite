@@ -63,6 +63,10 @@ struct ModuleProps {
   bool shared_functions_loaded_ = false;
   std::vector<Elf64Section> sections_;
   SharedFunctions shared_functions_;
+
+  // The compile units' directories in native_binary_, read on the first kernel's
+  // DisassembleKernel() and reused by the rest (source_resolver.h).
+  CompilationDirectories compilation_directories_;
 };
 
 // One device's modules, keyed by (module id, pid): module ids are unique only per process.
@@ -141,11 +145,14 @@ inline bool FindKernelBinary(const std::vector<uint8_t>& binary, KernelProps& pr
 
 // Resolves source locations (4), disassembles (3) and parses defs (6); needs the ISA (5).
 // If IGA refuses, the kernel is marked (7) so it is not retried; locations are kept.
+// directories is the module's ModuleProps::compilation_directories_ (nullptr: read for
+// this kernel alone).
 inline void DisassembleKernel(const std::vector<uint8_t>& binary, uint32_t pid,
-                              KernelProps& props) {
+                              KernelProps& props,
+                              CompilationDirectories* directories = nullptr) {
   // Source locations from the module's line information; none without -g.
   if (!ResolveAllKernelInstructions(binary.data(), binary.size(), std::get<0>(props),
-                                    std::get<4>(props))) {
+                                    std::get<4>(props), directories)) {
     std::get<4>(props).clear();
   }
 
@@ -333,7 +340,7 @@ inline void DumpKernelAssembly(const LoggerFactory* logger_factory,
           continue;
         }
 
-        DisassembleKernel(binary, pid, props);
+        DisassembleKernel(binary, pid, props, &entry.second.compilation_directories_);
 
         if (disasm_dir.empty()) {
           disasm_dir = logger_factory->GetDisasmDirPath();

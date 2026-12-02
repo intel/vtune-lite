@@ -39,7 +39,7 @@
 // table names. The checked-in modules name the paths of the machine they were built on,
 // so the test build compiles gemm_multi_capture.spv from test/resources/kernels/ with
 // ocloc (see CMakeLists.txt): its line tables name files that exist where the test
-// runs. Without ocloc it is not built and scenario 6 is skipped.
+// runs. Without a working ocloc it is not built and scenario 6 is skipped.
 //
 // Scenario 5 reproduces shared functions being dropped: its three kernels call one
 // function that is not inlined, so the function's code lives outside every kernel, in
@@ -662,8 +662,8 @@ int main(int argc, char* argv[]) {
 #ifdef GEMM_STALL_SAMPLING_NO_OCLOC
   if (scenario == static_cast<unsigned>(kCaptureScenario)) {
     // Exit status 77: the test harness reports the test as skipped on this platform.
-    std::cout << "Scenario " << kCaptureScenario << " skipped: no OpenCL C compiler (ocloc) was"
-              << " found when this test was built, so " << kMultiCaptureModule
+    std::cout << "Scenario " << kCaptureScenario << " skipped: no working OpenCL C compiler"
+              << " (ocloc) was found when this test was built, so " << kMultiCaptureModule
               << " was not built" << std::endl;
     return 77;
   }

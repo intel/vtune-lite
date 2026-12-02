@@ -84,10 +84,13 @@ METRICS_GLOB = "*.metrics.*"
 SOURCES_MANIFEST = "sources.json"
 
 # The scenario whose module the test build compiles (kCaptureScenario in main.cc), and
-# the files its line tables name: GEMM_Call's span gemm_multi.cl and gemm_helper.h. A
-# --capture-source run of it must copy both.
+# the files each of its kernels' line tables name. vtune-lite records a kernel's files
+# only once the kernel is sampled, and which kernels are is not deterministic, so a
+# --capture-source run must copy the files of every kernel the report has rows for:
+# GEMM_Call's span gemm_multi.cl and gemm_helper.h, the others' gemm_multi.cl alone.
 CAPTURE_SCENARIO = 6
-CAPTURED_SOURCES = {"gemm_multi.cl", "gemm_helper.h"}
+CAPTURED_SOURCES_DEFAULT = frozenset({"gemm_multi.cl"})
+CAPTURED_SOURCES_BY_KERNEL = {"GEMM_Call": frozenset({"gemm_multi.cl", "gemm_helper.h"})}
 
 # The vtune-lite command run_test.py passed after --cmd, for a check that depends on a
 # flag in it. Set by main(); None when the command is not known.
@@ -181,12 +184,14 @@ INSTRUCTION_ALIGNMENT = 8
 # like a new entry, i.e. an offset followed by a space, a colon or end of cell.
 DEPENDS_ON_SPLIT_RE = re.compile(r" \| (?=0x[0-9a-fA-F]+(?:[ :]|$))")
 
-# One such entry, taken apart. The source parenthetical is present only when the
+# One such entry, taken apart. The source runs to the ")" that ends the entry or is
+# followed by ": ", not to the first ")", since a path may itself hold parentheses
+# ("/home/u/vtune (copy)/k.cl:42:12"). The source parenthetical is present only when the
 # producer had one, and the ": <text>" only when the producer was found in the
 # disassembly at all.
 DEPENDS_ON_ENTRY_RE = re.compile(
     r"^(?P<offset>0x[0-9a-fA-F]+)"
-    r"(?: \((?P<source>[^)]*)\))?"
+    r"(?: \((?P<source>.*?)\)(?=: |$))?"
     r"(?:: (?P<text>.*))?$")
 
 # One kernel's block. kernel, pid and kernel_id are what its identity line said, the
@@ -929,8 +934,9 @@ def check_source_capture(path):
     them no recorded source need exist here and no src directory is expected. Scenario
     CAPTURE_SCENARIO's module is compiled by the test build instead (see
     kMultiCaptureModule in main.cc), so there every recorded source must exist, the src
-    directory must be there, and its manifest must hold CAPTURED_SOURCES: otherwise the
-    test would pass without capturing anything.
+    directory must be there, and its manifest must hold the files of every kernel the
+    report has rows for (CAPTURED_SOURCES_BY_KERNEL): otherwise the test would pass
+    without capturing anything.
 
     Returns (passed, message).
     """
@@ -990,8 +996,13 @@ def check_source_capture(path):
         return False, (f"{len(missing)} recorded source(s) exist here but are not in "
                        f"{manifest_path}: {', '.join(missing[:3])}")
     if strict:
+        expected = set()
+        for block in kernel_blocks(path):
+            if block.rows:
+                expected |= CAPTURED_SOURCES_BY_KERNEL.get(block.kernel,
+                                                           CAPTURED_SOURCES_DEFAULT)
         captured = {os.path.basename(recorded_path) for recorded_path in sources}
-        absent = sorted(CAPTURED_SOURCES - captured)
+        absent = sorted(expected - captured)
         if absent:
             return False, f"{manifest_path} has no copy of {', '.join(absent)}"
     for source in on_disk:

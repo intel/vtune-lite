@@ -27,17 +27,45 @@ endforeach()
 # Scenario 6 (--capture-source) loads gemm_multi_capture.spv, compiled here from
 # test/resources/kernels/gemm_multi.cl rather than checked in: --capture-source copies
 # the files a kernel's line table names, and only a module built on this machine names
-# files that exist on it (ocloc records the absolute path of the -file it is given,
-# and of the headers it includes). -g, not -gline-tables-only: ocloc records no file
-# name for the latter. Without ocloc the module is not built and scenario 6 exits with
-# the harness's skip status; scenarios 1-5 are unaffected. -DVTUNE_LITE_OCLOC=OFF
-# skips it on purpose (a ...-NOTFOUND value would only make find_program search again).
+# files that exist on it. The device compiler (IGC) does not keep the absolute -file
+# path in the line table: it records the bare file names (gemm_multi.cl, gemm_helper.h)
+# in directory 0, which means the compile unit's DW_AT_comp_dir, here the kernels
+# directory. vtune-lite joins the two (CompilationDirectories in source_resolver.h).
+# -g, not -gline-tables-only: ocloc records no file name for the latter.
+#
+# Linux only, like the scenarios. ocloc is used only if a trial compile of the same
+# source works at configure time, so an ocloc that is present but broken (e.g. no IGC
+# front end library) does not fail the build. Without a working ocloc the module is
+# not built and scenario 6 exits with the harness's skip status; scenarios 1-5 are
+# unaffected. -DVTUNE_LITE_OCLOC=OFF skips it on purpose (a ...-NOTFOUND value would
+# only make find_program search again).
 set(GEMM_KERNELS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../resources/kernels")
 cmake_path(NORMAL_PATH GEMM_KERNELS_DIR)
-find_program(VTUNE_LITE_OCLOC ocloc HINTS "$ENV{CMPLR_ROOT}/bin"
-             DOC "ocloc, to build gemm_stall_sampling's --capture-source module")
 set(gemm_capture_spv "")
-if(VTUNE_LITE_OCLOC)
+set(gemm_ocloc_works FALSE)
+if(NOT WIN32)
+  find_program(VTUNE_LITE_OCLOC ocloc HINTS "$ENV{CMPLR_ROOT}/bin"
+               DOC "ocloc, to build gemm_stall_sampling's --capture-source module")
+  if(VTUNE_LITE_OCLOC)
+    set(gemm_ocloc_probe_dir "${CMAKE_CURRENT_BINARY_DIR}/ocloc_probe")
+    file(REMOVE_RECURSE "${gemm_ocloc_probe_dir}")
+    execute_process(COMMAND "${VTUNE_LITE_OCLOC}" compile -q
+                            -file "${GEMM_KERNELS_DIR}/gemm_multi.cl"
+                            -spv_only -options "-g -cl-std=CL2.0"
+                            -output probe -output_no_suffix -out_dir "${gemm_ocloc_probe_dir}"
+                    RESULT_VARIABLE gemm_ocloc_result
+                    OUTPUT_QUIET ERROR_QUIET
+                    TIMEOUT 120)
+    if(gemm_ocloc_result EQUAL 0 AND EXISTS "${gemm_ocloc_probe_dir}/probe.spv")
+      set(gemm_ocloc_works TRUE)
+    else()
+      message(STATUS "${VTUNE_LITE_OCLOC} cannot compile ${GEMM_KERNELS_DIR}/gemm_multi.cl "
+                     "(${gemm_ocloc_result})")
+    endif()
+    file(REMOVE_RECURSE "${gemm_ocloc_probe_dir}")
+  endif()
+endif()
+if(gemm_ocloc_works)
   set(gemm_capture_spv "${CMAKE_CURRENT_BINARY_DIR}/gemm_multi_capture.spv")
   add_custom_command(OUTPUT ${gemm_capture_spv}
                      COMMAND ${VTUNE_LITE_OCLOC} compile -q
@@ -52,7 +80,7 @@ if(VTUNE_LITE_OCLOC)
   add_dependencies(gemm_stall_sampling gemm_stall_sampling_capture_spv)
 else()
   message(STATUS
-          "ocloc not found: gemm_stall_sampling scenario 6 (--capture-source) will be skipped")
+          "No working ocloc: gemm_stall_sampling scenario 6 (--capture-source) will be skipped")
   target_compile_definitions(gemm_stall_sampling PRIVATE GEMM_STALL_SAMPLING_NO_OCLOC)
 endif()
 

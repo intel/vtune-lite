@@ -1029,7 +1029,7 @@ class ZeMetricProfiler {
 
     // Source locations, listing and defs (kernel_asm_writer.h); a kernel IGA refuses keeps
     // its source locations, and its rows report source and counts only.
-    DisassembleKernel(binary, entry.first.second, props);
+    DisassembleKernel(binary, entry.first.second, props, &entry.second.compilation_directories_);
     if (SourceCapture::Enabled() && !std::get<4>(props).empty()) {
       // --capture-source: note the files slot 4's source locations name.
       source_capture_.Add(std::get<4>(props));
