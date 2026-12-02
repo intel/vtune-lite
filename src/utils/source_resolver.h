@@ -8,8 +8,7 @@
 //
 // Maps an instruction offset in a kernel to its source file, line and column, using
 // the DWARF line number program in the module binary's ".debug_line" (versions 2-5,
-// implemented from the spec). Of ".debug_info" only each compile unit's own entry is
-// read, for the DW_AT_comp_dir that DWARF 2-4 file names are relative to.
+// implemented from the spec; nothing else in the container is decoded).
 //
 // IGC emits one unit per kernel, and a unit does not name its kernel, so it is found
 // through ".rela.debug_line": the relocations against the kernel's ".text.<mangled
@@ -39,7 +38,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
-#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -54,11 +52,6 @@
 // Where one instruction came from, as the line table records it.
 struct SourceLocation {
   std::string file_path_;  // As the line table spells it, directory prefix applied
-  // The line table's own spelling of file_path_ before the compilation directory was
-  // put in front of it, relative to that directory; empty if file_path_ took none. A
-  // binary built on another machine names a compilation directory that may not exist
-  // here, where this spelling still finds the file from the working directory.
-  std::string relative_path_;
   uint32_t line_ = 0;      // 1-based; 0 means the row deliberately had no line
   uint32_t column_ = 0;    // 1-based; 0 means "anywhere on the line"
   // The kernel-relative range the row covers.
@@ -281,28 +274,6 @@ constexpr uint64_t kDwFormStrx1 = 0x25;
 constexpr uint64_t kDwFormStrx2 = 0x26;
 constexpr uint64_t kDwFormStrx3 = 0x27;
 constexpr uint64_t kDwFormStrx4 = 0x28;
-// Forms a debugging information entry may use and a file table entry may not.
-constexpr uint64_t kDwFormRefAddr = 0x10;
-constexpr uint64_t kDwFormRef1 = 0x11;
-constexpr uint64_t kDwFormRef2 = 0x12;
-constexpr uint64_t kDwFormRef4 = 0x13;
-constexpr uint64_t kDwFormRef8 = 0x14;
-constexpr uint64_t kDwFormRefUdata = 0x15;
-constexpr uint64_t kDwFormIndirect = 0x16;
-constexpr uint64_t kDwFormSecOffset = 0x17;
-constexpr uint64_t kDwFormExprloc = 0x18;
-constexpr uint64_t kDwFormRefSig8 = 0x20;
-// GNU extensions to DWARF 4 (split DWARF and dwz), sized but not decoded.
-constexpr uint64_t kDwFormGnuAddrIndex = 0x1F01;
-constexpr uint64_t kDwFormGnuStrIndex = 0x1F02;
-constexpr uint64_t kDwFormGnuRefAlt = 0x1F20;
-constexpr uint64_t kDwFormGnuStrpAlt = 0x1F21;
-
-// The compile unit's tag and the two of its attributes that place its line table's
-// files, DWARF 4 sections 7.5.4 and 3.1.1.
-constexpr uint64_t kDwTagCompileUnit = 0x11;
-constexpr uint64_t kDwAtStmtList = 0x10;
-constexpr uint64_t kDwAtCompDir = 0x1B;
 
 // One row of the line table: the registers a source lookup needs.
 struct LineRow {
@@ -332,12 +303,6 @@ struct LineUnit {
   uint16_t version_ = 0;
   // Indexed as the rows index it: from 0 in DWARF 5, from 1 before (entry 0 empty).
   std::vector<std::string> file_paths_;
-  // Per file_paths_ entry: SourceLocation::relative_path_. Shorter than file_paths_ if
-  // the trailing entries took no compilation directory.
-  std::vector<std::string> relative_paths_;
-  // DWARF 2-4: the header's directory table, index 0 (the compilation directory) left
-  // empty, for DW_LNE_define_file to place its file with.
-  std::vector<std::string> directories_;
   std::vector<LineRow> rows_;
 };
 
@@ -436,20 +401,15 @@ inline bool ReadFormValue(ByteCursor& cursor, uint64_t form, uint8_t offset_size
   }
 }
 
-// Whether a path is absolute, POSIX or Windows (with a drive letter, or a UNC path).
-inline bool IsAbsolutePath(const std::string& path) {
-  return !path.empty() &&
-         (path[0] == '/' || path[0] == '\\' ||
-          (path.size() > 2 && path[1] == ':' && (path[2] == '/' || path[2] == '\\')));
-}
-
 // Joins a directory and a file name.
 inline std::string JoinPath(const std::string& directory, const std::string& name) {
   if (name.empty()) {
     return directory;
   }
-  // An absolute name ignores the directory.
-  if (IsAbsolutePath(name) || directory.empty()) {
+  // An absolute name, POSIX or Windows, ignores the directory.
+  const bool absolute = name[0] == '/' || name[0] == '\\' ||
+                        (name.size() > 2 && name[1] == ':' && (name[2] == '/' || name[2] == '\\'));
+  if (absolute || directory.empty()) {
     return name;
   }
   const char last = directory[directory.size() - 1];
@@ -462,8 +422,7 @@ inline std::string JoinPath(const std::string& directory, const std::string& nam
 // Parses the directory and file tables of a DWARF 2-4 header, each ended by an empty
 // entry.
 inline bool ReadLegacyFileTable(ByteCursor& cursor, LineUnit& unit) {
-  std::vector<std::string>& directories = unit.directories_;
-  directories.clear();
+  std::vector<std::string> directories;
   // Index 0, the compilation directory, is not here: left empty.
   directories.push_back(std::string());
   for (;;) {
@@ -555,19 +514,10 @@ inline bool ReadDwarf5FileTable(ByteCursor& cursor, uint8_t offset_size, uint8_t
         }
       }
       if (is_file_table && directories != nullptr) {
-        // Directory 0 is the compilation directory, and every other relative directory,
-        // and a file in it, is relative to it (DWARF 5 section 6.2.4).
-        const bool in_table = directory_index != 0 && directory_index < directories->size();
-        const std::string& directory = in_table ? (*directories)[directory_index] : std::string();
-        const std::string relative = JoinPath(directory, path);
-        const std::string compilation_directory =
-            directories->empty() ? std::string() : (*directories)[0];
-        std::string full = JoinPath(compilation_directory, relative);
-        if (full != relative) {
-          unit.relative_paths_.resize(out_paths.size());
-          unit.relative_paths_.push_back(relative);
-        }
-        out_paths.push_back(std::move(full));
+        const std::string& directory = (directory_index < directories->size())
+                                           ? (*directories)[directory_index]
+                                           : std::string();
+        out_paths.push_back(JoinPath(directory, path));
       } else {
         out_paths.push_back(std::move(path));
       }
@@ -705,12 +655,9 @@ inline bool RunLineProgram(ByteCursor& cursor, uint64_t program_end, uint8_t add
           const uint64_t directory_index = cursor.Uleb();
           (void)cursor.Uleb();  // Modification time
           (void)cursor.Uleb();  // Length
-          // Placed like a file of the header's table: directory 0, the compilation
-          // directory, is joined later with the rest (KernelLineTable::Build()).
-          const std::string& directory = (directory_index < unit.directories_.size())
-                                             ? unit.directories_[directory_index]
-                                             : std::string();
-          unit.file_paths_.push_back(JoinPath(directory, name));
+          // The directory table is gone by now, so only the name is recorded.
+          (void)directory_index;
+          unit.file_paths_.push_back(std::move(name));
           break;
         }
         case kDwLneSetDiscriminator:
@@ -906,221 +853,6 @@ inline bool ParseLineUnit(ByteCursor& cursor, const StringTableView& debug_str,
 }
 
 // ---------------------------------------------------------------------------
-// The compilation directory (".debug_info")
-// ---------------------------------------------------------------------------
-//
-// A DWARF 2-4 line table leaves the compilation directory out: its directory 0, and
-// any relative directory, mean the compile unit's DW_AT_comp_dir. IGC names a kernel's
-// main source file that way (file "gemm.cl" in directory 0), so without it the file is
-// reported by its bare name and cannot be found again. Only the compile unit's own
-// entry is decoded: its abbreviation, then its attributes up to the two needed.
-
-// Passed as CollectRelocations' text_index when no relocation is to name a kernel.
-constexpr uint32_t kNoTextSection = ~static_cast<uint32_t>(0);
-
-// Reads a section offset or other 4- or 8-byte value at cursor, taking the relocation
-// patched there, if any, over the bytes: an unlinked ZeBin leaves them 0.
-inline uint64_t ReadRelocatedValue(ByteCursor& cursor, uint8_t size,
-                                   const Relocations& relocations) {
-  const uint64_t patched_at = cursor.Offset();
-  uint64_t value = (size == 8) ? cursor.U64() : cursor.U32();
-  uint64_t relocated = 0;
-  if (relocations.Lookup(patched_at, relocated)) {
-    value = relocated;
-  }
-  return value;
-}
-
-// Reads one attribute value of a debugging information entry: the forms an entry may
-// use and a file table entry may not, then ReadFormValue for the rest.
-inline bool ReadInfoFormValue(ByteCursor& cursor, uint64_t form, uint16_t version,
-                              uint8_t offset_size, uint8_t address_size,
-                              const StringTableView& debug_str, const Relocations& relocations,
-                              std::string& out_string, uint64_t& out_number, bool& out_has_string,
-                              bool& out_has_number) {
-  out_has_string = false;
-  out_has_number = false;
-  if (form == kDwFormIndirect) {
-    form = cursor.Uleb();
-    if (form == kDwFormIndirect) {
-      return false;  // Never nested in valid DWARF; refused rather than recursed into
-    }
-  }
-  switch (form) {
-    case kDwFormSecOffset:  // DW_AT_stmt_list in DWARF 4
-      out_number = ReadRelocatedValue(cursor, offset_size, relocations);
-      out_has_number = cursor.Ok();
-      return true;
-    case kDwFormData4:  // DW_AT_stmt_list in DWARF 2 and 3
-    case kDwFormData8:
-      out_number = ReadRelocatedValue(cursor, (form == kDwFormData8) ? 8 : 4, relocations);
-      out_has_number = cursor.Ok();
-      return true;
-    case kDwFormRefAddr:  // The address size in DWARF 2, the offset size after
-      cursor.Skip((version <= 2) ? address_size : offset_size);
-      return true;
-    case kDwFormRef1:
-      cursor.Skip(1);
-      return true;
-    case kDwFormRef2:
-      cursor.Skip(2);
-      return true;
-    case kDwFormRef4:
-      cursor.Skip(4);
-      return true;
-    case kDwFormRef8:
-    case kDwFormRefSig8:
-      cursor.Skip(8);
-      return true;
-    case kDwFormRefUdata:
-      (void)cursor.Uleb();
-      return true;
-    case kDwFormExprloc:
-      cursor.Skip(cursor.Uleb());
-      return true;
-    case kDwFormGnuAddrIndex:
-    case kDwFormGnuStrIndex:
-      (void)cursor.Uleb();  // An index into tables this does not read
-      return true;
-    case kDwFormGnuRefAlt:
-    case kDwFormGnuStrpAlt:
-      cursor.Skip(offset_size);  // An offset into a supplementary file, not this one
-      return true;
-    default:
-      return ReadFormValue(cursor, form, offset_size, address_size, debug_str, StringTableView(),
-                           &relocations, out_string, out_number, out_has_string, out_has_number);
-  }
-}
-
-// Finds abbreviation code in the ".debug_abbrev" table at offset: its tag and its
-// (attribute, form) list. False if the table ends, or breaks, before it.
-inline bool FindAbbreviation(const Elf64Section& debug_abbrev, uint64_t offset, uint64_t code,
-                             uint64_t& out_tag,
-                             std::vector<std::pair<uint64_t, uint64_t>>& out_specs) {
-  ByteCursor cursor(debug_abbrev.data_, debug_abbrev.size_);
-  cursor.Seek(offset);
-  while (cursor.Ok()) {
-    const uint64_t entry_code = cursor.Uleb();
-    if (!cursor.Ok() || entry_code == 0) {
-      return false;  // The end of this unit's table
-    }
-    out_tag = cursor.Uleb();
-    (void)cursor.U8();  // DW_CHILDREN_yes or _no
-    out_specs.clear();
-    for (;;) {
-      const uint64_t attribute = cursor.Uleb();
-      const uint64_t form = cursor.Uleb();
-      if (!cursor.Ok()) {
-        return false;
-      }
-      if (attribute == 0 && form == 0) {
-        break;
-      }
-      if (form == kDwFormImplicitConst) {
-        (void)cursor.Sleb();  // The value lives here, not in the entry
-      }
-      out_specs.push_back({attribute, form});
-    }
-    if (entry_code == code) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// The DW_AT_comp_dir of every DWARF 2-4 compile unit of a module binary, keyed by where
-// its line table starts in ".debug_line". A module's kernels share it: Load() walks
-// ".debug_info" once, on the first kernel's KernelLineTable::Build(), so the cost does
-// not grow with the square of the kernel count (IGC emits a unit per kernel).
-struct CompilationDirectories {
-  bool loaded_ = false;
-  std::map<uint64_t, std::string> by_line_offset_;
-
-  // Reads the directories of the binary whose sections are given, once.
-  void Load(const std::vector<Elf64Section>& sections, const StringTableView& debug_str) {
-    if (loaded_) {
-      return;
-    }
-    loaded_ = true;
-    ReadAll(sections, debug_str);
-  }
-
-  // The directory of the unit whose line table starts at line_offset, or nullptr.
-  const std::string* Find(uint64_t line_offset) const {
-    const auto it = by_line_offset_.find(line_offset);
-    return (it == by_line_offset_.end()) ? nullptr : &it->second;
-  }
-
- private:
-  void ReadAll(const std::vector<Elf64Section>& sections, const StringTableView& debug_str) {
-    const int64_t info_index = FindElf64Section(sections, ".debug_info");
-    const int64_t abbrev_index = FindElf64Section(sections, ".debug_abbrev");
-    if (info_index < 0 || abbrev_index < 0) {
-      return;
-    }
-    const Elf64Section& debug_info = sections[info_index];
-    const Elf64Section& debug_abbrev = sections[abbrev_index];
-    if (debug_info.data_ == nullptr || debug_abbrev.data_ == nullptr) {
-      return;
-    }
-    Relocations relocations;
-    CollectRelocations(sections, static_cast<uint32_t>(info_index), kNoTextSection,
-                       std::string(), debug_info, relocations);
-
-    std::vector<std::pair<uint64_t, uint64_t>> specs;
-    ByteCursor cursor(debug_info.data_, debug_info.size_);
-    while (!cursor.Done()) {
-      // A unit of ".debug_info" opens with the same initial length as one of ".debug_line".
-      LineUnitExtent extent;
-      if (!ReadLineUnitExtent(cursor, extent)) {
-        return;  // No next unit to go on to
-      }
-      // Bounded by the unit, so an entry that runs past it fails instead of reading on.
-      ByteCursor unit(debug_info.data_, extent.end_);
-      unit.Seek(extent.header_start_);
-      const uint16_t version = unit.U16();
-      if (!unit.Ok() || version < 2 || version > 4) {
-        continue;  // DWARF 5 line tables carry the directory themselves
-      }
-      const uint64_t abbrev_offset = ReadRelocatedValue(unit, extent.offset_size_, relocations);
-      const uint8_t address_size = unit.U8();
-      const uint64_t code = unit.Uleb();
-      uint64_t tag = 0;
-      if (!unit.Ok() || code == 0 ||
-          !FindAbbreviation(debug_abbrev, abbrev_offset, code, tag, specs) ||
-          tag != kDwTagCompileUnit) {
-        continue;
-      }
-
-      bool has_line_offset = false;
-      uint64_t line_offset = 0;
-      std::string directory;
-      for (const std::pair<uint64_t, uint64_t>& spec : specs) {
-        std::string text;
-        uint64_t number = 0;
-        bool has_string = false;
-        bool has_number = false;
-        if (!ReadInfoFormValue(unit, spec.second, version, extent.offset_size_, address_size,
-                               debug_str, relocations, text, number, has_string, has_number) ||
-            !unit.Ok()) {
-          break;  // A form it cannot size: the attributes after it cannot be found
-        }
-        if (spec.first == kDwAtStmtList && has_number) {
-          line_offset = number;
-          has_line_offset = true;
-        } else if (spec.first == kDwAtCompDir && has_string) {
-          directory = std::move(text);
-        }
-      }
-      if (has_line_offset && !directory.empty()) {
-        // The first unit wins if two claim one line table.
-        by_line_offset_.insert({line_offset, std::move(directory)});
-      }
-    }
-  }
-};
-
-// ---------------------------------------------------------------------------
 // The public interface
 // ---------------------------------------------------------------------------
 
@@ -1129,15 +861,11 @@ struct CompilationDirectories {
 class KernelLineTable {
  public:
   // binary/binary_size is the module binary; kernel_name is the mangled name.
-  // directories, if given, is the module's, shared by its kernels' tables; it must
-  // only ever be used with this binary. Returns false, with a "[WARNING] ..." on
-  // std::cerr naming the kernel, if there is no line information for it (e.g. built
-  // without -g).
-  bool Build(const uint8_t* binary, size_t binary_size, const std::string& kernel_name,
-             CompilationDirectories* directories = nullptr) {
+  // Returns false, with a "[WARNING] ..." on std::cerr naming the kernel, if there is
+  // no line information for it (e.g. built without -g).
+  bool Build(const uint8_t* binary, size_t binary_size, const std::string& kernel_name) {
     rows_.clear();
     file_paths_.clear();
-    relative_paths_.clear();
     spans_.clear();
     kernel_base_ = 0;
 
@@ -1250,24 +978,6 @@ class KernelLineTable {
     }
 
     file_paths_ = std::move(chosen.file_paths_);
-    relative_paths_ = std::move(chosen.relative_paths_);
-    // A DWARF 2-4 file is relative to the compile unit's directory unless absolute
-    // (JoinPath keeps an absolute one as it is). DWARF 5 lists that directory itself.
-    if (chosen.version_ < 5) {
-      CompilationDirectories local;
-      CompilationDirectories& module_directories = (directories != nullptr) ? *directories : local;
-      module_directories.Load(sections, debug_str);
-      if (const std::string* directory = module_directories.Find(chosen.offset_)) {
-        relative_paths_.resize(file_paths_.size());
-        for (size_t i = 0; i < file_paths_.size(); ++i) {
-          std::string joined = JoinPath(*directory, file_paths_[i]);
-          if (!file_paths_[i].empty() && joined != file_paths_[i]) {
-            relative_paths_[i] = std::move(file_paths_[i]);
-            file_paths_[i] = std::move(joined);
-          }
-        }
-      }
-    }
 
     // Keep only the kernel's sequences, for a producer that puts several functions'
     // sequences, overlapping at address 0, in one unit.
@@ -1338,7 +1048,6 @@ class KernelLineTable {
 
     // Cleared, since it is the one field not always written; keeps the buffer.
     out_location.file_path_.clear();
-    out_location.relative_path_.clear();
     out_location.line_ = best->line_;
     out_location.column_ = best->column_;
     out_location.is_statement_ = best->is_stmt_;
@@ -1346,9 +1055,6 @@ class KernelLineTable {
     out_location.range_size_ = best_end - best->address_;
     if (best->file_ < file_paths_.size()) {
       out_location.file_path_ = file_paths_[static_cast<size_t>(best->file_)];
-    }
-    if (best->file_ < relative_paths_.size()) {
-      out_location.relative_path_ = relative_paths_[static_cast<size_t>(best->file_)];
     }
     return true;
   }
@@ -1468,7 +1174,6 @@ class KernelLineTable {
 
   std::vector<LineRow> rows_;
   std::vector<std::string> file_paths_;
-  std::vector<std::string> relative_paths_;  // Per file_paths_ entry; see SourceLocation
   std::vector<Span> spans_;
   uint64_t kernel_base_ = 0;
 };
@@ -1476,14 +1181,12 @@ class KernelLineTable {
 // One kernel's whole mapping, as KernelLineTable::ResolveAll() returns it. Returns
 // false, with out_locations empty and a "[WARNING] ..." on std::cerr, if the table
 // cannot be built or maps nothing.
-// directories, if given, is the module's (see KernelLineTable::Build()).
 inline bool ResolveAllKernelInstructions(const uint8_t* binary, size_t binary_size,
                                          const std::string& kernel_name,
-                                         std::vector<SourceLocation>& out_locations,
-                                         CompilationDirectories* directories = nullptr) {
+                                         std::vector<SourceLocation>& out_locations) {
   out_locations.clear();
   KernelLineTable table;
-  if (!table.Build(binary, binary_size, kernel_name, directories)) {
+  if (!table.Build(binary, binary_size, kernel_name)) {
     return false;
   }
   if (!table.ResolveAll(out_locations)) {

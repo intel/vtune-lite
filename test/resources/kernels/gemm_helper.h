@@ -7,7 +7,7 @@
 // Device function called by GEMM_Call in gemm_multi.cl, kept in its own file on
 // purpose: GEMM_Call's line-number program then spans two source files
 // (gemm_multi.cl and this one), which is what check_outfiles.py's
-// multi-file-kernel check and the --capture-source test look for.
+// multi-file-kernel check looks for.
 //
 // Every statement sits on the line and column the checked-in gemm_multi.spv's line
 // table records, so a rebuild reproduces it; see README.md.

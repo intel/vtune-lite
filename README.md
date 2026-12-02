@@ -781,7 +781,7 @@ Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Events],SbidSta
 | Source | Source location of the instruction, as `<file>:<line>[:<column>]`, or `NA` where the module carries no line information |
 | Offset | Offset of the instruction from the start of the kernel's code |
 | Instruction | The instruction the sample landed on, or `unknown` where the kernel could not be disassembled |
-| Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known. The source is a path and may hold parentheses itself: it ends at the `)` followed by `: ` or by the end of the entry |
+| Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known |
 | the rest | One column per stall type, counting the sampled events of that type at this instruction. `Active[Events]` counts executing rather than stalling |
 
 The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its section). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.

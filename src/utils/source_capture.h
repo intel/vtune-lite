@@ -88,8 +88,7 @@ class SourceCapture {
   void Add(const std::vector<SourceLocation>& locations) {
     for (const SourceLocation& location : locations) {
       if (!location.file_path_.empty()) {
-        // The first spelling seen is kept; one kernel's table gives one per path.
-        files_.insert({location.file_path_, location.relative_path_});
+        files_.insert(location.file_path_);
       }
     }
   }
@@ -105,11 +104,11 @@ class SourceCapture {
     // Locate every file before naming, since the names depend on the whole set. A
     // recorded path that cannot be copied is reported here and dropped.
     std::vector<Pending> pending;
-    for (const auto& [recorded, relative] : files_) {
+    for (const std::string& recorded : files_) {
       Pending entry;
       entry.recorded_ = recorded;
       std::string reason;
-      if (!Locate(recorded, relative, entry.split_, reason)) {
+      if (!Locate(recorded, entry.split_, reason)) {
         std::cerr << "[WARNING] Source file not captured: " << recorded << " (" << reason << ")"
                   << std::endl;
         continue;
@@ -222,25 +221,8 @@ class SourceCapture {
 
   // Decides whether a file may be copied.
   // resolves the recorded path, checks that it is a regular file under 16MiB, then
-  // Split()s its canonical path, so the copy is named after the file actually read.
-  // relative, if not empty, is the line table's own spelling before the compilation
-  // directory was put in front of it (SourceLocation::relative_path_). It is tried
-  // from the working directory if the recorded path is not found: the directory of a
-  // binary built on another machine, or in another tree, need not exist here.
-  static bool Locate(const std::string& recorded, const std::string& relative, SplitPath& out,
-                     std::string& out_reason) {
-    if (LocateOne(recorded, out, out_reason)) {
-      return true;
-    }
-    std::string relative_reason;
-    if (!relative.empty() && LocateOne(relative, out, relative_reason)) {
-      return true;
-    }
-    return false;  // out_reason is the recorded path's
-  }
-
-  // Locate() for one spelling.
-  static bool LocateOne(const std::string& recorded, SplitPath& out, std::string& out_reason) {
+  // Split()s its canonical path, so the copy is named after the file actually read
+  static bool Locate(const std::string& recorded, SplitPath& out, std::string& out_reason) {
     namespace fs = CXX_STD_FILESYSTEM_NAMESPACE;
 #ifdef _WIN32
     // \\host\share\f or //host/share/f: finding out whether it exists logs in to that host.
@@ -253,9 +235,8 @@ class SourceCapture {
     std::error_code ec;
     fs::path path(recorded);
     if (!path.is_absolute()) {
-      // Still relative if the binary named no compilation directory to join it to
-      // (see CompilationDirectories), or this is the spelling before that join. The
-      // working directory, the application's at launch, is then the best guess.
+      // Relative to the compilation directory, which the line table does not keep. The
+      // working directory, the application's at launch, is the usual case.
       const fs::path cwd = fs::current_path(ec);
       if (ec) {
         out_reason = "relative path and the working directory is unknown";
@@ -582,8 +563,7 @@ class SourceCapture {
               << std::endl;
   }
 
-  // Every recorded path, pending Finalize(), with its relative spelling (may be empty).
-  std::map<std::string, std::string> files_;
+  std::set<std::string> files_;  // Every recorded path, pending Finalize()
 };
 
 #endif  // VTUNE_LITE_UTILS_SOURCE_CAPTURE_H_

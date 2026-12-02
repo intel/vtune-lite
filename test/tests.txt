@@ -295,14 +295,7 @@ scenario = --stall-sampling
 
 [gemm_stall_sampling_capture_source]
 platform = Linux
-command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_capture_source gemm_stall_sampling --scenario 6 --size 256 --iterations 2
-scenario = --stall-sampling --capture-source
-
-# The same on a checked-in module, whose recorded sources do not exist here: nothing is
-# captured, and no src directory may be left behind.
-[gemm_stall_sampling_capture_source_absent]
-platform = Linux
-command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_capture_source_absent gemm_stall_sampling --scenario 2 --size 256 --iterations 2
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_capture_source gemm_stall_sampling --scenario 2 --size 256 --iterations 2
 scenario = --stall-sampling --capture-source
 
 [graph]

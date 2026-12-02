@@ -16,8 +16,7 @@ is checked - see CHECKS for why. The one exception is scenario 5's
 shared-function-calls and shared-function-lines, which read only the "Calls shared
 functions" and "Shared function" sections. With
 --capture-source, the copied sources and their manifest are compared against the
-sources that exist on this machine (source-capture); in scenario 6, whose module the test
-build compiles, they must all exist and be captured.
+sources that exist on this machine (source-capture).
 
 Scenario 5 adds checks for functions that are not inlined and so live in the
 module's Intel_Symbol_Table_Void_Program instead of in a kernel:
@@ -82,15 +81,6 @@ METRICS_GLOB = "*.metrics.*"
 # The manifest --capture-source writes beside the copied sources (see
 # SourceCapture::WriteManifest): recorded path -> copy, relative to its directory.
 SOURCES_MANIFEST = "sources.json"
-
-# The scenario whose module the test build compiles (kCaptureScenario in main.cc), and
-# the files each of its kernels' line tables name. vtune-lite records a kernel's files
-# only once the kernel is sampled, and which kernels are is not deterministic, so a
-# --capture-source run must copy the files of every kernel the report has rows for:
-# GEMM_Call's span gemm_multi.cl and gemm_helper.h, the others' gemm_multi.cl alone.
-CAPTURE_SCENARIO = 6
-CAPTURED_SOURCES_DEFAULT = frozenset({"gemm_multi.cl"})
-CAPTURED_SOURCES_BY_KERNEL = {"GEMM_Call": frozenset({"gemm_multi.cl", "gemm_helper.h"})}
 
 # The vtune-lite command run_test.py passed after --cmd, for a check that depends on a
 # flag in it. Set by main(); None when the command is not known.
@@ -184,14 +174,12 @@ INSTRUCTION_ALIGNMENT = 8
 # like a new entry, i.e. an offset followed by a space, a colon or end of cell.
 DEPENDS_ON_SPLIT_RE = re.compile(r" \| (?=0x[0-9a-fA-F]+(?:[ :]|$))")
 
-# One such entry, taken apart. The source runs to the ")" that ends the entry or is
-# followed by ": ", not to the first ")", since a path may itself hold parentheses
-# ("/home/u/vtune (copy)/k.cl:42:12"). The source parenthetical is present only when the
+# One such entry, taken apart. The source parenthetical is present only when the
 # producer had one, and the ": <text>" only when the producer was found in the
 # disassembly at all.
 DEPENDS_ON_ENTRY_RE = re.compile(
     r"^(?P<offset>0x[0-9a-fA-F]+)"
-    r"(?: \((?P<source>.*?)\)(?=: |$))?"
+    r"(?: \((?P<source>[^)]*)\))?"
     r"(?:: (?P<text>.*))?$")
 
 # One kernel's block. kernel, pid and kernel_id are what its identity line said, the
@@ -928,36 +916,19 @@ def check_source_capture(path):
     machine can have been copied, so only those must be in the manifest, with a copy
     of the same content. The manifest itself must be well formed whatever the sources:
     every entry inside the directory and pointing at a file that exists. Without
-    --capture-source in the command there is nothing to check.
-
-    The checked-in modules name the paths of the machine they were built on, so with
-    them no recorded source need exist here and no src directory is expected. Scenario
-    CAPTURE_SCENARIO's module is compiled by the test build instead (see
-    kMultiCaptureModule in main.cc), so there every recorded source must exist, the src
-    directory must be there, and its manifest must hold the files of every kernel the
-    report has rows for (CAPTURED_SOURCES_BY_KERNEL): otherwise the test would pass
-    without capturing anything.
+    --capture-source in the command there is nothing to check, and without any
+    recorded source on this machine no src directory is expected at all.
 
     Returns (passed, message).
     """
     if _CMD is None or "--capture-source" not in _CMD:
         return True, "not a --capture-source run, nothing to check"
-    strict = SCENARIO == CAPTURE_SCENARIO
     recorded = []
     for _, fields in iter_data_rows(path):
         source = split_source_path(fields[SOURCE_COLUMN])
         if source is not None and source not in recorded:
             recorded.append(source)
     on_disk = [source for source in recorded if os.path.isfile(source)]
-    if strict:
-        if not recorded:
-            return False, (f"scenario {CAPTURE_SCENARIO} reported no source locations, so "
-                           "there was nothing to capture; was its module built with -g?")
-        elsewhere = [source for source in recorded if source not in on_disk]
-        if elsewhere:
-            return False, (f"{len(elsewhere)} recorded source(s) do not exist here, e.g. "
-                           f"{elsewhere[0]}: the module was built on another machine or "
-                           "from another checkout; build the tests where they run")
 
     located = legacy_artifact_dirs(path, "src")
     if located is None:
@@ -995,16 +966,6 @@ def check_source_capture(path):
     if missing:
         return False, (f"{len(missing)} recorded source(s) exist here but are not in "
                        f"{manifest_path}: {', '.join(missing[:3])}")
-    if strict:
-        expected = set()
-        for block in kernel_blocks(path):
-            if block.rows:
-                expected |= CAPTURED_SOURCES_BY_KERNEL.get(block.kernel,
-                                                           CAPTURED_SOURCES_DEFAULT)
-        captured = {os.path.basename(recorded_path) for recorded_path in sources}
-        absent = sorted(expected - captured)
-        if absent:
-            return False, f"{manifest_path} has no copy of {', '.join(absent)}"
     for source in on_disk:
         copy = os.path.join(src_dir, sources[source])
         if not filecmp.cmp(source, copy, shallow=False):

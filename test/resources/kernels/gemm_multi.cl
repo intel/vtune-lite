@@ -5,9 +5,9 @@
 // =============================================================
 //
 // Source of test/cpp_test/gemm_stall_sampling/gemm_multi.spv: one module holding six
-// kernels (scenarios 2-4), and of gemm_multi_capture.spv, which the --capture-source
-// test builds from it at test-build time. Every statement sits on the line and column
-// the checked-in module's line table records, so a rebuild reproduces it; see README.md.
+// kernels, used by scenarios 2, 3 and 4 of gemm_stall_sampling.
+// Every statement sits on the line and column the checked-in module's line table
+// records, so a rebuild reproduces it; see README.md.
 //
 // Each kernel computes c = a * b for size x size matrices (one work item per element
 // of c), scaled or offset so that a kernel handed another's code gives a wrong result:
