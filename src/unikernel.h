@@ -10,10 +10,6 @@
 #include <atomic>
 #include <cstdint>
 #include <iostream>
-#include <mutex>
-#include <shared_mutex>
-#include <string>
-#include <unordered_map>
 #if BUILD_WITH_OPENCL
   #include <CL/cl.h>
   #include <CL/cl_ext_private.h>
@@ -48,7 +44,7 @@ class UniKernelInstanceId{
 // "name[128000000]", unquoted. A kernel launched with another group count, or a memory
 // command of another size, is another name and so gets another id.
 //
-// Each runtime keeps its own UniKernelInfoIdMap (ze_kernel_info_ids_ in ze_collector.h,
+// Each runtime keeps its own name -> id map (ze_kernel_info_ids_ in ze_collector.h,
 // cl_kernel_info_ids_ in cl_collector.h), so a kernel launched through Level Zero and
 // through OpenCL is two kernels, with two ids: the launch paths differ, and so may the
 // launch parameters. The ids come from the one process-wide counter here, so they are
@@ -61,32 +57,6 @@ class UniKernelInfoId{
 
   private:
     inline static std::atomic<uint64_t> next_kernel_info_id_ = 1;  // 0 is KERNEL_INFO_ID_NO_KERNEL
-};
-
-// One runtime's full kernel name -> KernelInfoId map (see UniKernelInfoId). A name seen
-// before is looked up under a shared lock; only a new name takes the lock exclusively.
-class UniKernelInfoIdMap{
-  public:
-    uint64_t GetKernelInfoId(const std::string& full_name) {
-        {
-            std::shared_lock<std::shared_mutex> lock(mutex_);
-            auto it = ids_.find(full_name);
-            if (it != ids_.end()) {
-                return it->second;
-            }
-        }
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        // Another thread may have added the name since the shared lock was released.
-        auto [it, inserted] = ids_.try_emplace(full_name, 0);
-        if (inserted) {
-            it->second = UniKernelInfoId::NewKernelInfoId();
-        }
-        return it->second;
-    }
-
-  private:
-    std::shared_mutex mutex_;
-    std::unordered_map<std::string, uint64_t> ids_;
 };
 
 // Ids for the module binaries dumped for stall sampling. Process-wide rather than

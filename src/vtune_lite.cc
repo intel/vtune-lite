@@ -1521,14 +1521,14 @@ int main(int argc, char *argv[]) {
   // LoggerFactory is created: the -k and stall reports are written here, where the
   // process name is vtune-lite, and the -q report in the application, which inherits it.
   {
-    std::string app_name = CXX_STD_FILESYSTEM_NAMESPACE::path(app_args[0]).filename().string();
+    CXX_STD_FILESYSTEM_NAMESPACE::path app_path(app_args[0]);
+    std::string app_name = app_path.filename().string();
 #ifdef _WIN32
-    if (app_name.size() > 4) {
-      std::string ext = app_name.substr(app_name.size() - 4);
-      for (auto& c : ext) c = static_cast<char>(tolower(c));
-      if (ext == ".exe") {
-        app_name.resize(app_name.size() - 4);
-      }
+    // Drop the .exe extension, in any case (".EXE"), as ComputeAppName() does.
+    std::string ext = app_path.extension().string();
+    for (auto& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (ext == ".exe") {
+      app_name = app_path.stem().string();
     }
 #endif /* _WIN32 */
     utils::SetEnv("VTUNE_LITE_AppName", app_name.c_str());

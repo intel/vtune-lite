@@ -19,6 +19,7 @@
 #include <shared_mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <chrono>
 
@@ -155,8 +156,28 @@ struct ClFunction {
 using ClFunctionInfoMap = std::map<std::string, ClFunction>;
 static std::shared_mutex cl_kernel_command_properties_mutex_;
 static std::map<uint64_t, ClKernelProps> cl_kernel_command_properties_;
-// The KernelInfoIds of the kernels launched through OpenCL (see UniKernelInfoId).
-static UniKernelInfoIdMap cl_kernel_info_ids_;
+// The KernelInfoIds of the kernels launched through OpenCL (see UniKernelInfoId), by full
+// kernel name. A name seen before is looked up under a shared lock; only a new name takes
+// the lock exclusively.
+static std::shared_mutex cl_kernel_info_ids_mutex_;
+static std::unordered_map<std::string, uint64_t> cl_kernel_info_ids_;
+
+inline uint64_t GetClKernelInfoId(const std::string& full_name) {
+  {
+    std::shared_lock<std::shared_mutex> lock(cl_kernel_info_ids_mutex_);
+    auto it = cl_kernel_info_ids_.find(full_name);
+    if (it != cl_kernel_info_ids_.end()) {
+      return it->second;
+    }
+  }
+  std::unique_lock<std::shared_mutex> lock(cl_kernel_info_ids_mutex_);
+  // Another thread may have added the name since the shared lock was released.
+  auto [it, inserted] = cl_kernel_info_ids_.try_emplace(full_name, 0);
+  if (inserted) {
+    it->second = UniKernelInfoId::NewKernelInfoId();
+  }
+  return it->second;
+}
 
 // Names of all active OpenCL devices
 std::map<cl_device_id, std::pair<uint32_t, std::string>>& GetDevicesNameMap() {
@@ -1131,7 +1152,7 @@ class ClCollector {
         // Always the full name, as Level Zero writes it: the kernel info file has a row
         // per kernel and launch shape, whether or not the console shows the shapes.
         std::string full_name = options_.verbose ? std::move(name) : GetVerboseName(&(instance->props));
-        const uint64_t kernel_info_id = cl_kernel_info_ids_.GetKernelInfoId(full_name);
+        const uint64_t kernel_info_id = GetClKernelInfoId(full_name);
         ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended,
                                   std::move(full_name), kernel_info_id};
 

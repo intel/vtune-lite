@@ -18,6 +18,7 @@
 #include <shared_mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <type_traits>
 #include <vector>
 #include <cmath>
@@ -1101,8 +1102,29 @@ struct ZeKernelCommandProperties {
 // these will not go away when ZeCollector is destructed
 static std::shared_mutex kernel_command_properties_mutex_;
 static std::map<uint64_t, ZeKernelCommandProperties> *kernel_command_properties_ = nullptr;
-// The KernelInfoIds of the kernels launched through Level Zero (see UniKernelInfoId).
-static UniKernelInfoIdMap ze_kernel_info_ids_;
+// The KernelInfoIds of the kernels launched through Level Zero (see UniKernelInfoId), by full
+// kernel name. A name seen before is looked up under a shared lock; only a new name takes
+// the lock exclusively.
+static std::shared_mutex ze_kernel_info_ids_mutex_;
+static std::unordered_map<std::string, uint64_t> ze_kernel_info_ids_;
+
+inline uint64_t GetZeKernelInfoId(const std::string& full_name) {
+  {
+    std::shared_lock<std::shared_mutex> lock(ze_kernel_info_ids_mutex_);
+    auto it = ze_kernel_info_ids_.find(full_name);
+    if (it != ze_kernel_info_ids_.end()) {
+      return it->second;
+    }
+  }
+  std::unique_lock<std::shared_mutex> lock(ze_kernel_info_ids_mutex_);
+  // Another thread may have added the name since the shared lock was released.
+  auto [it, inserted] = ze_kernel_info_ids_.try_emplace(full_name, 0);
+  if (inserted) {
+    it->second = UniKernelInfoId::NewKernelInfoId();
+  }
+  return it->second;
+}
+
 static std::map<ze_kernel_handle_t, ZeKernelCommandProperties> *active_kernel_properties_ = nullptr;
 static std::map<uint64_t, ZeKernelCommandProperties> *active_command_properties_ = nullptr;
 // The kernel id the stall data knows a kernel by: that of its first creation, keyed by module id
@@ -1280,7 +1302,7 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
       str += shapes;
     }
     if (kernel_info_id != nullptr) {
-      *kernel_info_id = ze_kernel_info_ids_.GetKernelInfoId(str);
+      *kernel_info_id = GetZeKernelInfoId(str);
     }
     if (!detailed) {
       str.resize(name_size);
