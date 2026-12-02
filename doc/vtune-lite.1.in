@@ -197,6 +197,21 @@ instruction, and their Dependency is
 Valid only with
 .BR \-\-stall\-sampling .
 .TP
+.B \-\-capture\-assembly
+Write the assembly of every Level Zero kernel the application creates, one
+.I <device_id>.<pid>.<kernel_id>.asm
+file per kernel, to the
+.B asm
+directory beside the other output. The kernels are disassembled after the
+application exits, which needs the
+.B libiga64
+library of the Intel\*R Graphics Compiler. Valid with
+.B \-\-metric\-query
+or
+.BR \-\-metric\-sampling ;
+implied by
+.BR \-\-stall\-sampling .
+.TP
 .B \-\-capture\-source
 Copy the source files of the sampled kernels, as named by their line
 information, into the

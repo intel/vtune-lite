@@ -619,18 +619,21 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/
         DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/third_party
         COMPONENT VtuneLite_Runtime)
 # README.md, generated into the build tree so that the open-source release can
-# install it without the text marked for removal, and the images and example
-# files it refers to, under the same paths as in the repository. The links to
-# them are made relative to the installed README.md.
+# install it without the text marked for removal, and the images, the ITT guide
+# and the example files it refers to, under the same paths as in the
+# repository. The links to them are made relative to the installed README.md.
 include(${PROJECT_SOURCE_DIR}/cmake/OssStrip.cmake)
 vtune_lite_oss_strip("${PROJECT_SOURCE_DIR}/README.md"
                      "${PROJECT_BINARY_DIR}/install_docs/README.md"
                      "${VTUNE_LITE_OSS_STRIP_DOCS}"
-                     /doc/images/ /examples/kmdprobes/ /examples/metricconfig/)
+                     /doc/images/ /doc/itt.md /examples/kmdprobes/ /examples/metricconfig/)
 install(FILES ${PROJECT_BINARY_DIR}/install_docs/README.md
         DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}
         COMPONENT VtuneLite_Runtime)
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/doc/images
+        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/doc
+        COMPONENT VtuneLite_Runtime)
+install(FILES ${PROJECT_SOURCE_DIR}/doc/itt.md
         DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/doc
         COMPONENT VtuneLite_Runtime)
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/examples/kmdprobes

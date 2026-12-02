@@ -320,6 +320,7 @@ The options can be one or more of the following:
 --stall-sampling                              Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs
 --skip-def-info                               Skip the dependency analysis behind the stall report's Dependency column, which can take long
                                               for large kernels. Needs --stall-sampling
+--capture-assembly                            Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling
 --capture-source                              Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
@@ -591,6 +592,8 @@ The **--chrome-itt-logging** traces activities in applications instrumented usin
 
 ![ITT logging!](/doc/images/chrome_itt_logging.png)
 
+To instrument your own code, see [doc/itt.md](/doc/itt.md). It lists the ITT calls vtune-lite records and how they show up in the trace.
+
 The **--ccl-summary-report  [-r]** option outputs CCL call timing summary:
 ![CCL Call Timing!](/doc/images/ccl_summary_report.png)
 
@@ -814,6 +817,16 @@ src/sources.json
 A relative recorded path is looked up from the working directory of the run. A file that is not found, is not a regular file or is larger than 16 MiB is reported and skipped, and nothing is copied for kernels built without line information (**-g**).
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option.
+
+#### Capture Kernel Assembly
+
+With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-assembly** option writes the assembly of every Level Zero kernel the application creates, one file per kernel, to an **asm** directory beside the other output (`asm.<pid>[.<rank>]` in the current or **--output-dir-path** directory, or **asm** under the vtune-lite launcher sub-directory of the **--result-dir** directory):
+
+```sh
+$ vtune-lite -q --capture-assembly ./testapp
+```
+
+A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel(R) Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
 
 #### Sample Metrics of MPI Ranks
 
@@ -1277,7 +1290,7 @@ __itt_resume();
 // tracing is now activated
 ```
 
-If both environment variable **VTUNE_LITE_ENABLE_COLLECTION** and **__itt_pause()/__itt_resume()** are present, **__itt_pause()/__itt_resume()** takes precedence.
+If both environment variable **VTUNE_LITE_ENABLE_COLLECTION** and **__itt_pause()/__itt_resume()** are present, **__itt_pause()/__itt_resume()** takes precedence. The other ITT calls vtune-lite records are listed in [doc/itt.md](/doc/itt.md).
 
 Collection is disabled by default when the application is started (you have to use **--start-paused** to enable in-application control). However, you can set **VTUNE_LITE_ENABLE_COLLECTION** to 1 when vtune-lite is started to enable collection at the beginning, for example:
 
