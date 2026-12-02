@@ -13,7 +13,6 @@
 #include <level_zero/ze_api.h>
 #include <level_zero/zet_api.h>
 #include <level_zero/layers/zel_tracing_api.h>
-#include <level_zero/zet_intel_gpu_metric.h>
 #include "ze_loader.h"
 
 #include <algorithm>
@@ -42,6 +41,7 @@
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
+#include "source_capture.h"
 #include <inttypes.h>
 #include "ze_metrics_config.h"
 
@@ -676,33 +676,11 @@ class ZeMetricProfiler {
     EnumerateDevices(app_pid, dir);
   }
 
-  void GetStallSamplingIPMask(ze_driver_handle_t driver, zet_metric_group_handle_t group, uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
+  void GetStallSamplingIPMask(uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
     if (vendorId != 0x8086) {
       mask = UINT64_MAX;
       shift = 0;
       return;
-    }
-
-    //
-    // If level-zero driver supports zetIntelMetricTypeIpBitsExp, use it to get the IP mask and shift for stall sampling.
-    //
-    decltype(&zetIntelMetricTypeIpBitsExp) p_zetIntelMetricTypeIpBitsExp;
-    if (ZE_FUNC(zeDriverGetExtensionFunctionAddress)(driver, "zetIntelMetricTypeIpBitsExp", (void **)&p_zetIntelMetricTypeIpBitsExp) == ZE_RESULT_SUCCESS && p_zetIntelMetricTypeIpBitsExp != nullptr) {
-      uint32_t numAPIs = 0;
-      ze_result_t status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, nullptr);
-      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
-
-      std::vector<zet_intel_metric_type_ip_bits_exp_t> bits(numAPIs);
-      status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, bits.data());
-      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
-
-      for (uint32_t i = 0; i < numAPIs; i++) {
-        if (!strcmp(bits[i].calculationApiName, "zetMetricGroupCalculateMultipleMetricValuesExp")) {
-          mask = (bits[i].ipValidBits >= 64) ? UINT64_MAX : ((uint64_t(1) << bits[i].ipValidBits) - 1);
-          shift = bits[i].ipShiftLeftBitCount;
-          return;
-        }
-      }
     }
 
     shift = 3;
@@ -770,6 +748,12 @@ class ZeMetricProfiler {
         VTUNE_LITE_ASSERT(props.timerResolution != 0);
         VTUNE_LITE_ASSERT(props.kernelTimestampValidBits != 0);
 
+        if (stall_sampling) {
+          GetStallSamplingIPMask(props.vendorId, ip_version.ipVersion,
+			         desc->stall_sampling_ip_mask,
+			         desc->stall_sampling_ip_shift);
+        }
+
         desc->device_timer_frequency_ = props.timerResolution;
         desc->device_timer_mask_ = (props.kernelTimestampValidBits == 64) ? (std::numeric_limits<uint64_t>::max)() : ((1ull << props.kernelTimestampValidBits) - 1ull);
 
@@ -790,12 +774,6 @@ class ZeMetricProfiler {
           delete desc->metricsManager_;
           delete desc;
           continue;
-        }
-
-        if (stall_sampling) {
-          GetStallSamplingIPMask(driver, group, props.vendorId, ip_version.ipVersion,
-			         desc->stall_sampling_ip_mask,
-			         desc->stall_sampling_ip_shift);
         }
 
         zet_metric_group_properties_t metric_group_prop;
@@ -1052,6 +1030,10 @@ class ZeMetricProfiler {
     // Source locations, listing and defs (kernel_asm_writer.h); a kernel IGA refuses keeps
     // its source locations, and its rows report source and counts only.
     DisassembleKernel(binary, entry.first.second, props);
+    if (SourceCapture::Enabled() && !std::get<4>(props).empty()) {
+      // --capture-source: note the files slot 4's source locations name.
+      source_capture_.Add(std::get<4>(props));
+    }
 
     // The shared functions it calls: its relocations into the void program, then the
     // calls among shared functions. Only for a module that has them. Needs no
@@ -1475,12 +1457,8 @@ class ZeMetricProfiler {
       if (prologue.empty()) {
         prologue = FormatSharedFunctions(*module, *kernel, found);
       }
-      // And its binary beside it, for a viewer to read the debug information from.
-      if (WriteOutKernelAssembly(logger_factory_, disasm_dir, device->device_id_,
-                                 module->first.second, *kernel, prologue, epilogue)) {
-        WriteOutKernelBinary(logger_factory_, disasm_dir, device->device_id_,
-                             module->first.second, std::get<1>(*kernel), module->second);
-      }
+      WriteOutKernelAssembly(logger_factory_, disasm_dir, device->device_id_,
+                             module->first.second, *kernel, prologue, epilogue);
     }
 
     return true;
@@ -1747,6 +1725,7 @@ class ZeMetricProfiler {
       if (device->stall_sampling_) {
         if (!ComputeStallMetrics(device, metric_logger, raw_metrics)) {
           free(raw_metrics);
+          source_capture_.Finalize(*logger_factory_);  // copy what was seen so far
           return;
         }
       }
@@ -1759,6 +1738,8 @@ class ZeMetricProfiler {
       }
     }
     free (raw_metrics);
+    // Copy the sources every device's kernels named, once. A no-op without --capture-source.
+    source_capture_.Finalize(*logger_factory_);
     std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
     for (const auto& file : metric_files) {
       std::cerr << "[INFO] Device metrics are stored in " << file << std::endl;
@@ -2066,6 +2047,7 @@ class ZeMetricProfiler {
   std::string data_dir_name_;
   LoggerFactory* logger_factory_;
   bool idle_sampling_;
+  SourceCapture source_capture_;  // --capture-source, filled by ComputeStallMetrics
 };
 
 #endif // VTUNE_LITE_LEVEL_ZERO_METRICS_H_

@@ -1,7 +1,7 @@
 #ifndef VTUNE_LITE_VERSION_H_
 #define VTUNE_LITE_VERSION_H_
 
-#define VTUNE_LITE_VERSION  "3.0.0"
+#define VTUNE_LITE_VERSION  "2.4.1"
 
 std::string get_version();
 

@@ -19,6 +19,7 @@
 //   3  three modules, 9 kernels total,      9 created, 9 launched
 //   4  one module, 6 kernels in the binary, 3 created, 2 launched
 //   5  one module, 3 kernels sharing one non-inlined function, 3 created, 3 launched
+//   6  scenario 2 on gemm_multi_capture.spv, the same kernels built at test-build time
 //
 // Scenario 4 is the interesting one for attribution: it keeps three populations
 // deliberately different in size - kernels present in the module binary (6),
@@ -33,6 +34,12 @@
 // kernel has - a body interleaved with rows from the headers it calls into - and
 // it is what catches a tool that hands every kernel of a module the same source
 // lines: the mistake is invisible when each kernel's line table names one file.
+//
+// Scenario 6 exists for --capture-source, which copies the source files a kernel's line
+// table names. The checked-in modules name the paths of the machine they were built on,
+// so the test build compiles gemm_multi_capture.spv from test/resources/kernels/ with
+// ocloc (see CMakeLists.txt): its line tables name files that exist where the test
+// runs. Without ocloc it is not built and scenario 6 is skipped.
 //
 // Scenario 5 reproduces shared functions being dropped: its three kernels call one
 // function that is not inlined, so the function's code lives outside every kernel, in
@@ -58,11 +65,17 @@
 
 #define TILE_SIZE 16
 
-// Module binaries. Scenario 1 needs a module whose binary holds exactly one
-// kernel, which is why gemm_single.spv exists separately from gemm_multi.spv.
+// Module binaries, prebuilt and checked in; their sources are in test/resources/kernels/
+// (README.md there says how to rebuild them). Scenario 1 needs a module whose binary
+// holds exactly one kernel, which is why gemm_single.spv exists separately from
+// gemm_multi.spv.
 static const char* kSingleModule = "gemm_single.spv";
 static const char* kMultiModule = "gemm_multi.spv";
 static const char* kAuxModule = "gemm_aux.spv";
+
+// Scenario 6's module: gemm_multi.cl compiled when the test is built, not checked in.
+static const char* kMultiCaptureModule = "gemm_multi_capture.spv";
+static const int kCaptureScenario = 6;
 
 // Scenario 5's module: GEMM_Shared1/2/3 calling four shared helpers (the call graph is
 // in gemm_shared.cl), one of which calls another and one of which no kernel calls.
@@ -70,9 +83,8 @@ static const char* kAuxModule = "gemm_aux.spv";
 // helper rather than in a kernel.
 //
 // A .spv cannot carry comments, so this is how gemm_shared.spv was generated (ocloc
-// 26.22.38646.6, IGC libigc.so.2.36.3), from gemm_shared.cl beside this file. The
-// source is checked in, unlike the other modules', because the stall report's Source
-// column names it. Run in this directory, so the debug info names the checked-in file:
+// 26.22.38646.6, IGC libigc.so.2.36.3), from gemm_shared.cl beside this file (the other
+// modules' sources are in test/resources/kernels/). Run in this directory:
 //
 //   ocloc compile -file gemm_shared.cl -spv_only -options "-g -cl-std=CL2.0" -output gemm_shared -output_no_suffix
 //
@@ -164,8 +176,8 @@ static ze_module_handle_t CreateModule(ze_context_handle_t context, ze_device_ha
   std::vector<uint8_t> binary = utils::LoadBinaryFile(utils::GetExecutablePath() + module_name);
   if (binary.size() == 0) {
     std::cout << "[ERROR] Unable to find module " << module_name
-              << ". The prebuilt .spv files are checked in beside this test's source and"
-                 " copied next to the executable at build time." << std::endl;
+              << ". The .spv files are copied (or, for " << kMultiCaptureModule
+              << ", compiled) next to the executable at build time." << std::endl;
     return nullptr;
   }
 
@@ -447,12 +459,19 @@ static ScenarioPlan GetScenarioPlan(int scenario) {
                 {},
                 kSharedModuleBuildFlags,
                 true}}};
+    case kCaptureScenario:
+      // Scenario 2's kernels from a module compiled where the test was built, so the
+      // files its line tables name exist here for --capture-source to copy.
+      return {"scenario 2 on the module built at test-build time (for --capture-source)",
+              {{kMultiCaptureModule,
+                {&kGemm, &kGemmTiled, &kGemmScaled, &kGemmBias, &kGemmExtra, &kGemmCall},
+                {}}}};
     default:
       return {nullptr, {}};
   }
 }
 
-static const int kNumScenarios = 5;
+static const int kNumScenarios = 6;
 
 static void PrintScenarios() {
   std::cout << "Scenarios:" << std::endl;
@@ -572,7 +591,7 @@ static bool RunScenario(int scenario, ze_device_handle_t device, ze_driver_handl
 
 static void PrintUsage() {
   std::cout << "Usage: gemm_stall_sampling [options]" << std::endl
-            << "  --scenario N     scenario to run, 1-5 (default 1)" << std::endl
+            << "  --scenario N     scenario to run, 1-6 (default 1)" << std::endl
             << "  --size N         matrix dimension, N x N (default 256)" << std::endl
             << "  --iterations N   repeats of the whole scenario (default 4)" << std::endl
             << "  --list           list the scenarios and exit" << std::endl
@@ -639,6 +658,16 @@ int main(int argc, char* argv[]) {
     PrintScenarios();
     return 1;
   }
+
+#ifdef GEMM_STALL_SAMPLING_NO_OCLOC
+  if (scenario == static_cast<unsigned>(kCaptureScenario)) {
+    // Exit status 77: the test harness reports the test as skipped on this platform.
+    std::cout << "Scenario " << kCaptureScenario << " skipped: no OpenCL C compiler (ocloc) was"
+              << " found when this test was built, so " << kMultiCaptureModule
+              << " was not built" << std::endl;
+    return 77;
+  }
+#endif
 
   ze_result_t status = zeInit(ZE_INIT_FLAG_GPU_ONLY);
   if (status != ZE_RESULT_SUCCESS) {
