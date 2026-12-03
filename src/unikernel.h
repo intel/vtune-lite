@@ -51,7 +51,7 @@ class UniKernelInstanceId{
 // still unique in the process, across runtimes and all devices of a legacy report.
 class UniKernelInfoId{
   public:
-    static uint64_t NewKernelInfoId(void) {
+    static uint64_t GetKernelInfoId(void) {
         return next_kernel_info_id_.fetch_add(1, std::memory_order::memory_order_relaxed);
     }
 
