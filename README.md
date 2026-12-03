@@ -17,7 +17,7 @@ handled once reported in [doc/vulnerability_handling.md](doc/vulnerability_handl
 
 ## Migrating from unitrace
 
-Intel® VTune™ Lite 2.4.1 is the former unitrace tool, renamed. The old names are not kept as aliases, so scripts and environment settings must be updated:
+Intel® VTune™ Lite 3.0.0 is the former unitrace tool, renamed. The old names are not kept as aliases, so scripts and environment settings must be updated:
 
 | unitrace | vtune-lite |
 |---|---|
@@ -319,7 +319,6 @@ The options can be one or more of the following:
 --gen-metric-config <filename>                Generate a metric configuration file template with all supported predefined and programmable metrics
 --stall-sampling                              Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs
 --capture-assembly                            Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling
---capture-source                              Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
                                               by --device-list
@@ -675,8 +674,7 @@ Different profiling data is stored in different files. The table below shows the
 | --ccl-summary-report | ccl_summary_report.txt |
 | -t | device_timeline.txt |
 | -k/-q/--stall-sampling | metrics_<device_id>.csv and kernelinfo_<device_id>.csv |
-| --stall-sampling | asm/<device_id>.<pid>.<kernel_id>.asm |
-| --capture-source | src/<source path>, src/sources.json |
+| --stall-sampling | asm/<device_id>.<pid>.<kernel_id>.asm, asm/<device_id>.<pid>.<kernel_id>.bin |
 | --chrome-kmd-logging | oskmd.json |
 
 > [!NOTE]
@@ -798,31 +796,7 @@ Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], ControlS
 
 The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its kernel info row). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
 
-The report and the `.asm` files name each source as the line information recorded it at build time, and a viewer reads that file from disk as it is now, so after the sources change the lines no longer match. The **--capture-source** option keeps the text that was compiled together with the result: every source file the sampled kernels' line information names is copied into the result directory's `src` subdirectory (`src.<pid>` or `src.<pid>.<rank>` next to the **-o** file otherwise, like `asm`). Each copy is named by its file and parent folder, and gets more parent folders only when two different files would otherwise share a name (or a number, as in `foo_2.h`, when the folders run out). With kernels in `/home/me/proj/gemm/kernel.cpp` and `/home/me/proj/conv/kernel.cpp` and a SYCL header inlined into them:
-
-```
-src/gemm/kernel.cpp
-src/conv/kernel.cpp
-src/common/tile.h
-src/sycl/accessor.hpp
-src/sources.json
-```
-
-`sources.json` maps each recorded path to its copy, so a viewer finds the copy without guessing:
-
-```json
-{
-  "schemaVersion": 1,
-  "sources": {
-    "/home/me/proj/gemm/kernel.cpp": "gemm/kernel.cpp",
-    "/home/me/proj/conv/kernel.cpp": "conv/kernel.cpp",
-    "/home/me/proj/common/tile.h": "common/tile.h",
-    "/opt/intel/oneapi/compiler/2025.2/include/sycl/accessor.hpp": "sycl/accessor.hpp"
-  }
-}
-```
-
-A relative recorded path is looked up from the working directory of the run. A file that is not found, is not a regular file or is larger than 16 MiB is reported and skipped, and nothing is copied for kernels built without line information (**-g**).
+Beside each `.asm` file is a `.bin` file of the same name: the binary of the GPU module the kernel is in, as the driver returned it. For a kernel built with **-g** it holds the debug information (DWARF), where a viewer finds the full paths of the kernel's source files. A module keeps the code and the debug information of all its kernels together, so the file is the whole module. When several kernels of one module are sampled, their `.bin` files are one file under several names (hard links), so the module takes disk space once: `0.12.120.bin` and `0.12.122.bin` are the same file when kernels 120 and 122 are in one module. Where the file system has no hard links, each is a full copy. Copying the result directory with `cp -a`, `rsync -H` or `tar` keeps the links, and other tools make full copies.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option.
 
@@ -834,7 +808,7 @@ With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-asse
 $ vtune-lite -q --capture-assembly ./testapp
 ```
 
-A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel(R) Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
+A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel(R) Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
 
 #### Sample Metrics of MPI Ranks
 

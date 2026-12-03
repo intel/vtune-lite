@@ -11,12 +11,10 @@ Dependency columns are internally consistent. More checks (per-scenario kernel
 coverage) are meant to be added as functions in CHECKS below, without restructuring
 anything else.
 
-Only the metrics file is read; of the .asm files only the location of their directory
-is checked - see CHECKS for why. The one exception is scenario 5's
-shared-function-calls and shared-function-lines, which read only the "Calls shared
-functions" and "Shared function" sections. With
---capture-source, the copied sources and their manifest are compared against the
-sources that exist on this machine (source-capture).
+Only the metrics file is read. Of the .asm and .bin files only their directory and
+that each .asm has its .bin are checked - see CHECKS for why. The one exception is
+scenario 5's shared-function-calls and shared-function-lines, which read only the
+"Calls shared functions" and "Shared function" sections.
 
 Scenario 5 adds checks for functions that are not inlined and so live in the
 module's Intel_Symbol_Table_Void_Program instead of in a kernel:
@@ -67,9 +65,7 @@ empty result would silently pass and the test would be worthless.
 import argparse
 import collections
 import csv
-import filecmp
 import glob
-import json
 import os
 import re
 import sys
@@ -78,10 +74,6 @@ import sys
 # ".metrics" before the extension (see LegacyLoggerFactory::GetMetricsFileName),
 # giving e.g. output_stall_sampling_gemm_stall_sampling_scenario1.metrics.12345.txt
 METRICS_GLOB = "*.metrics.*"
-
-# The manifest --capture-source writes beside the copied sources (see
-# SourceCapture::WriteManifest): recorded path -> copy, relative to its directory.
-SOURCES_MANIFEST = "sources.json"
 
 # The vtune-lite command run_test.py passed after --cmd, for a check that depends on a
 # flag in it. Set by main(); None when the command is not known.
@@ -917,101 +909,49 @@ def check_shared_function_lines(path):
     return True, f"{checked} shared-function listing(s) map to their own source lines"
 
 
-def split_source_path(value):
-    """The file of a Source cell, "<file>:<line>[:<column>]", spelled as the report
-    spells it, directory included. None if the cell is not a source location.
+def check_asm_binaries(path):
+    """Every .asm file has its kernel's binary beside it, an ELF file.
 
-    split_source reduces the file to its base name, which the capture check cannot
-    use: the manifest is keyed by the recorded spelling.
-    """
-    parts = value.split(":")
-    position = 0
-    while len(parts) > 1 and position < 2 and parts[-1].isdigit():
-        parts.pop()
-        position += 1
-    if position == 0:
-        return None
-    return ":".join(parts)
-
-
-def check_source_capture(path):
-    """With --capture-source, every recorded source that exists here has a copy.
-
-    The copies go to src.<pid>[.<rank>] next to the report (see
-    LoggerFactory::GetSourceDirPath), with sources.json mapping each recorded path to
-    its copy, relative to that directory. Only a recorded file that exists on this
-    machine can have been copied, so only those must be in the manifest, with a copy
-    of the same content. The manifest itself must be well formed whatever the sources:
-    every entry inside the directory and pointing at a file that exists. Without
-    --capture-source in the command there is nothing to check, and without any
-    recorded source on this machine no src directory is expected at all.
+    vtune-lite writes <device>.<pid>.<kernel id>.bin next to each .asm: the module the
+    kernel is in, with its debug information, for a viewer to read source paths from
+    (see ZeMetricProfiler::WriteOutKernelBinary). Kernels of one module share one file
+    through hard links where the file system allows, which is not checked here.
 
     Returns (passed, message).
     """
-    if _CMD is None or "--capture-source" not in _CMD:
-        return True, "not a --capture-source run, nothing to check"
-    recorded = []
-    for _, fields in iter_data_rows(path):
-        source = split_source_path(fields[SOURCE_COLUMN])
-        if source is not None and source not in recorded:
-            recorded.append(source)
-    on_disk = [source for source in recorded if os.path.isfile(source)]
-
-    located = legacy_artifact_dirs(path, "src")
+    if not kernel_blocks(path):
+        return True, "no kernel blocks, so no disassembly expected"
+    located = legacy_artifact_dirs(path, "asm")
     if located is None:
         return True, f"{os.path.basename(path)} is not a legacy metrics file name; nothing to check"
     parent, names = located
-    src_dir = None
-    for candidate in names:
-        if os.path.isdir(os.path.join(parent, candidate)):
-            src_dir = os.path.join(parent, candidate)
-            break
-    if src_dir is None:
-        if not on_disk:
-            return True, "no recorded source exists here, so no src directory expected"
-        return False, (f"{len(on_disk)} recorded source(s) exist here but none of "
-                       f"{', '.join(names)} found in {parent}")
-
-    manifest_path = os.path.join(src_dir, SOURCES_MANIFEST)
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as handle:
-            manifest = json.load(handle)
-    except (OSError, ValueError) as e:
-        return False, f"cannot read {manifest_path}: {e}"
-    sources = manifest.get("sources") if isinstance(manifest, dict) else None
-    if not isinstance(sources, dict) or not sources:
-        return False, f"{manifest_path} has no \"sources\" object with entries"
-    for recorded_path, copy in sources.items():
-        if (not isinstance(copy, str) or not copy or os.path.isabs(copy)
-                or ".." in copy.split("/")):
-            return False, (f"{manifest_path} maps {recorded_path!r} to {copy!r}, "
-                           "not a path inside the directory")
-        if not os.path.isfile(os.path.join(src_dir, copy)):
-            return False, f"{manifest_path} maps {recorded_path!r} to {copy}, which does not exist"
-
-    missing = [source for source in on_disk if source not in sources]
-    if missing:
-        return False, (f"{len(missing)} recorded source(s) exist here but are not in "
-                       f"{manifest_path}: {', '.join(missing[:3])}")
-    for source in on_disk:
-        copy = os.path.join(src_dir, sources[source])
-        if not filecmp.cmp(source, copy, shallow=False):
-            return False, f"{copy} differs from {source}"
-    return True, (f"{len(sources)} source(s) in {os.path.basename(src_dir)}, "
-                  f"{len(on_disk)} compared with the original")
+    folders = [os.path.join(parent, name) for name in names
+               if os.path.isdir(os.path.join(parent, name))]
+    if not folders:
+        return True, "no asm directory, which asm-dir reports"
+    asm_files = sorted(glob.glob(os.path.join(folders[0], "*.asm")))
+    for asm in asm_files:
+        binary = asm[:-len(".asm")] + ".bin"
+        try:
+            with open(binary, "rb") as handle:
+                magic = handle.read(4)
+        except OSError:
+            return False, f"{os.path.basename(asm)} has no {os.path.basename(binary)} beside it"
+        if magic != b"\x7fELF":
+            return False, f"{os.path.basename(binary)} is not an ELF file"
+    return True, f"{len(asm_files)} .asm file(s), each with its ELF .bin"
 
 
 # Checks run against every metrics file found. Each entry is (name, function),
 # where the function takes a path and returns (passed, message). Add new checks
 # here.
 #
-# Only the metrics file is read. Of the per-kernel .asm files the run also writes,
-# only the location of their directory is checked (asm-dir): their layout is not
-# settled yet, and a test pinning it would have to be rewritten with every change.
-# The exceptions are shared-function-calls and shared-function-lines, which read only
-# the sections they need.
-# The captured sources (source-capture) are compared with their originals, since the
-# copy is the whole point of them.
+# Only the metrics file is read. Of the per-kernel .asm and .bin files the run also
+# writes, only their directory (asm-dir) and that each .asm has an ELF .bin
+# (asm-binary) are checked: their layout is not settled yet, and a test pinning it
+# would have to be rewritten with every change. The exceptions are
+# shared-function-calls and shared-function-lines, which read only the sections they
+# need.
 #
 # header and has-data-rows come first: they are the two that cannot pass when the
 # report is unreadable, so they diagnose it before the rest report "nothing to check".
@@ -1027,7 +967,7 @@ CHECKS = [
     ("shared-functions-attributed", check_shared_functions_attributed),
     ("shared-function-calls", check_shared_function_calls),
     ("shared-function-lines", check_shared_function_lines),
-    ("source-capture", check_source_capture),
+    ("asm-binary", check_asm_binaries),
 ]
 
 

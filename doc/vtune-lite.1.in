@@ -224,13 +224,6 @@ or
 implied by
 .BR \-\-stall\-sampling .
 .TP
-.B \-\-capture\-source
-Copy the source files of the sampled kernels, as named by their line
-information, into the
-.B src
-subdirectory of the result directory. Needs
-.BR \-\-stall\-sampling .
-.TP
 .BI \-\-group " metric-group" ", " \-g " metric-group"
 Hardware metric group to collect (default
 .BR ComputeBasic ).
@@ -517,11 +510,11 @@ vtune-lite \-q \-g VectorEngine ./myapp
 .RE
 .fi
 .PP
-Execution unit stall sampling with the kernel sources captured:
+Execution unit stall sampling into a result directory:
 .PP
 .nf
 .RS
-vtune-lite \-\-stall\-sampling \-\-capture\-source \-\-result\-dir ./stalls ./myapp
+vtune-lite \-\-stall\-sampling \-\-result\-dir ./stalls ./myapp
 .RE
 .fi
 .PP

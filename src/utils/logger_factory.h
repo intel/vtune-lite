@@ -120,15 +120,6 @@ public:
     // loop rather than calling it per file.
     std::string GetDisasmDirPath() const;
 
-    // Directory for the captured source files (--capture-source), "src" beside "asm"
-    // and qualified the same way. Created on first use, like GetDisasmDirPath().
-    std::string GetSourceDirPath() const;
-
-    // Creates dir and its missing parents, owner-only. Public so the source capture
-    // can create a copy's folders under GetSourceDirPath(), e.g. "src/sycl".
-    // Returns false if the directory is not there afterwards.
-    bool CreateDirectory(const std::string& dir) const;
-
     // Name of one kernel's disassembly artifact in disasm_dir:
     //   <disasm_dir>/<device_id>.<pid>.<kernel_id>.<ext>
     //
@@ -144,6 +135,10 @@ public:
     // artifacts would silently overwrite another's with the wrong kernel's disassembly.
     std::string GetDisasmFileName(const std::string& disasm_dir, int32_t device_id, uint32_t pid,
                                   uint64_t kernel_id, const std::string& ext) const;
+
+    // Makes path a second name of the file existing (a hard link), removing any file
+    // already at path. Returns false where links are not possible
+    static bool LinkFile(const std::string& existing, const std::string& path);
 
     // Base name of one dumped module binary in the data directory:
     //   [.]module[._]<pid>.<index>.bin
@@ -215,8 +210,11 @@ protected:
     static std::string SanitizePathComponent(const std::string& value, const char* fallback);
     explicit LoggerFactory(uint32_t app_id);
     // Creates the subfolder <name> next to the run's reports and returns its path.
-    // Example: "src" gives <result dir>/src, or src.<pid>[.<rank>] beside the -o file.
+    // Example: "asm" gives <result dir>/asm, or asm.<pid>[.<rank>] beside the -o file.
     std::string GetArtifactDirPath(const std::string& name) const;
+    // Creates dir and its missing parents, owner-only. Returns false if the directory
+    // is not there afterwards.
+    bool CreateDirectory(const std::string& dir) const;
     std::shared_ptr<UniLogger> GetLoggerImpl(LoggerType type, int32_t device_id, bool lazy_flush, bool lock_free, bool binary = false) const;
     void RemoveDirectoryIfEmpty(const std::string& dir) const;
     void SetAppId(uint32_t app_id) {app_id_ = app_id;}
@@ -239,11 +237,9 @@ protected:
     const std::string app_path_name_;  // sanitized: for output paths only
     const std::string rank_;
     std::string dir_path_; // Directory path for output, empty by default
-    // Set by GetDisasmDirPath() and GetSourceDirPath() to the directory each created,
-    // so that a subclass can clean it up without calling the method again and
-    // re-creating it.
+    // Set by GetDisasmDirPath() to the directory it created, so that a subclass can
+    // clean it up without calling the method again and re-creating it.
     mutable std::string disasm_dir_path_;
-    mutable std::string source_dir_path_;
     mutable std::mutex mutex_;
     mutable std::map<std::tuple<LoggerType, int32_t, bool>, std::shared_ptr<UniLogger>> loggers_;
 };
