@@ -224,8 +224,6 @@ macro(VtuneLiteGetComputeRuntimeHeaders TARGET)
                       opencl/extensions/public/cl_ext_private.h
                       level_zero/include/level_zero/ze_stypes.h
                       level_zero/include/level_zero/ze_intel_gpu.h
-                      level_zero/include/level_zero/ze_intel_results.h
-                      level_zero/include/level_zero/zet_intel_gpu_metric.h
                       level_zero/include/level_zero/driver_experimental/zex_graph.h)
         if (NOT EXISTS "${VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR}/${_header}")
           message(FATAL_ERROR
@@ -258,7 +256,7 @@ macro(VtuneLiteGetComputeRuntimeHeaders TARGET)
       cl_ext_private.h)
     set(_l0_include "${_cr_src}/level_zero/include/level_zero")
     VtuneLiteCopyFiles("${_l0_include}" "${COMPUTE_RUNTIME_INC_PATH}/level_zero"
-      ze_stypes.h ze_intel_gpu.h ze_intel_results.h zet_intel_gpu_metric.h)
+      ze_stypes.h ze_intel_gpu.h)
     file(GLOB _zex_headers RELATIVE "${_l0_include}/driver_experimental"
       "${_l0_include}/driver_experimental/zex_*.h")
     VtuneLiteCopyFiles("${_l0_include}/driver_experimental"

@@ -13,7 +13,6 @@
 #include <level_zero/ze_api.h>
 #include <level_zero/zet_api.h>
 #include <level_zero/layers/zel_tracing_api.h>
-#include <level_zero/zet_intel_gpu_metric.h>
 #include "ze_loader.h"
 
 #include <algorithm>
@@ -676,33 +675,11 @@ class ZeMetricProfiler {
     EnumerateDevices(app_pid, dir);
   }
 
-  void GetStallSamplingIPMask(ze_driver_handle_t driver, zet_metric_group_handle_t group, uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
+  void GetStallSamplingIPMask(uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
     if (vendorId != 0x8086) {
       mask = UINT64_MAX;
       shift = 0;
       return;
-    }
-
-    //
-    // If level-zero driver supports zetIntelMetricTypeIpBitsExp, use it to get the IP mask and shift for stall sampling.
-    //
-    decltype(&zetIntelMetricTypeIpBitsExp) p_zetIntelMetricTypeIpBitsExp;
-    if (ZE_FUNC(zeDriverGetExtensionFunctionAddress)(driver, "zetIntelMetricTypeIpBitsExp", (void **)&p_zetIntelMetricTypeIpBitsExp) == ZE_RESULT_SUCCESS && p_zetIntelMetricTypeIpBitsExp != nullptr) {
-      uint32_t numAPIs = 0;
-      ze_result_t status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, nullptr);
-      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
-
-      std::vector<zet_intel_metric_type_ip_bits_exp_t> bits(numAPIs);
-      status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, bits.data());
-      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
-
-      for (uint32_t i = 0; i < numAPIs; i++) {
-        if (!strcmp(bits[i].calculationApiName, "zetMetricGroupCalculateMultipleMetricValuesExp")) {
-          mask = (bits[i].ipValidBits >= 64) ? UINT64_MAX : ((uint64_t(1) << bits[i].ipValidBits) - 1);
-          shift = bits[i].ipShiftLeftBitCount;
-          return;
-        }
-      }
     }
 
     shift = 3;
@@ -770,6 +747,12 @@ class ZeMetricProfiler {
         VTUNE_LITE_ASSERT(props.timerResolution != 0);
         VTUNE_LITE_ASSERT(props.kernelTimestampValidBits != 0);
 
+        if (stall_sampling) {
+          GetStallSamplingIPMask(props.vendorId, ip_version.ipVersion,
+			         desc->stall_sampling_ip_mask,
+			         desc->stall_sampling_ip_shift);
+        }
+
         desc->device_timer_frequency_ = props.timerResolution;
         desc->device_timer_mask_ = (props.kernelTimestampValidBits == 64) ? (std::numeric_limits<uint64_t>::max)() : ((1ull << props.kernelTimestampValidBits) - 1ull);
 
@@ -790,12 +773,6 @@ class ZeMetricProfiler {
           delete desc->metricsManager_;
           delete desc;
           continue;
-        }
-
-        if (stall_sampling) {
-          GetStallSamplingIPMask(driver, group, props.vendorId, ip_version.ipVersion,
-			         desc->stall_sampling_ip_mask,
-			         desc->stall_sampling_ip_shift);
         }
 
         zet_metric_group_properties_t metric_group_prop;

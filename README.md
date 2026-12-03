@@ -2,8 +2,8 @@
 
 ## Introduction
 
-Intel® VTune™ Lite (command `vtune-lite`) is a performance tool for Intel® oneAPI applications. It traces and profiles host/device activities, interactions, and hardware utilization for
-Intel® GPU applications.
+Intel® VTune™ Lite (command `vtune-lite`) is a performance tool for Intel(R) oneAPI applications. It traces and profiles host/device activities, interactions, and hardware utilization for
+Intel(R) GPU applications.
 
 <!-- OSS-STRIP-BEGIN -->
 Security properties, secure defaults and the settings that widen the tool's
@@ -33,25 +33,25 @@ Intel® VTune™ Lite 3.0.0 is the former unitrace tool, renamed. The old names 
 | `import uniview`, `import analyzeperfmetrics`, `import mergetrace`, ... from `scripts/` | `from vtune_lite_tools import view, perfmetrics, mergetrace, ...` with `share/vtune-lite/python` (or `scripts/`) on `sys.path`; see [Command-line tools and their Python modules](#command-line-tools-and-their-python-modules) |
 | `combined_trace*.json` written by `uniview.py` | same file names, written by `vtune-lite-view` |
 
-The command-line options are unchanged. The earlier history of the tool, under the old name, is in [intel/pti-gpu](https://github.com/intel/pti-gpu) under `tools/unitrace`.
+The command-line options are unchanged. The repository history and the `unitrace-v*` tags keep the old name.
 
 ## Supported Platforms
 
 - Linux
 - Windows
-- Intel® oneAPI Base Toolkits
-- Intel® GPUs
+- Intel(R) oneAPI Base Toolkits
+- Intel(R) GPUs
 
 ## Requirements
 
 - CMake 3.22 or above (CMake versions prior to 3.22 are not fully tested or validated)
 - C++ compiler with C++17 support
-- Intel® oneAPI Base Toolkits
+- Intel(R) oneAPI Base Toolkits
 - Python 3.10 or later
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
-- Intel® MPI (optional)
+- Intel(R) MPI (optional)
 
 ## Build and Install
 
@@ -61,8 +61,8 @@ helpers in `test/utils/`, and its CMake helpers and header-fetch scripts in
 repository-level `utils/`, `tools/utils/` or `build_utils/` directories.
 
 ```sh
-set up Intel® oneAPI environment
-set up Intel® MPI Environment (optional)
+set up Intel(R) oneAPI environment
+set up Intel(R) MPI Environment (optional)
 ```
 
 ### Linux
@@ -214,8 +214,6 @@ If the tests are already built and rebuilding the tests is not needed, you can u
 ```sh
 python test_vtune_lite.py --run
 ```
-
-**--run** first removes the earlier logs, results and metric scratch of the selected tests (all tests when **--test-name** is omitted), so a report left by an earlier run cannot decide the outcome of this one. The workload build tree is kept. Do not share an output directory (**--output-dir**) between concurrent runs. **--run** stops before deleting anything if the test binaries or vtune-lite are missing.
 
 The test workloads are built incrementally in **test/cpp_test/build** and then
 installed into the vtune-lite build directory, so a clean vtune-lite build does not
@@ -576,7 +574,7 @@ The **--chrome-mpi-logging** traces MPI activities
 
 The **--chrome-syclrt-logging** traces SYCL runtime activities.
 
-The **--chrome-ur-logging** traces Unified Runtime (UR) activities. Unified Runtime is the implementation layer beneath the SYCL runtime (the modern successor to the SYCL Plugin Interface), so this option is primarily useful for Intel® GPU software stack developers.
+The **--chrome-ur-logging** traces Unified Runtime (UR) activities. Unified Runtime is the implementation layer beneath the SYCL runtime (the modern successor to the SYCL Plugin Interface), so this option is primarily useful for Intel GPU software stack developers.
 
 The **--chrome-sycl-logging** traces both SYCL runtime and Unified Runtime activities. It is kept for backward compatibility and is equivalent to passing both **--chrome-syclrt-logging** and **--chrome-ur-logging**.
 
@@ -587,7 +585,7 @@ The **--chrome-ccl-logging** traces CCL runtime activities
 
 Similarly, one can use **--chrome-dnn-logging** for oneDNN.
 
-The **--chrome-itt-logging** traces activities in applications instrumented using Intel® Instrumentation and Tracing Technology APIs
+The **--chrome-itt-logging** traces activities in applications instrumented using Intel(R) Instrumentation and Tracing Technology APIs
 
 ![ITT logging!](/doc/images/chrome_itt_logging.png)
 
@@ -764,7 +762,7 @@ The **--metric-sampling [-k]** option alone samples all devices, but it can be u
 
 #### Sample Stalls at Instruction Level
 
-The **--stall-sampling** option works on Intel® Data Center GPU Max Series and later products.
+The **--stall-sampling** option works on Intel(R) Data Center GPU Max Series and later products.
 
 The metrics file holds one section per kernel. Each section has two subsections: a subsection of the kernel's name, the pid of the process and its kernel id, followed by a subsection of the stall data with one row per sampled instruction:
 
@@ -798,7 +796,7 @@ With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-asse
 $ vtune-lite -q --capture-assembly ./testapp
 ```
 
-A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
+A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel(R) Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
 
 #### Sample Metrics of MPI Ranks
 
@@ -861,7 +859,7 @@ programmable{                    # optional, at most once
 * A parameter value must be one of the valid values of the parameter on the device. The template lists them in a **# Valid values:** comment, e.g. **0:11,16:31** means 0 to 11 and 16 to 31. If the device reports no valid values for a parameter, the value is passed to the driver, which checks it.
 * At most one parameter of a programmable metric can be a range list. The metric is created once for every value in the list, so **Disaggregation=[0:3]** creates the metrics of XeCore 0, 1, 2 and 3.
 
-The examples below use the names and valid values of an Intel® Arc™ B-Series GPU (BMG G31, device ID 0xE221). Other GPUs, and even other boards of the same model (the available XeCores differ), can differ: use **--gen-metric-config** to get the list for your device.
+The examples below use the names and valid values of an Intel(R) Arc(TM) B-Series GPU (BMG G31, device ID 0xE221). Other GPUs, and even other boards of the same model (the available XeCores differ), can differ: use **--gen-metric-config** to get the list for your device.
 
 Example selecting a predefined metric group:
 

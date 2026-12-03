@@ -16,51 +16,63 @@ import json
 import fuzz_tests
 import test_layout
 
-def _remove_path(path):
-    """Removes a file, a symbolic link or a folder; returns an error text or None."""
-    try:
-        if os.path.islink(path) or os.path.isfile(path):
-            os.unlink(path)
-        else:
-            shutil.rmtree(path)
-    except OSError as e:
-        return str(e)
-    return None
-
 def clean_up_testing_folder(output_dir, test_names=None):
     """Remove previous logs and results under output_dir: everything, or only
     those of test_names (tests.txt names, already expanded from a glob).
-    The workload build tree is left alone so rebuilds stay incremental.
-    Returns 0, or 1 when something could not be removed."""
+    The workload build tree is left alone so rebuilds stay incremental."""
     logs_folder = test_layout.logs_dir(output_dir)
     result_folder = test_layout.results_dir(output_dir)
     scratch_folder = test_layout.metric_scratch_dir(output_dir)
-
+    
+    cleanup_status = True
+    
     if test_names is not None:
-        targets = []
         for test_name in test_names:
-            # This test's per-scenario <name>.<scenario>.log files
-            if os.path.isdir(logs_folder):
-                targets += [os.path.join(logs_folder, item)
-                            for item in sorted(os.listdir(logs_folder))
-                            if item.startswith(f"{test_name}.")]
-            # The test's results/<name> and metric_scratch/<name> folders
-            targets += [test_layout.results_dir(output_dir, test_name),
-                        test_layout.metric_scratch_dir(output_dir, test_name)]
-    else:
-        # All logs, results and metric scratch folders
-        targets = [logs_folder, result_folder, scratch_folder]
+            # Remove this test's per-scenario <name>.<scenario>.log files
+            if os.path.exists(logs_folder):
+                for item in os.listdir(logs_folder):
+                    if item.startswith(f"{test_name}."):
+                        item_path = os.path.join(logs_folder, item)
+                        if os.path.isfile(item_path):
+                            os.remove(item_path)
+                            print(f"Removed file: {item_path}")
+                        elif os.path.isdir(item_path):
+                            shutil.rmtree(item_path, ignore_errors=False)
+                            print(f"Removed folder: {item_path}")
 
-    cleanup_status = 0
-    for path in targets:
-        if not os.path.lexists(path):
-            continue
-        print(f"Removing {path}")
-        error = _remove_path(path)
-        if error:
-            print(f"[ERROR] Unable to delete '{path}': {error}")
-            cleanup_status = 1
-    return cleanup_status
+            # Remove the test's results/<name> and metric_scratch/<name> folders
+            for folder in (test_layout.results_dir(output_dir, test_name),
+                           test_layout.metric_scratch_dir(output_dir, test_name)):
+                if not os.path.exists(folder):
+                    continue
+                print(f"Removing folder {folder}")
+                shutil.rmtree(folder, ignore_errors=False)
+                if not os.path.exists(folder):
+                    print(f"[INFO] Successfully removed folder: {folder}")
+                else:
+                    print(f"[ERROR] Unable to delete the folder '{folder}'.")
+                    cleanup_status = False
+
+            print(f"[INFO] Cleaned up folders for test: {test_name}")
+    else:
+        # Clean up all logs, results and metric scratch folders
+        for folder in (logs_folder, result_folder, scratch_folder):
+            if os.path.exists(folder):
+                print("Removing folder " + folder)
+                shutil.rmtree(folder, ignore_errors=False)
+
+            # Verify if the folder was successfully removed
+            if not os.path.exists(folder):
+                print(f"[INFO] Successfully removed folder : {folder}")
+            else:
+                print(f"[ERROR] Unable to delete the folder '{folder}'.")
+                cleanup_status = False
+
+    if cleanup_status == False:
+        return 1
+    else:
+        return 0
+
 
 def build(test_dir, test_name=None, vtune_lite_build_dir=None):
     """Build the test project in <test_dir>/build and install the binaries
@@ -599,10 +611,7 @@ def parse_arguments():
     parser.add_argument(
         "--run",
         action="store_true",
-        help="Run tests only, without building. Removes the earlier logs, results "
-             "and metric scratch of the selected tests (all tests when "
-             "--test-name is omitted) first, so do not share an output "
-             "directory between concurrent runs."
+        help="Run tests only."
     )
     parser.add_argument(
         "--test-name",
@@ -704,28 +713,15 @@ def run_group(args, test_group):
     output_dir = test_layout.output_dir(args.vtune_lite_build_dir, os.path.basename(test_dir),
                                         args.output_dir)
 
-    # Also before a --run: the checkers validate every report they find in a
-    # test's results folder, so one left by an earlier run (another pid, or an
-    # older build) would fail or pass the test for the wrong reason.
-    if args.run:
-        # Do not delete earlier results when the run cannot start anyway.
-        exe = resolve_vtune_lite_exe(test_dir, args.vtune_lite_exe)
-        missing = [p for p in (bin_dir if test_group == "cpp-test" else None, exe)
-                   if p and not os.path.exists(p)]
-        if missing:
-            print(f"[ERROR] --run needs built tests, but not found: {', '.join(missing)}. "
-                  "Run without --run to build them.")
-            return 1
-    print("Cleaning up test folder ...")
-    status = clean_up_testing_folder(output_dir, matched_names)
-    if status != 0:
-        return status
     if args.run == False:
-        if build_workloads:
+        print("Cleaning up test folder ...")
+        status = clean_up_testing_folder(output_dir, matched_names)
+        # Build the tests now; a failed cleanup would leave stale results behind
+        if status == 0 and build_workloads:
             status = build(test_dir, build_target, args.vtune_lite_build_dir)
         if status == 0 and build_fuzz:
             status = fuzz_tests.build(args.vtune_lite_build_dir)
-        if status != 0:
+        if status != 0: #cleanup/build error check and return
             return status
     print("Start testing...")
     print(f"Test binaries: {bin_dir}")
