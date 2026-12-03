@@ -222,11 +222,6 @@ command           = cpp_test/timestamp_anchor/check_timestamp_anchor.py {bin}
 requires          = none
 defaults-scenario = False
 
-[source_capture]
-command           = cpp_test/source_capture/check_source_capture.py {bin}
-requires          = none
-defaults-scenario = False
-
 [shared_memory]
 platform          = Linux
 command           = cpp_test/shared_memory/check_shared_memory.py {bin}
@@ -292,11 +287,6 @@ scenario = --stall-sampling
 platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario5 gemm_stall_sampling --scenario 5 --size 512 --iterations 4
 scenario = --stall-sampling
-
-[gemm_stall_sampling_capture_source]
-platform = Linux
-command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_capture_source gemm_stall_sampling --scenario 2 --size 256 --iterations 2
-scenario = --stall-sampling --capture-source
 
 [graph]
 command       = run_test.py graph

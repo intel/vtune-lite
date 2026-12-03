@@ -41,7 +41,6 @@
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
-#include "source_capture.h"
 #include <inttypes.h>
 #include "ze_metrics_config.h"
 
@@ -1044,10 +1043,6 @@ class ZeMetricProfiler {
     // Source locations, listing and defs (kernel_asm_writer.h); a kernel IGA refuses keeps
     // its source locations, and its rows report source and counts only.
     DisassembleKernel(binary, entry.first.second, props, with_defs);
-    if (SourceCapture::Enabled() && !std::get<4>(props).empty()) {
-      // --capture-source: note the files slot 4's source locations name.
-      source_capture_.Add(std::get<4>(props));
-    }
 
     // The shared functions it calls: its relocations into the void program, then the
     // calls among shared functions. Only for a module that has them. Needs no
@@ -1473,8 +1468,12 @@ class ZeMetricProfiler {
       if (prologue.empty()) {
         prologue = FormatSharedFunctions(*module, *kernel, found);
       }
-      WriteOutKernelAssembly(logger_factory_, disasm_dir, device->device_id_,
-                             module->first.second, *kernel, prologue, epilogue);
+      // And its binary beside it, for a viewer to read the debug information from.
+      if (WriteOutKernelAssembly(logger_factory_, disasm_dir, device->device_id_,
+                                 module->first.second, *kernel, prologue, epilogue)) {
+        WriteOutKernelBinary(logger_factory_, disasm_dir, device->device_id_,
+                             module->first.second, std::get<1>(*kernel), module->second);
+      }
     }
 
     return true;
@@ -1741,7 +1740,6 @@ class ZeMetricProfiler {
       if (device->stall_sampling_) {
         if (!ComputeStallMetrics(device, metric_logger, raw_metrics)) {
           free(raw_metrics);
-          source_capture_.Finalize(*logger_factory_);  // copy what was seen so far
           return;
         }
       }
@@ -1754,8 +1752,6 @@ class ZeMetricProfiler {
       }
     }
     free (raw_metrics);
-    // Copy the sources every device's kernels named, once. A no-op without --capture-source.
-    source_capture_.Finalize(*logger_factory_);
     std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
     for (const auto& file : metric_files) {
       std::cerr << "[INFO] Device metrics are stored in " << file << std::endl;
@@ -2063,7 +2059,6 @@ class ZeMetricProfiler {
   std::string data_dir_name_;
   LoggerFactory* logger_factory_;
   bool idle_sampling_;
-  SourceCapture source_capture_;  // --capture-source, filled by ComputeStallMetrics
 };
 
 #endif // VTUNE_LITE_LEVEL_ZERO_METRICS_H_

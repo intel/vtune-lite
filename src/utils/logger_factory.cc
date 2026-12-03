@@ -148,17 +148,20 @@ std::string LoggerFactory::GetDisasmDirPath() const {
     return disasm_dir_path_;
 }
 
-std::string LoggerFactory::GetSourceDirPath() const {
-    source_dir_path_ = GetArtifactDirPath("src");
-    return source_dir_path_;
-}
-
 // See the declaration for the naming and why the pid is part of it.
 std::string LoggerFactory::GetDisasmFileName(const std::string& disasm_dir, int32_t device_id,
                                              uint32_t pid, uint64_t kernel_id,
                                              const std::string& ext) const {
     return disasm_dir + "/" + std::to_string(device_id) + "." + std::to_string(pid) + "." +
            std::to_string(kernel_id) + "." + ext;
+}
+
+// See the declaration.
+bool LoggerFactory::LinkFile(const std::string& existing, const std::string& path) {
+    std::error_code ec;
+    CXX_STD_FILESYSTEM_NAMESPACE::remove(path, ec);
+    CXX_STD_FILESYSTEM_NAMESPACE::create_hard_link(existing, path, ec);
+    return !ec;
 }
 
 // See the declaration for why this is shared and why there is no device id in it.
@@ -602,11 +605,9 @@ ResultDirLoggerFactory::~ResultDirLoggerFactory() {
     // parent result directory empty and eligible for removal. disasm_dir_path_ is
     // empty unless GetDisasmDirPath() was called, and the directory it names can be
     // empty even then: it is created before the first .asm file is written, and every
-    // file may still have failed to open. The same goes for source_dir_path_ and the
-    // first copied source.
+    // file may still have failed to open.
     RemoveDirectoryIfEmpty(metrics_dir_path_);
     RemoveDirectoryIfEmpty(disasm_dir_path_);
-    RemoveDirectoryIfEmpty(source_dir_path_);
     RemoveDirectoryIfEmpty(dir_path_);
 }
 

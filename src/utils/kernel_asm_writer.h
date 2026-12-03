@@ -13,8 +13,11 @@
 #ifndef VTUNE_LITE_UTILS_KERNEL_ASM_WRITER_H_
 #define VTUNE_LITE_UTILS_KERNEL_ASM_WRITER_H_
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -63,6 +66,10 @@ struct ModuleProps {
   bool shared_functions_loaded_ = false;
   std::vector<Elf64Section> sections_;
   SharedFunctions shared_functions_;
+  // The .bin of the first kernel written in this module, e.g. 0.12.120.bin. Other
+  // kernels in the same module (different kernels, one file) link their .bin to it,
+  // e.g. 0.12.122.bin.
+  std::string binary_file_;
 };
 
 // One device's modules, keyed by (module id, pid): module ids are unique only per process.
@@ -277,6 +284,50 @@ inline bool WriteOutKernelAssembly(const LoggerFactory* logger_factory,
   return true;
 }
 
+// Writes <device>.<pid>.<kernel id>.bin to disasm_dir, beside the kernel's .asm: its
+// module's binary as the driver returned it, with the DWARF of all the module's
+// kernels, since one kernel's part cannot be cut out. The module's later kernels get a
+// hard link to its first .bin, so it takes disk space once: 0.12.122.bin is a second
+// name of 0.12.120.bin when both kernels are in one module. A full copy where linking
+// fails.
+inline void WriteOutKernelBinary(const LoggerFactory* logger_factory,
+                                 const std::string& disasm_dir, int32_t device_id,
+                                 uint32_t pid, uint64_t kernel_id, ModuleProps& module) {
+  if (module.native_binary_.empty()) {
+    return;  // No binary was dumped, so there is nothing to keep
+  }
+  const std::string path =
+      logger_factory->GetDisasmFileName(disasm_dir, device_id, pid, kernel_id, "bin");
+  if (!module.binary_file_.empty() && LoggerFactory::LinkFile(module.binary_file_, path)) {
+    return; // Successfully linked to an existing binary
+  }
+
+  // Write the kernel binary to the path if it could not be linked to an existing one.
+  // Written like the .asm. A stale name is removed first, so a leftover hard link is
+  // never written through. If it cannot be removed, nothing is written.
+  if (std::remove(path.c_str()) != 0 && errno != ENOENT) {
+    std::cerr << "[WARNING] Failed to replace " << path << " (" << std::strerror(errno) << ")"
+              << std::endl;
+    return;
+  }
+  std::ofstream file(path, std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!file.is_open()) {
+    std::cerr << "[WARNING] Failed to open file for writing: " << path << std::endl;
+    return;
+  }
+  file.write(reinterpret_cast<const char*>(module.native_binary_.data()),
+             static_cast<std::streamsize>(module.native_binary_.size()));
+  // Checked after close(), which flushes, so write errors such as a full disk show.
+  file.close();
+  if (!file.good()) {
+    std::cerr << "[WARNING] Error writing the kernel binary to: " << path << std::endl;
+    return;
+  }
+  if (module.binary_file_.empty()) {
+    module.binary_file_ = path;
+  }
+}
+
 // --capture-assembly: writes an .asm file for every kernel in the .kprops files of all
 // devices and processes. Call after the traced processes are done writing.
 inline void DumpKernelAssembly(const LoggerFactory* logger_factory,
@@ -343,8 +394,11 @@ inline void DumpKernelAssembly(const LoggerFactory* logger_factory,
         if (disasm_dir.empty()) {
           disasm_dir = logger_factory->GetDisasmDirPath();
         }
+        // And its binary beside it, for a viewer to read the debug information from.
         if (WriteOutKernelAssembly(logger_factory, disasm_dir, device_id, pid, props)) {
           ++num_files;
+          WriteOutKernelBinary(logger_factory, disasm_dir, device_id, pid, kernel_id,
+                               entry.second);
         }
 
         // Done with the kernel: drop its listing rather than hold every kernel's at once.
