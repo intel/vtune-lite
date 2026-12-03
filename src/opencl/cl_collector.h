@@ -174,7 +174,7 @@ inline uint64_t GetClKernelInfoId(const std::string& full_name) {
   // Another thread may have added the name since the shared lock was released.
   auto [it, inserted] = cl_kernel_info_ids_.try_emplace(full_name, 0);
   if (inserted) {
-    it->second = UniKernelInfoId::NewKernelInfoId();
+    it->second = UniKernelInfoId::GetKernelInfoId();
   }
   return it->second;
 }
