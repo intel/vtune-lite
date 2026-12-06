@@ -20,7 +20,7 @@ the installed page and checks that:
 
 It needs neither a GPU nor a build tree. The install prefix is, first match
 wins: --install-dir, the prefix of --vtune-lite (<prefix>/bin/vtune-lite) or
-the package directory of an asset beside it
+the package directory of a Fusion asset beside it
 (<asset>/packages/vtune-lite/usr), $VTUNE_LITE_ROOT, the prefix this test
 suite is installed under and the prefix of the vtune-lite found in PATH. When
 the vtune-lite under test is not an installed one (a build tree) there is
@@ -84,7 +84,7 @@ def find_install_dir(install_dir, vtune_lite):
     if vtune_lite:
         prefix = Path(vtune_lite).resolve().parent.parent
         candidates.append((prefix, "--vtune-lite"))
-        # The asset's staged package tree (a /usr layout, so its prefix is usr/).
+        # The Fusion asset's staged package tree (a /usr layout, so its prefix is usr/).
         candidates.append((prefix / "packages" / "vtune-lite" / "usr", "the asset's package directory"))
     if os.environ.get("VTUNE_LITE_ROOT"):
         candidates.append((Path(os.environ["VTUNE_LITE_ROOT"]), "$VTUNE_LITE_ROOT"))

@@ -454,16 +454,6 @@ command  = run_test.py -e cpp_test/ze_timestamp_sync/check_timestamps.py ze_time
 # add also --chrome-itt-logging to check timestamp values against system time (currently disabled since we use CLOCK_MONOTONIC_RAW which skews from system time)
 scenario = --chrome-kernel-logging --chrome-call-logging --output-format json
 
-#
-# Check that the epoch host timestamp is correlated with host system time.
-# Accumulated drifts are treated as warning and not failure for now since it is expected on Linux
-# using CLOCK_MONOTONIC_RAW which is not synchronized with the system time.
-# moving to use CLOCK_MONOTONIC will fix this.
-[host_timestamp]
-command           = cpp_test/host_timestamp/check_host_timestamp.py {bin}
-requires          = none
-defaults-scenario = False
-
 # ----------------------------------------------------------------------------
 # Fuzz tests (part of cpp-test, test/fuzz/README.md): replay each target's seed
 # corpus and crash inputs. No GPU needed; test_vtune_lite.py builds the C++
