@@ -131,7 +131,7 @@ scenario = --chrome-device-logging --result-dir
 scenario = -q --result-dir
 
 [unitimer]
-command           = test_unitimer.py
+command           = cpp_test/host_timestamp/check_host_timestamp.py {bin}
 platform          = Linux
 requires          = none
 defaults-scenario = False
