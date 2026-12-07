@@ -1,0 +1,302 @@
+name: build-and-test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+
+concurrency:
+  group: vtune-lite-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+
+  vtune-lite-build-and-test:
+    name: Test vtune-lite ${{ matrix.os_id }} ${{ matrix.tags }}
+
+    timeout-minutes: 20
+
+    if: vars.VTUNE_LITE_RUN_TESTS == 1
+
+    runs-on: ${{ fromJSON(matrix.tags) }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - container: ${{ vars.VTUNE_LITE_DOCKER_UBUNTU_24_4_ONEAPI_N }}
+            tags: '["self-hosted", "Linux", "pti", "PVC"]'
+            label: pvc
+            os_id: "ubuntu-24.04.2026.1"
+          - container: ${{ vars.VTUNE_LITE_DOCKER_UBUNTU_24_4_CLIENT_ONEAPI_N }}
+            tags: '["self-hosted", "Linux", "pti", "BMG"]'
+            label: bmg
+            os_id: "ubuntu-24.04.2026.1"
+
+    container:
+      image: ${{ matrix.container }}
+      options: --device=/dev/dri --cap-add CAP_PERFMON
+
+    steps:
+      - name: Clean-up
+        run:  rm -rf *
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: GitHub Proxy Usage
+        uses: ./.github/actions/github-proxy-usage
+        with:
+          proxy: ${{ vars.VTUNE_LITE_GIT_PROXY }}
+          runner-pattern: ${{ vars.VTUNE_LITE_GIT_PROXY_RUNNER_PATTERN }}
+
+      - name: vtune-lite third-party cache
+        uses: ./.github/actions/vtune-lite-third-party-cache
+        with:
+          build-dir: build
+          key-suffix: build-${{ matrix.label }}-${{ vars.VTUNE_LITE_CACHE_VERSION }}-${{ matrix.container }}
+
+      - name: Bandit
+        # Static check of the Python sources; one matrix entry is enough.
+        if: contains(matrix.tags, 'PVC')
+        working-directory: .
+        run: |
+          python -m venv bandit_venv
+          source bandit_venv/bin/activate
+          python -m pip install --quiet bandit==1.9.4
+          bandit -c bandit.yaml -r scripts .github/scripts test -ll
+
+      - name: Build-vtune-lite
+        working-directory: .
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          mkdir -p build
+          cd build
+          cmake -GNinja -DVTUNE_LITE_INSTALL_MAN_PAGE=ON ..
+          ninja
+
+      - name: Vtune-lite-install-test
+        working-directory: .
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          cmake --install build --prefix install_dir
+
+      - name: vtune-lite third-party cache
+        uses: ./.github/actions/vtune-lite-third-party-cache
+        with:
+          build-dir: l0_only_build
+          key-suffix: l0-only-${{ matrix.label }}-${{ vars.VTUNE_LITE_CACHE_VERSION }}-${{ matrix.container }}
+
+      - name: Build-l0-only-vtune-lite
+        working-directory: .
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          mkdir -p l0_only_build
+          cd l0_only_build
+          cmake -DBUILD_WITH_ITT=0 -DBUILD_WITH_MPI=0 -DBUILD_WITH_XPTI=0 -DBUILD_WITH_OPENCL=0 -GNinja ..
+          ninja
+
+      - name: Check-hardening-flags
+        working-directory: .
+        run: |
+          .github/scripts/check_hardening.sh \
+            build/vtune-lite build/libvtune_lite_tool.so build/libvtune_lite_mpi.so \
+            l0_only_build/vtune-lite l0_only_build/libvtune_lite_tool.so
+
+      - name: Vtune-lite-cpp-test
+        working-directory: test
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          # The Python fuzz targets need atheris and the scripts' packages; without
+          # them they are skipped.
+          python -m venv fuzz_venv
+          source fuzz_venv/bin/activate
+          python -m pip install atheris -r ../requirements.txt
+          python ./test_vtune_lite.py --test-group cpp-test --vtune-lite-build-dir ../build
+
+      - name: Security-runtime-tests
+        working-directory: test
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          source fuzz_venv/bin/activate
+          python ./security_runtime_test.py
+          python -m unittest test_dashboard_bridge test_mergetrace_cli
+          python ./result_dir_layout_test.py
+          python ./installed_readme_test.py --install-dir ../install_dir
+          python ./installed_layout_test.py --install-dir ../install_dir
+          python ./installed_man_page_test.py --install-dir ../install_dir --expect-man-page
+
+      - name: Vtune-lite-trace-format
+        working-directory: test
+        run: |
+          source /opt/intel/oneapi/setvars.sh
+          # Perfetto's traceconv launcher downloads its binary via curl.
+          command -v curl >/dev/null || (apt-get update && apt-get install -y curl)
+          python -m venv venv
+          source venv/bin/activate
+          python -m pip install -r requirements.txt
+          python ./trace_format_test.py --vtune-lite-build-dir ../build
+
+      - name: Python Environment Setup
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+
+      - name: Vtune-lite-python-test
+        working-directory: test
+        run: |
+           python -m venv venv
+           source venv/bin/activate
+           python -m pip install --upgrade setuptools wheel
+           python -m pip install --no-cache-dir torch torchvision torchaudio --index-url https://download.pytorch.org/whl/xpu
+           python ./test_vtune_lite.py --test-group python-test --vtune-lite-build-dir ../build
+
+
+  vtune-lite-build-and-test-windows:
+
+    name: Test vtune-lite on Windows
+
+    timeout-minutes: 20
+
+    if: vars.VTUNE_LITE_RUN_TESTS == 1
+
+    runs-on: [self-hosted, Windows, pti, ARC]
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Clean-up
+        run: |
+          del /S /Q /F *
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: vtune-lite third-party cache
+        uses: ./.github/actions/vtune-lite-third-party-cache
+        with:
+          build-dir: build
+          key-suffix: build-${{ vars.VTUNE_LITE_CACHE_VERSION }}
+
+      - name: Build-vtune-lite
+        working-directory: .
+        run: |
+          @echo off
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          if not exist build mkdir build
+          cd build
+          cmake -GNinja ..
+          ninja
+
+      - name: Vtune-lite-install-test
+        working-directory: .
+        run: |
+          @echo off
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          cmake --install build --prefix install_dir
+
+      - name: Check-hardening-flags
+        working-directory: .
+        shell: cmd
+        run: |
+          @echo off
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          for %%f in (build\vtune-lite.exe build\vtune_lite_tool.dll) do (
+            dumpbin /headers %%f > %%f.hdr || exit /b 1
+            for %%c in ("Dynamic base" "NX compatible" "High Entropy Virtual Addresses" "Control Flow Guard") do (
+              findstr /c:%%c %%f.hdr >nul || (echo FAIL %%f: missing %%c & exit /b 1)
+            )
+            echo OK   %%f
+          )
+
+      - name: Test-vtune-lite
+        working-directory: test
+        env:
+          SYCL_UR_USE_LEVEL_ZERO_V2: 0
+        run: |
+          @echo off
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          rem The workspace path is long; keep vtune-lite output under MAX_PATH
+          python ./test_vtune_lite.py --vtune-lite-build-dir ..\build --output-dir "%RUNNER_TEMP%\ut"
+
+      - name: Vtune-lite-trace-format
+        working-directory: test
+        env:
+          SYCL_UR_USE_LEVEL_ZERO_V2: 0
+        run: |
+          @echo off
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          python -m venv venv
+          call venv\Scripts\activate.bat
+          python -m pip install -r requirements.txt
+          python ./trace_format_test.py --vtune-lite-build-dir ..\build
+
+      - name: Security-runtime-tests
+        working-directory: test
+        run: |
+          @echo off
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          rem cmd reports only the last command's status, so fail on each suite.
+          python ./security_runtime_test.py || exit /b 1
+          python ./result_dir_layout_test.py || exit /b 1
+          python ./installed_readme_test.py --install-dir ..\install_dir || exit /b 1
+
+      - name: Print output files on failure
+        if: failure()
+        run: |
+          @echo off
+          setlocal enabledelayedexpansion
+
+          set "ROOT=%RUNNER_TEMP%\ut\cpp_test\logs"
+
+          if not exist "%ROOT%" (
+            echo [WARN] Logs folder not found: "%ROOT%"
+            goto :eof
+          )
+
+          echo.
+          echo ===== Enumerating test logs under "%ROOT%" =====
+
+          rem One log file per test scenario
+          for %%F in ("%ROOT%\*.log") do (
+            echo.
+            echo ---------- [Test: %%~nF] ----------
+            echo [INFO] Found: "%%~fF"
+            type "%%~fF"
+          )
+
+          echo.
+          echo ===== Done printing test logs =====
+
+          rem Print output files from results directory
+          set "RESULTS=%RUNNER_TEMP%\ut\cpp_test\results"
+
+          if not exist "%RESULTS%" (
+            echo [WARN] Results folder not found: "%RESULTS%"
+            goto :eof
+          )
+
+          echo.
+          echo ===== Enumerating output files under "%RESULTS%" =====
+
+          rem One results\<test> folder per test
+          for /R "%RESULTS%" %%F in (*.txt) do (
+            echo.
+            echo ---------- [Output File: %%~nxF] ----------
+            echo [INFO] Found: "%%~fF"
+            type "%%~fF"
+          )
+
+          echo.
+          echo ===== Done printing output files =====

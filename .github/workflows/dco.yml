@@ -1,0 +1,55 @@
+name: DCO
+
+on:
+  pull_request:
+    branches: [ "master" ]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  signoff:
+    name: Signed-off-by check
+
+    # Needs the self-hosted runners; runs only where the repository variable is set.
+    if: vars.VTUNE_LITE_RUN_DCO == 1
+
+    runs-on: [self-hosted, Linux, pti]
+    timeout-minutes: 5
+
+    container:
+      image: ${{ vars.VTUNE_LITE_DOCKER_UBUNTU_24_4_ONEAPI_N }}
+
+    steps:
+      - name: Require Jira ticket(s) or GitHub issue(s) in the PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! printf '%s\n' "$PR_TITLE" | grep -Eq '^\[(([A-Z][A-Z0-9]*-|#)[0-9]+)(, *([A-Z][A-Z0-9]*-|#)[0-9]+)*\] .+'; then
+            echo "::error::PR title must start with the related Jira ticket or GitHub issue: '[<JIRA-KEY>-<number>] <description>', '[#<issue number>] <description>' or a comma-separated list such as '[ABC-123, ABC-124] <description>'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Trust workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Require Signed-off-by on every commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          commits=$(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA") || exit 1
+          missing=0
+          for sha in $commits; do
+            if ! git log -1 --format=%B "$sha" | git interpret-trailers --parse --no-divider |
+                grep -Eq '^Signed-off-by: .+ <[^<>]+@[^<>]+>$'; then
+              echo "::error::Commit $sha is missing a Signed-off-by trailer (use 'git commit -s')"
+              missing=1
+            fi
+          done
+          exit $missing

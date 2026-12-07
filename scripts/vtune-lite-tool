@@ -1,0 +1,68 @@
+#!/usr/bin/python3
+#==============================================================
+# Copyright (C) 2026 Intel Corporation
+#
+# SPDX-License-Identifier: MIT
+# =============================================================
+"""Entry point of the vtune-lite command-line tools; the tool is chosen by the
+name this file is run as:
+
+  vtune-lite-view         vtune_lite_tools.view
+  vtune-lite-mergetrace   vtune_lite_tools.mergetrace
+  vtune-lite-perfmetrics  vtune_lite_tools.perfmetrics
+
+The other modules of the package (summary, categorize, addrasm) are not
+commands; they are run as python3 -m vtune_lite_tools.<module>.
+
+Run under its own name, it takes the tool as its first argument:
+scripts/vtune-lite-tool view -t app.pftrace (a build tree has the named commands,
+build/scripts/vtune-lite-<tool>). The same file serves the source tree (package
+next to it) and an install tree (<prefix>/bin/vtune-lite-<tool>, package under
+<prefix>/share/vtune-lite/python), so the install stays relocatable.
+"""
+import importlib
+import os
+import sys
+
+TOOLS = {
+    "view": ("vtune_lite_tools.view", "main"),
+    "mergetrace": ("vtune_lite_tools.mergetrace", "main"),
+    "perfmetrics": ("vtune_lite_tools.perfmetrics", "run"),
+}
+
+
+# Where the package is, relative to this file's directory: CMake fills in the
+# install layout (CMAKE_INSTALL_BINDIR -> VTUNE_LITE_PYTHON_DIR) when it copies
+# this file; the source file carries the placeholder and the default layout.
+PACKAGE_RELDIR = "@VTUNE_LITE_PYTHON_RELDIR@"
+if PACKAGE_RELDIR.startswith("@"):
+    PACKAGE_RELDIR = os.path.join("..", "share", "vtune-lite", "python")
+
+
+def package_dir():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for candidate in (here, os.path.join(here, PACKAGE_RELDIR)):
+        if os.path.isfile(os.path.join(candidate, "vtune_lite_tools", "__init__.py")):
+            return os.path.normpath(candidate)
+    sys.exit(f"{os.path.basename(sys.argv[0])}: the vtune_lite_tools package was not found next to "
+             f"{here} or under {PACKAGE_RELDIR}")
+
+
+def main():
+    name = os.path.basename(sys.argv[0])
+    tool = name[len("vtune-lite-"):] if name.startswith("vtune-lite-") else name
+    if tool == "tool":
+        # the launcher itself: vtune-lite-tool <tool> <arguments>
+        if len(sys.argv) < 2 or sys.argv[1] not in TOOLS:
+            sys.exit(f"usage: {name} {{{'|'.join(TOOLS)}}} [arguments]")
+        tool = sys.argv[1]
+        sys.argv = [f"vtune-lite-{tool}"] + sys.argv[2:]
+    if tool not in TOOLS:
+        sys.exit(f"{name}: unknown tool; run as one of: " + ", ".join("vtune-lite-" + t for t in TOOLS))
+    sys.path.insert(0, package_dir())
+    module, func = TOOLS[tool]
+    return getattr(importlib.import_module(module), func)()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

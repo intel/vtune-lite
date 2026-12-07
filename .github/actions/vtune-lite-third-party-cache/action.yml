@@ -1,0 +1,39 @@
+name: vtune-lite Third-Party Cache
+description: >
+  Caches the third-party content vtune-lite fetches into its build directory
+  (Level Zero, OpenCL and IGA headers, ITT, installed protobuf, Perfetto proto),
+  so it is not downloaded on every run. The key is derived from the CMake fetch
+  modules (which hold the pins) plus key-suffix. Use the exact key only, never
+  restore-keys: a restored clone at a different pinned commit fails configure.
+  Run before the vtune-lite configure step.
+inputs:
+  build-dir:
+    description: vtune-lite build directory, relative to the workspace
+    required: true
+  key-suffix:
+    description: Extra key part, e.g. the build variant, image and a cache version
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Restore vtune-lite third-party cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ${{ inputs.build-dir }}/level-zero
+          ${{ inputs.build-dir }}/OpenCL-Headers
+          ${{ inputs.build-dir }}/intel-graphics-compiler
+          ${{ inputs.build-dir }}/compute-runtime
+          ${{ inputs.build-dir }}/ittapi
+          ${{ inputs.build-dir }}/ittapi-build
+          ${{ inputs.build-dir }}/level_zero
+          ${{ inputs.build-dir }}/CL
+          ${{ inputs.build-dir }}/iga
+          ${{ inputs.build-dir }}/igc
+          ${{ inputs.build-dir }}/ittheaders
+          ${{ inputs.build-dir }}/libittnotify.a
+          ${{ inputs.build-dir }}/libittnotify.lib
+          ${{ inputs.build-dir }}/protobuf-install
+          ${{ inputs.build-dir }}/perfetto
+        key: vtune-lite-third-party-${{ runner.os }}-${{ inputs.key-suffix }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake') }}
