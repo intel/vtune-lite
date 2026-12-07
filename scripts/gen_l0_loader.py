@@ -86,7 +86,7 @@ def gen_loader(f, register_func_list, api_func_list, ext_func_list):
 
 def main():
   if len(sys.argv) < 3:
-    print("Usage: python gen_l0_loader.py <output_include_path> <l0_include_path>")
+    print("Usage: python gen_l0_loader.py <output_include_path> <l0_include_path> [<ocl_include_path> [<l0_extension_include_path>]]")
     return
 
   dst_path = sys.argv[1]
@@ -104,6 +104,14 @@ def main():
   ext_func_list = []
 
   l0_path = sys.argv[2]
+
+  # Where the Level Zero driver extension headers (driver_experimental/zex_*.h)
+
+  # are when the loader headers in l0_path do not carry them: the installed
+
+  # driver package or the copies staged in the build tree.
+
+  ext_l0_path = sys.argv[4] if len(sys.argv) > 4 else os.path.join(dst_path, "level_zero")
   get_func_list(os.path.join(l0_path, "ze_api.h"), register_func_list)
   get_func_list(os.path.join(l0_path, "layers", "zel_tracing_register_cb.h"), register_func_list)
   get_api_func_list(os.path.join(l0_path, "zet_api.h"), api_func_list)
@@ -113,7 +121,7 @@ def main():
   # Extension functions go into a separate list - they're not loaded from the library.
   # Skip the ones that graduated into the core API: they are declared above already.
   core_func_names = set(register_func_list) | set(api_func_list)
-  for header_path in find_extension_headers(l0_path, os.path.join(dst_path, "level_zero")):
+  for header_path in find_extension_headers(l0_path, ext_l0_path):
     ext_func_list.extend(func for func in get_extension_function_names(header_path)
                          if func not in core_func_names)
 

@@ -1066,7 +1066,7 @@ def gen_extension_api_tracing(f, types_f, ext_funcs: List[FunctionDecl], submiss
 
 def main():
   if len(sys.argv) < 3:
-    print("Usage: python gen_tracing_header.py <output_include_path> <l0_include_path>")
+    print("Usage: python gen_tracing_header.py <output_include_path> <l0_include_path> [<ocl_include_path> [<l0_extension_include_path>]]")
     return
 
   dst_path = sys.argv[1]
@@ -1081,6 +1081,14 @@ def main():
   gen_to_hex_string_functions(dst_file)
 
   l0_path = sys.argv[2]
+
+  # Where the Level Zero driver extension headers (driver_experimental/zex_*.h)
+
+  # are when the loader headers in l0_path do not carry them: the installed
+
+  # driver package or the copies staged in the build tree.
+
+  ext_l0_path = sys.argv[4] if len(sys.argv) > 4 else os.path.join(dst_path, "level_zero")
   l0_file_path = os.path.join(l0_path, "ze_api.h")
 
   func_list = []
@@ -1212,7 +1220,7 @@ def main():
 
   # Parse and generate extension API tracing
   ext_funcs = []
-  for header_path in find_extension_headers(l0_path, os.path.join(dst_path, "level_zero")):
+  for header_path in find_extension_headers(l0_path, ext_l0_path):
     ext_funcs.extend(get_extension_functions(header_path))
 
   types_file_path = os.path.join(dst_path, "tracing.gen.types")

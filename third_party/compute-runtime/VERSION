@@ -1,4 +1,6 @@
-Intel(R) Graphics Compute Runtime headers - fetched at build time from public upstream.
+Intel(R) Graphics Compute Runtime headers - OpenCL tracing headers vendored in
+./include, Level Zero extension headers from the installed driver package or
+fetched at build time from public upstream.
 
 Component:   compute-runtime headers: OpenCL tracing and private extension
              headers (tracing_api.h, tracing_types.h, cl_ext_private.h) and
@@ -9,10 +11,14 @@ Version:     pinned by COMPUTE_RUNTIME_COMMIT in cmake/ThirdPartyVersions.cmake,
              the single source of truth (not repeated here)
 License:     MIT (see ./LICENSE)
 
-How it is used: cmake/HeaderFetch.cmake clones compute-runtime at
-the pinned commit and copies the headers into the build tree; vtune-lite compiles
-against them.
+How it is used: the OpenCL tracing headers (./include/CL) are compiled against
+directly; tracing_api.h's include of tracing_types.h is shortened to the
+sibling file. The Level Zero extension headers come from the installed
+libze-intel-gpu-dev / intel-level-zero-gpu-devel package when present, else
+cmake/HeaderFetch.cmake clones compute-runtime at the pinned commit and copies
+them into the build tree.
 
-To bump: update the commit in cmake/ThirdPartyVersions.cmake, refresh LICENSE
+To bump: update the commit in cmake/ThirdPartyVersions.cmake, refresh the
+headers in ./include/CL from opencl/source/tracing and opencl/extensions/public, refresh LICENSE
 from upstream (LICENSE.md) at the new commit, and update
 third-party-programs.txt if the license or copyright changed.

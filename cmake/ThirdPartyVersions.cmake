@@ -36,8 +36,11 @@ set(IGA_COMMIT_ID "4ba3c2aaab4f189b143ef288bc3e75eb02ad6f82")
 set(VTUNE_LITE_MIN_IGC_VERSION 2.26.0)          # installed IGC/IGA headers
 
 # --- compute-runtime (NEO) headers -- https://github.com/intel/compute-runtime
-# Level Zero driver extensions and OpenCL tracing headers (no installed package
-# provides them; VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR can point to a source tree).
+# Level Zero driver extension headers, used when the installed driver development
+# package (libze-intel-gpu-dev / intel-level-zero-gpu-devel) does not provide
+# them (VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR can point to a source tree instead of
+# cloning), and the revision the OpenCL tracing headers vendored under
+# third_party/compute-runtime/include were taken from.
 set(COMPUTE_RUNTIME_COMMIT "c050b1c91475a304edb80c856de896d20adf46d1")
 
 # --- OpenCL headers -- https://github.com/KhronosGroup/OpenCL-Headers --------
