@@ -1,0 +1,131 @@
+# Optional advisory AI review: label a PR "ai-review" or comment "/ai-review".
+# Runs after build-and-test passes; never affects CI. Off unless the repository
+# variable AI_REVIEW_ENABLED is true. Everything else is configured through
+# repository variables and secrets.
+name: ai-review
+
+on:
+  pull_request:
+    types: [labeled]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: ["build-and-test"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  review:
+    # After the running note (about a minute), so the note can never land after the result;
+    # !cancelled() keeps the review going when that note is skipped or fails.
+    needs: started
+    if: >-
+      !cancelled() && vars.AI_REVIEW_ENABLED == 'true' && (
+      (github.event_name == 'pull_request' && github.event.label.name == 'ai-review') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/ai-review') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success'))
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch }}
+      cancel-in-progress: true
+    runs-on: ${{ vars.AI_REVIEW_RUNNER }}
+    container:
+      image: ${{ vars.AI_REVIEW_IMAGE }}
+    timeout-minutes: 240
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      number: ${{ steps.review.outputs.number }}
+      sha: ${{ steps.review.outputs.sha }}
+      ran: ${{ steps.review.outputs.ran }}
+      outcome: ${{ steps.review.outputs.outcome }}
+      note: ${{ steps.review.outputs.note }}
+      tier: ${{ steps.review.outputs.tier }}
+      computed: ${{ steps.review.outputs.computed }}
+      engine: ${{ steps.review.outputs.engine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.AI_REVIEW_REPO }}
+          ref: ${{ vars.AI_REVIEW_REF || 'main' }}
+          token: ${{ secrets.REVIEW_SKILLS_TOKEN }}
+          path: .ai-review
+          persist-credentials: false
+      - id: review
+        uses: ./.ai-review/.github/actions/review
+        with:
+          github-token: ${{ github.token }}
+          engine: ${{ vars.AI_REVIEW_ENGINE || 'copilot-gnai' }}
+          gnai-token: ${{ secrets.GNAI_TOKEN }}
+          aide-token: ${{ secrets.AIDE_TOKEN }}
+          jira-url: ${{ vars.AI_REVIEW_JIRA_URL }}
+          jira-token: ${{ secrets.JIRA_TOKEN }}
+
+  started:
+    if: >-
+      vars.AI_REVIEW_ENABLED == 'true' && (
+      (github.event_name == 'pull_request' && github.event.label.name == 'ai-review') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       startsWith(github.event.comment.body, '/ai-review') &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success'))
+    runs-on: ${{ vars.AI_REVIEW_RUNNER }}
+    container:
+      image: ${{ vars.AI_REVIEW_IMAGE }}
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      pull-requests: write
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.AI_REVIEW_REPO }}
+          ref: ${{ vars.AI_REVIEW_REF || 'main' }}
+          token: ${{ secrets.REVIEW_SKILLS_TOKEN }}
+          path: .ai-review
+          persist-credentials: false
+      - uses: ./.ai-review/.github/actions/started
+        with:
+          github-token: ${{ github.token }}
+          engine: ${{ vars.AI_REVIEW_ENGINE || 'copilot-gnai' }}
+
+  post:
+    needs: review
+    if: always() && needs.review.outputs.number != ''
+    runs-on: ${{ vars.AI_REVIEW_RUNNER }}
+    container:
+      image: ${{ vars.AI_REVIEW_IMAGE }}
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      pull-requests: write
+      issues: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.AI_REVIEW_REPO }}
+          ref: ${{ vars.AI_REVIEW_REF || 'main' }}
+          token: ${{ secrets.REVIEW_SKILLS_TOKEN }}
+          path: .ai-review
+          persist-credentials: false
+      - uses: ./.ai-review/.github/actions/post
+        with:
+          github-token: ${{ github.token }}
+          number: ${{ needs.review.outputs.number }}
+          sha: ${{ needs.review.outputs.sha }}
+          ran: ${{ needs.review.outputs.ran }}
+          outcome: ${{ needs.review.outputs.outcome }}
+          note: ${{ needs.review.outputs.note }}
+          tier: ${{ needs.review.outputs.tier }}
+          computed: ${{ needs.review.outputs.computed }}
+          engine: ${{ needs.review.outputs.engine }}

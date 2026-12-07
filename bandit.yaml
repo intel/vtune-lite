@@ -1,0 +1,41 @@
+#==============================================================
+# Copyright (C) 2026 Intel Corporation
+#
+# SPDX-License-Identifier: MIT
+# =============================================================
+# Bandit configuration for the first-party Python in this repository
+# (scripts/, .github/scripts/ and test/). Run with:
+#   bandit -c bandit.yaml -r scripts .github/scripts test
+#
+# Severity policy: CI runs with -ll and fails only on MEDIUM or HIGH findings.
+# The LOW-severity checks skipped below therefore do not change what CI
+# enforces; they keep a local full run (without -ll) free of accepted noise.
+# Each skip is a deliberate, reviewed decision rather than a blanket waiver.
+
+skips:
+  # B101: assert_used. Asserts appear in three places, none of which guard
+  # untrusted input: the test harness and fuzz helpers; and the build-time
+  # code generators (scripts/gen_tracing_callbacks.py, scripts/gen_l0_loader.py),
+  # which parse the pinned Level Zero headers at configure time and use
+  # asserts to stop the build on an unexpected header layout. They are not
+  # shipped and never run with -O, so the asserts are always active there.
+  - B101
+  # B404 / B603 / B607: subprocess. The test harness, the build scripts and
+  # the analysis scripts (roofline.py, vtune_lite_tools/perfmetrics.py, perfdashboard.py)
+  # spawn processes by design. Arguments are always passed as lists, never a
+  # shell string (B602 stays enabled). Executables are the build tree's own
+  # binaries, tools from the oneAPI environment, or -- for roofline.py's
+  # --vtune-lite and the scripts' openssl/bokeh helpers -- a path given by the
+  # same local user on the command line. That caller already controls the
+  # process; the scripts do not take executable paths from files, the network
+  # or the profiled application.
+  - B404
+  - B603
+  - B607
+
+# Entries are matched as path substrings by Bandit, so they are anchored to
+# the repository root; the scan targets are scripts/, .github/scripts/ and test/.
+exclude_dirs:
+  - ./build
+  - ./third_party
+  - ./test/fuzz/corpus

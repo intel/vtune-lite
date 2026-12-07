@@ -1,0 +1,49 @@
+name: Dependency submission
+
+# Reports the C/C++ dependencies pinned in cmake/ThirdPartyVersions.cmake to the
+# repository's dependency graph (GitHub only parses requirements.txt by itself),
+# so Dependabot alerts and the Insights > SBOM export cover them. Runs nightly
+# (02:00 Israel time) and on demand: every pin must be mapped, the SPDX document
+# is published as a run artifact and the snapshot is submitted for master.
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    name: Third-party pins to dependency graph
+
+    # Needs the self-hosted runners; runs only where the repository variable is set.
+    if: vars.VTUNE_LITE_RUN_DEPENDENCY_SUBMISSION == 1
+
+    runs-on: [self-hosted, Linux, pti]
+    timeout-minutes: 10
+    permissions:
+      contents: write   # dependency-graph snapshot submission
+
+    container:
+      image: ${{ vars.VTUNE_LITE_DOCKER_UBUNTU_24_4_ONEAPI_N }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check that every pin is mapped
+        run: python3 .github/scripts/submit_dependencies.py --check
+
+      - name: Write the SPDX document
+        run: python3 .github/scripts/submit_dependencies.py --spdx vtune-lite-third-party.spdx.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vtune-lite-third-party-sbom
+          path: vtune-lite-third-party.spdx.json
+
+      - name: Submit to the dependency graph
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 .github/scripts/submit_dependencies.py --submit

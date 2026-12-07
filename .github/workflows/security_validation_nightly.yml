@@ -1,0 +1,53 @@
+name: Security validation nightly
+
+# Keeps doc/security_validation_plan.md in line with the tree and records the
+# day's security-relevant merges in doc/security_validation_log.md, instead of
+# gating every pull request. Runs nightly at 01:00 UTC (03:00 IST / 04:00 IDT)
+# and on demand.
+#
+# Active only where the repository variable VTUNE_LITE_SECURITY_VALIDATION_NIGHTLY
+# is "1" (the internal repository): a mirror of this tree runs nothing. A manual
+# dispatch is honoured only from the default branch, so the bot branch is always
+# cut from master and never carries a feature branch's commits into its PR.
+#
+# The bot pushes with GITHUB_TOKEN, and pushes made with it do not trigger
+# pull_request workflows (GitHub rule): the maintenance PR gets no DCO, Bandit
+# or build run. Accepted on purpose -- it changes only the two documents above
+# and master has no required status checks. If a required check is ever added,
+# switch the push to a GitHub App or fine-grained PAT secret.
+
+on:
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  maintain:
+    name: Repair the plan, log merged pull requests
+    if: ${{ vars.VTUNE_LITE_SECURITY_VALIDATION_NIGHTLY == '1' && github.ref_name == github.event.repository.default_branch }}
+    runs-on: [self-hosted, Linux, pti]
+    timeout-minutes: 10
+    permissions:
+      contents: write        # push the bot branch
+      pull-requests: write   # open / update the maintenance pull request
+      issues: write          # tracking issue
+
+    container:
+      image: ${{ vars.VTUNE_LITE_DOCKER_UBUNTU_24_4_ONEAPI_N }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Trust workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Security validation nightly
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VTUNE_LITE_SECURITY_VALIDATION_NIGHTLY: ${{ vars.VTUNE_LITE_SECURITY_VALIDATION_NIGHTLY }}
+        run: python3 .github/scripts/security_validation_nightly.py --github

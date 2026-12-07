@@ -1,0 +1,9 @@
+build/
+build_fixed/
+results/
+crash-*
+oom-*
+timeout-*
+# Evidence report and findings register: not committed
+evidence/
+findings.json
