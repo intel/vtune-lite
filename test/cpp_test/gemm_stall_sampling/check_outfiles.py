@@ -24,9 +24,10 @@ directly or through another one). A third, shared-function-lines, checks that th
 instructions in each kernel's "Shared function" sections map to that function's own
 source lines.
 
-The report is CSV, one block per kernel (see ComputeStallMetrics): a
-"Kernel,Pid,KernelId" line, that kernel's identity, its column header, then its
-rows. Parsed with the csv module rather than by splitting on the separator, because
+The report is CSV split in two files (see MetricReporter): the metrics file is one
+table led by Pid,KernelId, and the kernel info file beside it ("<same>.kernelinfo.<pid>")
+maps each Pid,KernelId to its kernel. read_blocks joins them back into one block per
+kernel. Parsed with the csv module rather than by splitting on the separator, because
 a comma inside a quoted cell is data - instruction syntax is full of them.
 
 The source-attribution checks deliberately do not fail when the report carries no
@@ -125,16 +126,17 @@ INSTRUCTION_SOURCE_RE = re.compile(r"//\s*(?P<file>[^\s:]+):(?P<line>\d+)(?::\d+
 # Set by main() before any check runs.
 SCENARIO = None
 
-# The line that opens a kernel's block, and the header of the identity line under it.
-# Matched exactly, so a report that stops writing blocks fails check_header rather than
+# The kernel info file's header. Its first two columns lead every metrics row as the key,
+# matched exactly, so a report that stops writing them fails check_header rather than
 # quietly reducing every content check to "nothing to check".
-KERNEL_BLOCK_HEADER = ["Kernel", "Pid", "KernelId"]
+KERNEL_BLOCK_HEADER = ["Pid", "KernelId", "Kernel"]
+KEY_COLUMNS = KERNEL_BLOCK_HEADER[:2]
 
-# The identity line itself: the kernel, then the two values that name its .asm file
+# The identity line itself: the two values that name its .asm file, then the kernel
 # (see LoggerFactory::GetDisasmFileName), which is what a row is traced back through.
-KERNEL_FIELD = 0
-PID_FIELD = 1
-KERNEL_ID_FIELD = 2
+PID_FIELD = 0
+KERNEL_ID_FIELD = 1
+KERNEL_FIELD = 2
 IDENTITY_FIELDS = 3
 
 # Column layout of a stall-sampling row within a block (see ComputeStallMetrics):
@@ -270,52 +272,74 @@ def find_metrics_files(candidates, search_dirs, pattern):
     return unique
 
 
+def kernel_info_path(path):
+    """The kernel info file beside a metrics file: ".metrics." becomes ".kernelinfo."."""
+    head, sep, tail = os.path.basename(path).rpartition(".metrics.")
+    if not sep:
+        return None
+    return os.path.join(os.path.dirname(path), head + ".kernelinfo." + tail)
+
+
+def read_kernel_info(path):
+    """Map (Pid, KernelId) text -> identity row, from the kernel info file beside path.
+
+    Returns an empty map if there is no such file, which leaves every block unnamed for
+    check_header to report.
+    """
+    identities = {}
+    info_path = kernel_info_path(path)
+    if not info_path or not os.path.isfile(info_path):
+        return identities
+    with open(info_path, "r", errors="replace", newline="") as handle:
+        for fields in csv.reader(handle, skipinitialspace=True):
+            fields = [field.strip() for field in fields]
+            if len(fields) == IDENTITY_FIELDS and fields != KERNEL_BLOCK_HEADER:
+                identities[(fields[PID_FIELD], fields[KERNEL_ID_FIELD])] = fields
+    return identities
+
+
 def read_blocks(path):
     """Parse the report into its per-kernel blocks, in file order.
 
     One place decides what a block and a data row are, so every check below agrees on
-    it. A block opens with KERNEL_BLOCK_HEADER; the next row is its identity and the
-    one after that its column header, whatever they turn out to say - a malformed one
-    is kept rather than dropped so that check_header can report what was wrong with it.
-    Anything before the first block header is skipped, which is the blank lines and the
-    "=== Device #N Metrics ===" banner.
+    it. The metrics table's header is the key columns then the block's columns, and a
+    block is a run of rows with one key, keyed off before they are kept. Its identity is
+    the kernel info row of that key; a block with none has kernel None and an empty
+    identity, kept so that check_header can report it. Anything before the header is
+    skipped, which is the blank lines and the "=== Device #N Metrics ===" banner.
 
-    Returns a list of KernelBlock. pid and kernel_id are None when the identity line
-    did not carry integers there.
+    Returns a list of KernelBlock. pid and kernel_id are None when the key did not
+    carry integers there.
     """
+    identities = read_kernel_info(path)
     blocks = []
-    opened = False
-    identity = []
     columns = None
+    key = None
     rows = []
-    # What the block just opened is still waiting for: its identity line, then its
-    # column header. None once both have been read and the rest is rows.
-    pending = None
 
     def flush():
-        if not opened:
+        if key is None:
             return
-        kernel = identity[KERNEL_FIELD] if len(identity) > KERNEL_FIELD else None
-        values = []
-        for index in (PID_FIELD, KERNEL_ID_FIELD):
-            text = identity[index] if len(identity) > index else ""
-            values.append(int(text) if text.isdigit() else None)
+        identity = identities.get(key, [])
+        kernel = identity[KERNEL_FIELD] if identity else None
+        values = [int(text) if text.isdigit() else None for text in key]
         blocks.append(KernelBlock(kernel, values[0], values[1], identity, columns, rows))
 
     with open(path, "r", errors="replace", newline="") as handle:
-        for fields in csv.reader(handle):
-            if fields == KERNEL_BLOCK_HEADER:
+        # skipinitialspace lets the ", " separator through, quoted cells included.
+        for fields in csv.reader(handle, skipinitialspace=True):
+            fields = [field.strip() for field in fields]
+            if fields[:len(KEY_COLUMNS)] == KEY_COLUMNS:
                 flush()
-                opened, identity, columns, rows, pending = True, [], None, [], "identity"
+                columns, key, rows = fields[len(KEY_COLUMNS):], None, []
                 continue
-            if pending == "identity":
-                identity, pending = fields, "columns"
+            if columns is None or len(fields) < len(KEY_COLUMNS) + MIN_COLUMNS:
                 continue
-            if pending == "columns":
-                columns, pending = fields, None
-                continue
-            if opened and len(fields) >= MIN_COLUMNS:
-                rows.append(fields)
+            row_key = tuple(fields[:len(KEY_COLUMNS)])
+            if row_key != key:
+                flush()
+                key, rows = row_key, []
+            rows.append(fields[len(KEY_COLUMNS):])
     flush()
     return blocks
 
@@ -350,9 +374,12 @@ def check_header(path):
     """
     blocks = kernel_blocks(path)
     if not blocks:
-        return False, f"no block header (no {','.join(KERNEL_BLOCK_HEADER)} line)"
+        return False, f"no {','.join(KEY_COLUMNS)} header or no rows under it"
     stall_columns = None
     for block in blocks:
+        if block.kernel is None:
+            return False, (f"no kernel info row in {kernel_info_path(path)} for "
+                           f"{','.join(KEY_COLUMNS)} {block.pid},{block.kernel_id}")
         if len(block.identity) != IDENTITY_FIELDS:
             return False, (f"identity line has {len(block.identity)} field(s), need "
                            f"{IDENTITY_FIELDS}: {block.identity}")

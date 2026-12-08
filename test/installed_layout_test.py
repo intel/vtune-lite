@@ -60,7 +60,7 @@ def find_install_dir(install_dir, vtune_lite):
     if vtune_lite:
         prefix = Path(vtune_lite).resolve().parent.parent
         candidates.append((prefix, "--vtune-lite"))
-        # The Fusion asset's staged package tree (a /usr layout, so its prefix is usr/).
+        # The asset's staged package tree (a /usr layout, so its prefix is usr/).
         candidates.append((prefix / "packages" / "vtune-lite" / "usr", "the asset's package directory"))
     if os.environ.get("VTUNE_LITE_ROOT"):
         candidates.append((Path(os.environ["VTUNE_LITE_ROOT"]), "$VTUNE_LITE_ROOT"))

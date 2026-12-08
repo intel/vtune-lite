@@ -17,6 +17,10 @@ permissions:
 jobs:
   dependencies:
     name: Third-party pins to dependency graph
+
+    # Needs the self-hosted runners; runs only where the repository variable is set.
+    if: vars.VTUNE_LITE_RUN_DEPENDENCY_SUBMISSION == 1
+
     runs-on: [self-hosted, Linux, pti]
     timeout-minutes: 10
     permissions:

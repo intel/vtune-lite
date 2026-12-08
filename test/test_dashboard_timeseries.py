@@ -16,6 +16,10 @@ class TimeseriesTest(unittest.TestCase):
         app.counter_multi_choice.value = []
         app.graph_mode_group.active = 0
         app.df_kernel2 = None
+        app.uploaded_metrics = None
+        app.uploaded_kernel_info = None
+        app.kernel_info_used = False
+        app.metrics_have_kernel_info = False
         app.df_input1 = pd.DataFrame({
             "Kernel": ["first"] * 3 + ["second"] * 3,
             "GlobalInstanceId": [4] * 3 + [9] * 3,
@@ -57,7 +61,8 @@ class TimeseriesTest(unittest.TestCase):
 
     def test_simplified_controls(self):
         self.assertFalse(list(app.controls.select({"type": Button})))
-        self.assertEqual(list(app.controls.select({"type": FileInput})), [app.file_csv_input1])
+        self.assertEqual(set(app.controls.select({"type": FileInput})),
+                         {app.file_csv_input1, app.file_kernel_info_input})
         self.assertEqual(list(app.controls.select({"type": TextInput})), [app.compare_kernel_input])
         self.assertIs(app.controls.children[0], app.counter_multi_choice)
         self.assertIs(app.controls.children[1], app.compare_kernel_input)
@@ -68,20 +73,72 @@ class TimeseriesTest(unittest.TestCase):
             self.assertNotIn("Plot Custom Counters", widget.text)
             self.assertNotIn("vtune-lite Counter Viewer", widget.text)
 
-    def test_csv_upload_populates_counters(self):
-        text = "".join(
-            f'Kernel, GlobalInstanceId\n"{kernel}", {gid}\n'
-            + group.drop(columns=["Kernel", "GlobalInstanceId"]).to_csv(index=False)
-            for (kernel, gid), group in app.df_input1.groupby(["Kernel", "GlobalInstanceId"]))
-        encoded = base64.b64encode(text.encode()).decode()
-        app.upload_csv_input1("value", "", encoded)
+    def upload_texts(self):
+        """The split metrics and kernel info files of app.df_input1."""
+        frame = app.df_input1.copy()
+        ids = {kernel: index for index, kernel in enumerate(frame["Kernel"].unique())}
+        frame.insert(2, "KernelInfoId", frame["Kernel"].map(ids))  # after GlobalInstanceId
+        metrics = frame.drop(columns=["Kernel"]).to_csv(index=False)
+        kernel_info = "KernelInfoId, Kernel\n" + "".join(f'{i}, "{k}"\n' for k, i in ids.items())
+        encode = lambda text: base64.b64encode(text.encode()).decode()
+        return encode(metrics), encode(kernel_info)
+
+    def check_uploaded(self, kernel):
         self.assertIn("Active[%]", app.counter_multi_choice.options)
         self.assertEqual(app.counter_multi_choice.value, [])
         app.counter_multi_choice.value = ["Active[%]"]
         self.assertEqual(app.metric_plot_layout.children, [])
         app.select_kernel_by_gid(4)
         plot = app.metric_plot_layout.children[0].children[0]
+        self.assertEqual(plot.title.text, kernel)
         self.assertEqual(plot.renderers[0].data_source.data["x"], [100, 110, 140])
+
+    def test_csv_upload_populates_counters(self):
+        metrics, kernel_info = self.upload_texts()
+        app.upload_kernel_info_input("value", "", kernel_info)
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("first")
+
+    def test_kernel_info_uploaded_after_metrics_names_kernels(self):
+        metrics, kernel_info = self.upload_texts()
+        app.upload_csv_input1("value", "", metrics)
+        self.assertEqual(set(app.df_input1["Kernel"]), {"unknown"})
+        app.upload_kernel_info_input("value", "", kernel_info)
+        self.check_uploaded("first")
+
+    def test_new_metrics_do_not_reuse_old_kernel_info(self):
+        metrics, kernel_info = self.upload_texts()
+        app.upload_kernel_info_input("value", "", kernel_info)
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("first")
+        # Another metrics file alone: the first one's kernel info is not its own.
+        app.counter_multi_choice.value = []
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("unknown")
+
+    def test_next_report_kernel_info_waits_for_its_metrics(self):
+        metrics, kernel_info = self.upload_texts()
+        other_info = base64.b64encode(
+            'KernelInfoId, Kernel\n0, "other"\n1, "second"\n'.encode()).decode()
+        app.upload_kernel_info_input("value", "", kernel_info)
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("first")
+        # The next report's kernel info first: the report on screen keeps its names...
+        app.counter_multi_choice.value = []
+        app.upload_kernel_info_input("value", "", other_info)
+        self.assertEqual(set(app.df_input1["Kernel"]), {"first", "second"})
+        # ...and the next report's metrics take it.
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("other")
+
+    def test_bad_upload_is_reported(self):
+        app.upload_csv_input1("value", "", "not base64!")
+        self.assertIn("Could not read file", app.status_div.text)
+
+    def test_csv_upload_without_kernel_info(self):
+        metrics, _ = self.upload_texts()
+        app.upload_csv_input1("value", "", metrics)
+        self.check_uploaded("unknown")
 
     def test_clearing_comparison_redraws(self):
         app.compare_kernel_input.value = "9"
