@@ -7,6 +7,8 @@
 #ifndef VTUNE_LITE_UNIKERNEL_H
 #define VTUNE_LITE_UNIKERNEL_H
 
+#include <atomic>
+#include <cstdint>
 #include <iostream>
 #if BUILD_WITH_OPENCL
   #include <CL/cl.h>
@@ -35,6 +37,26 @@ class UniKernelInstanceId{
 
   private:
     inline static std::atomic<uint64_t> kernel_instance_id_ = 1;  // start with 1
+};
+
+// Ids of the kernel info file (KernelInfoId), one per full kernel name and runtime: the
+// demangled name with its shapes, e.g. "name[SIMD16 {56; 1; 1} {64; 8; 1}]" or
+// "name[128000000]", unquoted. A kernel launched with another group count, or a memory
+// command of another size, is another name and so gets another id.
+//
+// Each runtime keeps its own name -> id map (ze_kernel_info_ids_ in ze_collector.h,
+// cl_kernel_info_ids_ in cl_collector.h), so a kernel launched through Level Zero and
+// through OpenCL is two kernels, with two ids: the launch paths differ, and so may the
+// launch parameters. The ids come from the one process-wide counter here, so they are
+// still unique in the process, across runtimes and all devices of a legacy report.
+class UniKernelInfoId{
+  public:
+    static uint64_t GetKernelInfoId(void) {
+        return next_kernel_info_id_.fetch_add(1, std::memory_order::memory_order_relaxed);
+    }
+
+  private:
+    inline static std::atomic<uint64_t> next_kernel_info_id_ = 1;  // 0 is KERNEL_INFO_ID_NO_KERNEL
 };
 
 // Ids for the module binaries dumped for stall sampling. Process-wide rather than

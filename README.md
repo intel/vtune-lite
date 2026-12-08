@@ -675,7 +675,7 @@ Different profiling data is stored in different files. The table below shows the
 | -c | call_logging.txt |
 | --ccl-summary-report | ccl_summary_report.txt |
 | -t | device_timeline.txt |
-| -k/-q/--stall-sampling | metrics_<device_id>.csv |
+| -k/-q/--stall-sampling | metrics_<device_id>.csv and kernelinfo_<device_id>.csv |
 | --stall-sampling | asm/<device_id>.<pid>.<kernel_id>.asm, asm/<device_id>.<pid>.<kernel_id>.bin |
 | --chrome-kmd-logging | oskmd.json |
 
@@ -708,25 +708,31 @@ The **--metric-query [-q]** option enables metric query for each kernel instance
    ```sh
    vtune-lite -q -o perfquery.csv myapp
    ```
-Performance metrics data are stored in **perfquery.\<pid\>.csv** file.
+Performance metrics data are stored in **perfquery.metrics.\<pid\>.csv** file, and the kernel names in **perfquery.kernelinfo.\<pid\>.csv** (see below). The metrics always go to files: without **-o** they are named after the application, as if **-o \<app\>.csv** were given (**myapp.metrics.\<pid\>.csv** and **myapp.kernelinfo.\<pid\>.csv**), in the **--output-dir-path** directory or the current directory if that is not given. An MPI rank's files have its rank after the pid. This holds for **--metric-sampling [-k]** and **--stall-sampling** too.
 
 ![Metric Query!](/doc/images/metric-query.png)
 
-The metrics file holds one section per kernel instance. Each section has two subsections: a subsection of the kernel's name with shape and its global instance id followed by a subsection of the metric data:
+The report is split in two files in the same directory. The kernel info file (**kernelinfo** in place of **metrics** in the metrics file name) has one row per kernel, with its kernel info id and its full name, as the console shows it: the SIMD width, the group count and the group size of a compute kernel, the size in bytes of a memory command. A kernel launched with another group count (or a memory command of another size) is another kernel here, with its own row:
 
 ```sh
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]", 4
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-41360937, 74196135, 1793, 82.172699, 17.319138
-
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]", 5
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-41425831, 74306291, 1794, 82.201385, 17.290176
+KernelInfoId, Kernel
+1, "GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]"
+2, "GEMM[SIMD32 {4096; 1; 1} {128; 1; 1}]"
 ```
 
-The **GlobalInstanceId** uniquely identifies a kernel dispatch on a device in the process.
+The metrics file has the metric data, one row per kernel instance, led by the instance's global instance id and its kernel info id:
+
+```sh
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+4, 1, 41360937, 74196135, 1793, 82.172699, 17.319138
+5, 1, 41425831, 74306291, 1794, 82.201385, 17.290176
+6, 2, 20734417, 37193307, 1793, 81.921303, 17.587211
+```
+
+| Column | Meaning |
+|--------|---------|
+| GlobalInstanceId | Uniquely identifies a kernel dispatch on a device in the process |
+| KernelInfoId | The kernel, as in the kernel info file. A kernel launched through Level Zero and through OpenCL has two. Unique in the file, also across its devices and the application's processes |
 
 By default, counters in **ComputeBasic** metric group are profiled. You can use the **--group [-g]** option to specify a different group. All available metric groups can be listed by **--metric-list** option.
 
@@ -737,20 +743,20 @@ Different from the **--metric-query [-q]** option, the **--metric-sampling [-k]*
    ```sh
    vtune-lite -k -o perfmetrics.csv myapp
    ```
-Performance metrics data are stored in **perfmetrics.\<pid\>.csv** file.
+Performance metrics data are stored in **perfmetrics.metrics.\<pid\>.csv** and **perfmetrics.kernelinfo.\<pid\>.csv** files.
 
 ![Metric Sampling!](/doc/images/metric-sampling.png)
 
-The metrics file has the same format as the **--metric-query [-q]** file, one section per kernel instance:
+The report has the same format as the **--metric-query [-q]** one, with one row per sample in the metrics file:
 
 ```sh
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {2; 2048; 1} {1024; 1; 1}]", 1
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-26666, 31998, 1199, 99.906242, 0.000000
-26666, 31998, 1199, 90.833801, 0.000000
-26666, 31998, 1199, 0.000000, 0.000000
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+1, 2, 26666, 31998, 1199, 99.906242, 0.000000
+1, 2, 26666, 31998, 1199, 90.833801, 0.000000
+1, 2, 26666, 31998, 1199, 0.000000, 0.000000
 ```
+
+With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file, with kernel info id 0, which no real kernel has; each gap has its own global instance id.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option, for example:
 
@@ -766,25 +772,31 @@ The **--metric-sampling [-k]** option alone samples all devices, but it can be u
 
 The **--stall-sampling** option works on Intel® Data Center GPU Max Series and later products.
 
-The metrics file holds one section per kernel. Each section has two subsections: a subsection of the kernel's name, the pid of the process and its kernel id, followed by a subsection of the stall data with one row per sampled instruction:
+The report is split in two files as for **--metric-query [-q]**. The kernel info file has one row per kernel, with the pid of the process, its kernel id and its name:
 
 ```sh
-Kernel,Pid,KernelId
-"GEMM",3315113,120
-Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Events],SbidStall[Events]
-"gemm.cl:12",0x00000080,"(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}","NA",0,2,0
-"gemm.cl:17:41",0x000001b8,"(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}","0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}",4,0,3
+Pid, KernelId, Kernel
+3315113, 120, "GEMM"
+```
+
+The metrics file has the stall data, one row per sampled instruction, each led by the pid and kernel id of its kernel:
+
+```sh
+Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], ControlStall[Events], SbidStall[Events]
+3315113, 120, "gemm.cl:12", 0x00000080, "(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}", "NA", 0, 2, 0
+3315113, 120, "gemm.cl:17:41", 0x000001b8, "(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}", "0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}", 4, 0, 3
 ```
 
 | Column | Meaning |
 |--------|---------|
+| Pid, KernelId | The kernel of the row, as in the kernel info file. They also name the kernel's `<device>.<pid>.<kernel id>.asm` file |
 | Source | Source location of the instruction, as `<file>:<line>[:<column>]`, or `NA` where the module carries no line information |
 | Offset | Offset of the instruction from the start of the kernel's code |
 | Instruction | The instruction the sample landed on, or `unknown` where the kernel could not be disassembled |
 | Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known |
 | the rest | One column per stall type, counting the sampled events of that type at this instruction. `Active[Events]` counts executing rather than stalling |
 
-The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its section). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
+The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its kernel info row). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
 
 Beside each `.asm` file is a `.bin` file of the same name: the binary of the GPU module the kernel is in, as the driver returned it. For a kernel built with **-g** it holds the debug information (DWARF), where a viewer finds the full paths of the kernel's source files. A module keeps the code and the debug information of all its kernels together, so the file is the whole module. When several kernels of one module are sampled, their `.bin` files are one file under several names (hard links), so the module takes disk space once: `0.12.120.bin` and `0.12.122.bin` are the same file when kernels 120 and 122 are in one module. Where the file system has no hard links, each is a full copy. Copying the result directory with `cp -a`, `rsync -H` or `tar` keeps the links, and other tools make full copies.
 

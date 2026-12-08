@@ -222,7 +222,8 @@ def main():
                 break           # first non-blank, non-banner line is not a header
 
         if (kind is None):
-            print(f'Metrics file {first_metrics_file} does not have a recognizable metrics header')
+            print(apm.PreSplitFormatError(first_metrics_file)
+                  or f'Metrics file {first_metrics_file} does not have a recognizable metrics header')
             return 1
 
         eustall = (kind == 'stall')
