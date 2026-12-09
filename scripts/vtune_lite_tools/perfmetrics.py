@@ -1289,7 +1289,7 @@ def GenerateSelfSignedCertificate(cert, key):
 def metrics_certificate(cert=None, key=None):
     if cert is None and key is None:
         from vtune_lite_tools.metrics_access import private_directory
-        with private_directory(home_only=True) as directory:
+        with private_directory(for_tls=True) as directory:
             cert = os.path.join(directory, "selfsigned.crt")
             key = os.path.join(directory, "private.key")
             # Set permissions before OpenSSL writes any key material.

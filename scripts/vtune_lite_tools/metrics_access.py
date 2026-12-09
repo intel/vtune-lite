@@ -171,20 +171,40 @@ def _posix_mkdir(parent, name):
     return directory
 
 
+def _tls_parent():
+    home = Path.home().resolve(strict=True)
+    parent = home / ".vtune_lite"
+    if os.name == "posix":
+        _check_posix_parent(home)
+    try:
+        if os.name == "nt":
+            _windows_private_mkdir(parent)
+        else:
+            parent.mkdir(mode=0o700)
+    except FileExistsError:
+        pass  # Validate existing directories, never change their permissions.
+    else:
+        if os.name == "posix":
+            parent.chmod(0o700)
+    _check_private_directory(parent)
+    return parent
+
+
 @contextmanager
-def private_directory(*, home_only=False):
-    """Own a fresh private directory; TLS keys must stay under the user's home."""
+def private_directory(*, for_tls=False):
+    """Keep transient TLS files under ~/.vtune_lite; browser pages remain visible."""
     # A non-hidden directory under home is also visible to typical snap
     # browser home interfaces (unlike /tmp or a hidden ~/.cache directory).
-    name = _DIR_PREFIX + secrets.token_hex(16)
+    name = ("tls-" if for_tls else _DIR_PREFIX) + secrets.token_hex(16)
+    parent = _tls_parent() if for_tls else Path.home()
     if os.name == "nt":
-        directory = Path.home().resolve(strict=True) / name
+        directory = parent.resolve(strict=True) / name
         _windows_private_mkdir(directory)
     elif os.name == "posix":
         try:
-            directory = _posix_mkdir(Path.home(), name)
+            directory = _posix_mkdir(parent, name)
         except OSError as error:
-            if home_only:
+            if for_tls:
                 raise
             if not isinstance(error, PermissionError) and error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EROFS):
                 raise
@@ -208,6 +228,11 @@ def _existing_directory(directory):
     if (not trusted_parent or not path.name.startswith(_DIR_PREFIX)
             or path.resolve(strict=True) != path):
         raise PermissionError("Expected a private browser directory created by the viewer")
+    _check_private_directory(path)
+    return path
+
+
+def _check_private_directory(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(path)
@@ -221,7 +246,6 @@ def _existing_directory(directory):
         _check_windows_directory(path)
     else:
         raise OSError("Private browser pages are unsupported on this platform")
-    return path
 
 
 def _write_page(page, html):

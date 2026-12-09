@@ -1145,7 +1145,7 @@ Run **vtune-lite-perfmetrics** in a shell window with **-q** option, for example
 
 The **-q** option starts a http server.
 
-For recordings with HTTPS metrics links, use **-p** instead of **-q** when starting the metrics server directly. Unless you supply a certificate and private key, the server generates a temporary pair in a private directory under your home and removes the files after loading them.
+For recordings with HTTPS metrics links, use **-p** instead of **-q** when starting the metrics server directly. Unless you supply a certificate and private key, the server generates a temporary pair in `~/.vtune_lite/tls-<random>/` and removes that subdirectory after loading them.
     
 Now load the event trace .pftrace file into https://ui.perfetto.dev:
 
