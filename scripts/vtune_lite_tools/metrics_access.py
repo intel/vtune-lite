@@ -27,62 +27,14 @@ def new_key():
     return secrets.token_urlsafe(_KEY_BYTES)
 
 
-def private_route(key):
-    if not re.fullmatch(_KEY_PATTERN, key):
-        raise ValueError("Invalid metrics grant")
-    return "/_vtl/" + key
-
-
 def _validate_trace_route(route):
     if not re.fullmatch(_TRACE_PATTERN, route):
         raise ValueError("Invalid trace route for browser launch")
 
 
-# Keep the capability in origin-scoped storage, not a localhost cookie (cookies
-# would also be sent to unrelated services on other localhost ports).
-BRIDGE = """<!doctype html><meta charset=utf-8><meta name=referrer content=no-referrer>
-<title>VTune Lite metrics</title><p id=message>Open the private unlock link printed by VTune Lite.</p>
-<script>
-(async () => {
-    const slot = 'vtune-lite-metrics';
-    const keyPattern = /^@KEY@$/;
-    const tracePattern = /^@TRACE@$/;
-    const message = document.getElementById('message');
-    async function validGrant(key) {
-        if (!keyPattern.test(key)) return false;
-        const response = await fetch('/_unlock', {
-            method: 'POST', headers: {'X-VTune-Grant': key}, mode: 'same-origin',
-            redirect: 'error', credentials: 'omit', cache: 'no-store'
-        });
-        return response.status === 204;
-    }
-    if (location.pathname === '/_unlock') {
-        const [key, trace] = location.hash.slice(1).split(':');
-        history.replaceState(null, '', '/_unlock');
-        if (!await validGrant(key)) return;
-        localStorage.setItem(slot, key);
-        message.textContent =
-            'Unlocked. Open the dashboard or a metrics link from your trace in this browser.';
-        if (trace && tracePattern.test(trace)) location.replace('@PERFETTO@' + trace);
-    } else if (location.protocol === 'http:' && location.hostname === 'localhost') {
-        // Recorded links use localhost; credentials belong only to the bound IPv4 origin.
-        location.replace('http://127.0.0.1:' + location.port + location.pathname + location.search);
-    } else if (!location.pathname.startsWith('/_vtl/')) {
-        const key = localStorage.getItem(slot) || '';
-        if (await validGrant(key)) location.replace('/_vtl/' + key + location.pathname + location.search);
-    }
-})().catch(() => {
-    document.getElementById('message').textContent =
-        'Could not unlock metrics. Open the private unlock link for the current run.';
-});
-</script>""".replace("@KEY@", _KEY_PATTERN).replace(
-    "@TRACE@", _TRACE_PATTERN.replace("/", r"\/")
-).replace("@PERFETTO@", _PERFETTO)
-
-
 def _windows_private_mkdir(path):
     # Older Python 3.10+ patch releases ignore mkdir's mode on Windows. Set
-    # the protected, inheritable DACL at creation, not after writing a grant.
+    # Set the protected, inheritable DACL before writing private files.
     import ctypes
     from ctypes import wintypes as w
 
@@ -267,30 +219,10 @@ def _start_browser(directory, url):
 
 
 @contextmanager
-def open_trace_page(trace_route):
+def open_trace_page(trace_route, *, directory=None):
     """Automatically open Perfetto without passing the trace capability on argv."""
     _validate_trace_route(trace_route)
-    with private_directory() as directory:
-        _start_browser(directory, _PERFETTO + trace_route)
-        yield
-
-
-@contextmanager
-def unlock_link(key, port, https=False, trace_path=None, *, directory=None):
-    private_route(key)  # validate before interpolating into HTML
-    if not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("Invalid metrics port")
-    if trace_path is not None:
-        _validate_trace_route(trace_path)
-    scheme = "https" if https else "http"
-    host = "localhost" if https else "127.0.0.1"  # legacy TLS certificates name localhost
-    unlock = f"{scheme}://{host}:{port}/_unlock#{key}"
     pages = private_directory() if directory is None else nullcontext(_existing_directory(directory))
     with pages as directory:
-        page = directory / "unlock.html"
-        _write_page(page, f'<a href="{unlock}">Unlock VTune Lite metrics for this browser</a>')
-        prompt = "Manual unlock for another browser" if trace_path else "Open this private link once in your metrics browser"
-        print(f"{prompt}: {page.as_uri()}", file=sys.stderr, flush=True)
-        if trace_path is not None:
-            _start_browser(directory, f"{unlock}:{trace_path}")
+        _start_browser(directory, _PERFETTO + trace_route)
         yield

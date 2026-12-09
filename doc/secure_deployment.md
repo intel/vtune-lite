@@ -72,16 +72,14 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
 * The metrics server (`vtune-lite-perfmetrics` with a web view) and the Bokeh
   dashboard bind to **`localhost`** only and never to all interfaces. To view
   from another machine, tunnel the port (e.g. `ssh -L 8000:localhost:8000`)
-  rather than changing the bind address. `vtune-lite-view` authorizes the
-  default browser automatically before opening Perfetto. For a headless viewer,
+  rather than changing the bind address. Reports and dashboard sessions do
+  not authenticate local users. Another account sharing the network namespace
+  can read profiling data while either service runs; use a trusted or isolated
+  host and stop the service when finished. For a headless viewer,
   forward the trace port (9001) as well as the metrics port (8000) and copy
   the printed private `start.html` file securely to the browser machine.
-  For a standalone metrics server or a different browser profile, open
-  `unlock.html` there and click its unlock link instead. The service checks the
-  grant before the browser saves it; opening an old link does not replace a
-  working grant. Existing `localhost` kernel links then work for the lifetime
-  of the service. Trace-only mode also opens `start.html` automatically.
-  Only the local file URI, not a grant or trace URL, is passed to the browser
+  `localhost` kernel links open directly for the lifetime of the service.
+  Only the local file URI, not the private trace URL, is passed to the browser
   launcher. The pages live in a fresh `vtune-lite-view-*` directory directly
   under your home so browsers with a private temporary directory can read
   them. If the home is unsafe or unavailable on POSIX, the viewer tries the
@@ -89,8 +87,7 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   location. On POSIX the directory is `0700` and the files are `0600`
   regardless of umask; on Windows the home directory requires an ACL-capable
   filesystem and restricts access to the owner, SYSTEM and administrators.
-  Do not share either file or an unlocked dashboard or PDF URL. Stop the
-  service to invalidate its grants. Normally the viewer removes the directory;
+  Do not share the trace startup file or its private URL. Normally the viewer removes the directory;
   after a forced termination, remove any leftover directory once the viewer
   and metrics service have stopped.
 * New recordings use HTTPS kernel metrics links on `localhost:8000` (WSS for
