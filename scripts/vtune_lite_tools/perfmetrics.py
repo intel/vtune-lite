@@ -18,7 +18,7 @@ import subprocess
 import argparse
 import tempfile
 import secrets
-from contextlib import ExitStack
+from contextlib import contextmanager
 
 # pandas and matplotlib are needed for the analysis, not for importing this module
 # or for --help: a missing one is reported when the analysis starts
@@ -264,7 +264,7 @@ def ParseArguments(argv):
     argparser.add_argument('-m', '--metrics', action = 'append', help = "list of comma-separated metric names")
     argparser.add_argument('-b', '--throughput', action = 'append', help = "list of comma-separated metric names for throughput")
     argparser.add_argument('-o', '--output', help = "output file in text format if -l is present, PDF format regardless of file extension if -k is not present or if instance < 1")
-    argparser.add_argument('-p', '--https', action = 'store_true', help = "start https server for backward compatibility only to view metrics with https link")
+    argparser.add_argument('-p', '--https', action = 'store_true', help = "start the HTTPS server for per-kernel metrics links")
     argparser.add_argument('-q', '--http', action = 'store_true', help = "start http server")
     argparser.add_argument('-c', '--certificate', help = "certificate file for https server")
     argparser.add_argument('-e', '--key', help = "private key file for https server")
@@ -1277,13 +1277,27 @@ def HttpAnalyzePerfMetrics(args, device_data_df, instance):
 
 def GenerateSelfSignedCertificate(cert, key):
     # construct command to generate a self-signed certificate and private key
-    command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert, "-days", "365", "-nodes", "-subj", "/CN=localhost"]
+    command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert, "-days", "365", "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"]
 
     try:
         subprocess.run(command, check = True)
         print(f"Self-signed certificate and private key have been generated.")
     except subprocess.CalledProcessError as e:
         print(f"Error occurred while generating self-signed certificate: {e}", file = sys.stderr)
+
+@contextmanager
+def metrics_certificate(cert=None, key=None):
+    if cert is None and key is None:
+        with tempfile.TemporaryDirectory() as directory:
+            cert = os.path.join(directory, "selfsigned.crt")
+            key = os.path.join(directory, "private.key")
+            GenerateSelfSignedCertificate(cert, key)
+            yield cert, key
+    elif cert and key:
+        yield cert, key
+    else:
+        raise ValueError("HTTPS requires both a certificate and a private key")
+
 
 def IsId(text):
     """Tell whether text is an id of a metrics link: a non-empty run of ASCII digits that int() converts.
@@ -1455,17 +1469,7 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
         # matplotlib does not like ThreadingHTTPServer
         with HTTPServer(('localhost', 8000), PerfMetricsRequestHandler) as httpd:
             if args.https:
-                cert, tls_key = args.certificate, args.key
-                with ExitStack() as files:
-                    if cert is None and tls_key is None:
-                        print("Generating a self-signed certificate...")
-                        directory = files.enter_context(tempfile.TemporaryDirectory())
-                        cert = os.path.join(directory, "selfsigned.crt")
-                        tls_key = os.path.join(directory, "private.key")
-                        GenerateSelfSignedCertificate(cert, tls_key)
-                    elif not cert or not tls_key:
-                        print("HTTPS requires both a certificate and a private key", file=sys.stderr)
-                        return 1
+                with metrics_certificate(args.certificate, args.key) as (cert, tls_key):
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                     context.load_cert_chain(cert, tls_key)
                     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)

@@ -48,6 +48,8 @@ def ParseArguments():
     argparser.add_argument('-m', '--metrics', help = "hardware performance metrics file (stall sampling, or query/time-based with -f)")
     argparser.add_argument('-n', '--numtopstalls', type = int, default = 10, help = "number of top most expensive stalls of each type to report for stall analysis(10 default, -1 unlimited)")
     argparser.add_argument('--dashboard', action = 'store_true', help = "open the interactive Bokeh dashboard instead of the default static matplotlib PDF")
+    argparser.add_argument('--certificate', help="localhost certificate for HTTPS metrics (use with --key)")
+    argparser.add_argument('--key', help="private key for the HTTPS metrics certificate")
     argparser.add_argument('--result-dir', help = "directory that holds metrics files and trace file")
     argparser.add_argument('--ranks', type=int, nargs='+', help='list of MPI ranks to include in merge (e.g., --ranks 0 1 2)')
     
@@ -257,35 +259,45 @@ def get_metrics_files_paths(args):
     else:
         return [Path(args.metrics)] if args.metrics else []
 
+def _metrics_https(trace_file_path):
+    # Both the JSON event and the protobuf annotation contain the emitted URL
+    # as contiguous bytes. Carry the overlap for a URL split across reads.
+    pattern = re.compile(rb"https?://localhost:8000/")
+    tail = b""
+    with open(trace_file_path, "rb") as trace:
+        for chunk in iter(lambda: trace.read(256 * 1024), b""):
+            data = tail + chunk
+            match = pattern.search(data)
+            if match:
+                return match.group().startswith(b"https:")
+            tail = data[-(len(b"https://localhost:8000/") - 1):]
+    return False
+
+
 def _run_metrics(args, apm, metrics_file, trace_file_path, trace_route, eustall):
     apm.require_dependencies()
+    https = _metrics_https(trace_file_path)
+    if bool(args.certificate) != bool(args.key):
+        raise ValueError("Supply both --certificate and --key for HTTPS metrics")
+    if args.certificate and not https:
+        raise ValueError("The recorded metrics links are not HTTPS")
     if args.dashboard:
         from vtune_lite_tools import perfdashboard
         with ExitStack() as servers:
             directory = servers.enter_context(metrics_access.private_directory())
             proc = perfdashboard.start_server_process(
                 metrics_file, trace=trace_file_path, eustall=eustall, trace_route=trace_route,
-                directory=directory)
+                directory=directory, https=https, certificate=args.certificate, tls_key=args.key)
             if proc is None:
                 return 1
             servers.callback(perfdashboard.stop_owned_process, proc)
             status = perfdashboard.wait_for_exit(proc)
             return 0 if status in (-signal.SIGINT, 128 + signal.SIGINT) else status
 
-    https = False
-    # Binary traces carry the metrics URL in an annotation and use the local
-    # (-q) path. In JSON, the embedded link determines the protocol.
-    if not trace_file_path.endswith(".pftrace"):
-        with open(trace_file_path, 'r') as fp:
-            for line in fp:
-                if "https://" in line:
-                    https = True
-                    break
-                if "http://" in line:
-                    break
-
     options = ['-n', str(args.numtopstalls)] if eustall else ['-f', str(args.config)]
     options.append('-p' if https else '-q')
+    if args.certificate:
+        options.extend(['--certificate', args.certificate, '--key', args.key])
     if args.result_dir:
         options.extend(['--result-dir', str(args.result_dir)])
     else:

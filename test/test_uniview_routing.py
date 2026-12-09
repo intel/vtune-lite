@@ -119,14 +119,24 @@ class RoutingTest(unittest.TestCase):
             finally:
                 dashboard.stop_owned_process.assert_called_once_with(proc)
 
-        with patch.object(vtune_lite_tools, "perfdashboard", dashboard, create=True), \
+        with patch.object(uniview, "_metrics_https", return_value=True), \
+                patch.object(vtune_lite_tools, "perfdashboard", dashboard, create=True), \
                 patch.object(uniview.metrics_access, "private_directory", private_directory):
             with self.assertRaises(KeyboardInterrupt):
-                uniview._run_metrics(Mock(dashboard=True), Mock(), "metrics.csv",
+                uniview._run_metrics(Mock(dashboard=True, certificate=None, key=None), Mock(), "metrics.csv",
                                      "trace.json", "/test/trace.json", True)
         dashboard.start_server_process.assert_called_once_with(
             "metrics.csv", trace="trace.json", eustall=True, trace_route="/test/trace.json",
-            directory=directory)
+            directory=directory, https=True, certificate=None, tls_key=None)
+
+    def test_metrics_scheme_in_binary_trace_across_read_boundary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.pftrace"
+            for scheme in ("http", "https"):
+                with self.subTest(scheme=scheme):
+                    path.write_bytes(b"https://unrelated.example".ljust(256 * 1024 - 3, b"\xff")
+                                     + f"{scheme}://localhost:8000/host/0/7/3/9".encode())
+                    self.assertEqual(uniview._metrics_https(path), scheme == "https")
 
     def run_pdf_mode(self, directory, metrics_header, link, options, *, result=None,
                      error=None, delivered=False, expected=None, fallback=False):

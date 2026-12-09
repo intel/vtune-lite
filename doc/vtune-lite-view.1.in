@@ -115,6 +115,12 @@ Open the interactive Bokeh dashboard for the metrics instead of the static
 PDF chart (needs the Python package
 .BR bokeh ).
 .TP
+.BI \-\-certificate " file" ", " \-\-key " file"
+Use this certificate and its private key for HTTPS kernel links in PDF or
+dashboard mode. Use a certificate trusted by the browser for localhost to
+avoid warnings. If neither is supplied, the server generates a temporary
+self-signed certificate. Existing HTTP recordings continue to use HTTP.
+.TP
 .BR \-h ", " \-\-help
 Print the options and exit.
 .SH ENVIRONMENT

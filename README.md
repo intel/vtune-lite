@@ -375,6 +375,8 @@ If metric query (**--metric-query [-q]**) or metric sampling (**--metric-samplin
     
 **No separate sign-in is needed in the default browser.** `vtune-lite-view` authorizes that browser for the current run and opens Perfetto. Select a kernel and follow **Arguments → metrics** to open its PDF report or interactive dashboard (`--dashboard`).
 
+New kernel metrics links use HTTPS on `localhost:8000`. To avoid a browser certificate warning, give `vtune-lite-view` a trusted localhost certificate and private key with `--certificate FILE --key FILE`. Otherwise it generates a temporary self-signed certificate. Older recordings with HTTP links still use HTTP.
+
 If the browser does not open automatically, open the private `start.html` link printed in the terminal. To unlock another browser profile or a standalone metrics server, open the printed `unlock.html` link there and click **Unlock VTune Lite metrics for this browser**. Keep the files and unlocked URLs private; they grant access only for that run.
 
 Viewing a trace without metrics (`vtune-lite-view -t …`) and generating a PDF directly with `vtune-lite-perfmetrics -o …` do not require this step.

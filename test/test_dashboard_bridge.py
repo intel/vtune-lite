@@ -20,7 +20,7 @@ from bokeh.client import pull_session
 from bokeh.models import Div
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
-from tornado.httpclient import HTTPClientError
+from tornado.httpclient import HTTPClientError, HTTPRequest
 from tornado.websocket import websocket_connect
 from bokeh.util.token import generate_jwt_token, generate_session_id
 
@@ -172,6 +172,36 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([str(item.message) for item in caught], [
             "Other Bokeh warning", "reference already known 'p1358'",
         ])
+
+    def test_dashboard_https_unlock_and_secure_websocket(self):
+        args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
+        loop = IOLoop()
+        with analyzeperfmetrics.metrics_certificate() as (cert, tls_key):
+            context = ssl.create_default_context(cafile=cert)
+            server = create_server(args, loop, port=0, key=self.key, certfile=cert, keyfile=tls_key)
+            server.start()
+            worker = threading.Thread(target=loop.start)
+            worker.start()
+            try:
+                with contextlib.closing(http.client.HTTPSConnection(
+                        "localhost", server.port, context=context, timeout=5)) as client:
+                    client.request("POST", "/_unlock", headers={"X-VTune-Grant": self.key})
+                    self.assertEqual(client.getresponse().status, 204)
+
+                async def connect():
+                    request = HTTPRequest(f"wss://localhost:{server.port}{self.prefix}/perfdashboard/ws",
+                                          ssl_options=context, connect_timeout=5)
+                    ws = await websocket_connect(request, subprotocols=["bokeh", generate_jwt_token(generate_session_id())])
+                    try:
+                        self.assertIsNotNone(await asyncio.wait_for(ws.read_message(), timeout=5))
+                    finally:
+                        ws.close()
+                asyncio.run(connect())
+            finally:
+                loop.add_callback(server.stop)
+                loop.add_callback(loop.stop)
+                worker.join(timeout=5)
+                loop.close(all_fds=True)
 
     def test_occupied_port_is_not_killed(self):
         with patch("vtune_lite_tools.perfdashboard.socket.create_connection") as connection, patch(

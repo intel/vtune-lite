@@ -93,9 +93,12 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   service to invalidate its grants. Normally the viewer removes the directory;
   after a forced termination, remove any leftover directory once the viewer
   and metrics service have stopped.
-* `--https` is provided for backward compatibility only; the generated
-  certificate is self-signed for `localhost`. Do not expose either server to
-  an untrusted network.
+* New recordings use HTTPS kernel metrics links on `localhost:8000` (WSS for
+  interactive dashboard sessions). The viewer follows the recorded scheme;
+  older HTTP links still work. Supply `--certificate` and `--key` for a
+  browser-trusted localhost certificate or expect a browser trust warning
+  with the temporary self-signed certificate. Trace delivery on port 9001
+  and its Perfetto CORS policy are unchanged. Keep both services on loopback.
 * The scripts process only files produced by vtune-lite from applications you
   profiled. They are not designed to parse untrusted input from third parties.
 
