@@ -1163,6 +1163,10 @@ def main():
       "zeCommandListUpdateMutableCommandsExp",
       "zeCommandListUpdateMutableCommandKernelsExp",
       "zeCommandListUpdateMutableCommandSignalEventExp"]
+  # Every append consumes a pending mutable command id in its generated exit callback, so
+  # kernel tracing registers all of them, not only those the collector handles.
+  kfunc_list += [func for func in func_list
+                 if func.startswith("zeCommandListAppend") and func not in kfunc_list]
 
   # Stable graph APIs. The Exp ones are traced by wrapping the pointers returned
   # from zeDriverGetExtensionFunctionAddress; these are core, so they need callbacks.

@@ -4522,7 +4522,11 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        if (reset_event_on_device_) {
+        // A command bound to a mutable command id may get another signal event after the list
+        // is closed, but the timestamp query recorded at close (OnEnterCommandListClose) keeps
+        // waiting on and reading the event it was given. Such a command reads its timestamps
+        // from its own event on the host instead (command.event_ follows the mutation).
+        if (reset_event_on_device_ && !it->second->has_next_command_id_) {
           int seq = it->second->num_timestamps_++;
           it->second->index_timestamps_on_commands_completion_.push_back(-1);
           it->second->index_timestamps_on_event_reset_.push_back(-1);
@@ -7051,6 +7055,29 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     kernel_command_properties_mutex_.unlock();
   }
 
+  // The kernel command id of the kernel of id with group_size: id itself if it has that group
+  // size, else a variant of the same kernel (same kernel_id_) with it, created if new. The
+  // kernel's active properties (used by later appends) are left as they are.
+  static uint64_t GetKernelCommandIdWithGroupSize(uint64_t id, const ZeKernelGroupSize& group_size) {
+    const std::lock_guard<std::shared_mutex> lock(kernel_command_properties_mutex_);
+    auto it = kernel_command_properties_->find(id);
+    if (it == kernel_command_properties_->end() || SameGroupSize(it->second.group_size_, group_size)) {
+      return id;
+    }
+    for (const auto& [vid, props] : *kernel_command_properties_) {
+      if (props.kernel_id_ == it->second.kernel_id_ && props.kernel_id_ != KERNEL_ID_INVALID &&
+          SameGroupSize(props.group_size_, group_size)) {
+        return vid;
+      }
+    }
+    ZeKernelCommandProperties variant = it->second;
+    variant.id_ = UniKernelId::GetKernelId();
+    variant.group_size_ = group_size;
+    uint64_t new_id = variant.id_;
+    kernel_command_properties_->insert({new_id, std::move(variant)});
+    return new_id;
+  }
+
   static void OnExitKernelSetGroupSize(ze_kernel_set_group_size_params_t* params, ze_result_t result,
     void* /* global_data */, void** /* instance_data */) {
     if (result == ZE_RESULT_SUCCESS) {
@@ -7167,8 +7194,19 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       else if (base->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC) {
         auto d = reinterpret_cast<const ze_mutable_group_size_exp_desc_t*>(node);
         ZeKernelGroupSize group_size{d->groupSizeX, d->groupSizeY, d->groupSizeZ};
-        collector->MutateShadowCommand(command_list, d->commandId,
-          [&](ZeCommandList&, ZeCommand& command) { command.group_size_ = group_size; });
+        // The reported group size is that of the command's kernel command id, so the command
+        // is rebound to the id of its kernel with the new group size. Earlier submissions keep
+        // their own copy of the old id.
+        uint64_t old_id = KERNEL_ID_INVALID;
+        if (collector->MutateShadowCommand(command_list, d->commandId,
+              [&](ZeCommandList&, ZeCommand& command) { old_id = command.kernel_command_id_; })) {
+          uint64_t new_id = GetKernelCommandIdWithGroupSize(old_id, group_size);
+          collector->MutateShadowCommand(command_list, d->commandId,
+            [&](ZeCommandList&, ZeCommand& command) {
+              command.kernel_command_id_ = new_id;
+              command.group_size_ = group_size;
+            });
+        }
       }
       // kernel arguments and global offset do not change anything the tool reports
       node = base->pNext;
@@ -7248,16 +7286,11 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     ze_event_handle_t new_event = *(params->phSignalEvent);
     ze_event_handle_t old_event = nullptr;
     bool found = collector->MutateShadowCommand(*(params->phCommandList), *(params->pcommandId),
-      [&](ZeCommandList& cl, ZeCommand& command) {
+      [&](ZeCommandList&, ZeCommand& command) {
+        // Mutable commands are never in event_to_timestamp_seq_ (see the kernel append), so
+        // their timestamps are read from command.event_ alone.
         old_event = command.event_;
         command.event_ = new_event;
-        // timestamps queried on event reset are keyed by the signal event
-        auto eit = cl.event_to_timestamp_seq_.find(old_event);
-        if (eit != cl.event_to_timestamp_seq_.end()) {
-          int seq = eit->second;
-          cl.event_to_timestamp_seq_.erase(eit);
-          cl.event_to_timestamp_seq_[new_event] = seq;
-        }
       });
     if (found) {
       // Earlier submissions of this command still read timestamps from the old event; the
