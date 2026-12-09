@@ -44,7 +44,7 @@ Linux, see
 The collector records host API calls, kernel submissions and executions and,
 on request, hardware performance metrics and execution unit stall samples.
 .PP
-Two kinds of output are produced:
+Three kinds of output are produced:
 .IP \(bu 3
 Summaries (host timing, device timing, kernel submission intervals, device
 timeline) are printed to standard error, or to a file with
@@ -65,6 +65,26 @@ or
 Open them with Perfetto UI (https://ui.perfetto.dev), chrome://tracing or the
 .B vtune-lite-view
 viewer shipped with the tool.
+.IP \(bu 3
+Hardware metric reports
+.RB ( \-q ,
+.BR \-k ,
+.BR \-\-stall\-sampling )
+always go to files, a metrics file and a kernel info file naming its kernels:
+with
+.B \-o report.csv
+they are
+.BR report.metrics. \fIpid\fP .csv
+and
+.BR report.kernelinfo. \fIpid\fP .csv ;
+without
+.BR \-\-output ,
+.IB application .metrics. pid .csv
+and
+.IB application .kernelinfo. pid .csv
+in
+.B \-\-output\-dir\-path
+or the current directory (the MPI rank follows the pid).
 .PP
 By default only Level Zero is traced; add
 .B \-\-opencl
@@ -204,13 +224,6 @@ or
 implied by
 .BR \-\-stall\-sampling .
 .TP
-.B \-\-capture\-source
-Copy the source files of the sampled kernels, as named by their line
-information, into the
-.B src
-subdirectory of the result directory. Needs
-.BR \-\-stall\-sampling .
-.TP
 .BI \-\-group " metric-group" ", " \-g " metric-group"
 Hardware metric group to collect (default
 .BR ComputeBasic ).
@@ -282,7 +295,9 @@ gives
 .BR report. \fIpid\fP .
 .TP
 .BI \-\-output\-dir\-path " path"
-Write the timeline files to the flat directory
+Write the timeline files, and the metric reports when there is no
+.BR \-\-output ,
+to the flat directory
 .I path
 instead of the current directory.
 .TP
@@ -495,11 +510,11 @@ vtune-lite \-q \-g VectorEngine ./myapp
 .RE
 .fi
 .PP
-Execution unit stall sampling with the kernel sources captured:
+Execution unit stall sampling into a result directory:
 .PP
 .nf
 .RS
-vtune-lite \-\-stall\-sampling \-\-capture\-source \-\-result\-dir ./stalls ./myapp
+vtune-lite \-\-stall\-sampling \-\-result\-dir ./stalls ./myapp
 .RE
 .fi
 .PP

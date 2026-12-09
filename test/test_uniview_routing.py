@@ -51,18 +51,26 @@ class RoutingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             forwarded, metrics = self.run_pdf_mode(
                 directory,
-                '\nKernel,Pid,KernelId\n"kernel",1,2\nSource,Offset,Instruction,Dependency,Active[Events]',
+                '\n=== Device #0 Metrics ===\nPid,KernelId,Source,Offset,Instruction,Dependency,Active[Events]',
                 "http://localhost:8000/host/0/7/3/9",
                 ["-n", "3"],
             )
         self.assertEqual(forwarded, ["-n", "3", "-q", metrics])
+
+    def test_pdf_mode_routes_split_stall_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            forwarded, metrics = self.run_pdf_mode(
+                directory, "Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events]",
+                "http://localhost:8000/kernel/9", [],
+            )
+        self.assertEqual(forwarded[-2:], ["-q", metrics])
 
     def test_pdf_mode_forwards_config_and_https_links(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "view.txt"
             config.write_text("")
             forwarded, metrics = self.run_pdf_mode(
-                directory, "Kernel,GlobalInstanceId,Active[%]",
+                directory, "GlobalInstanceId,KernelInfoId,Active[%]",
                 "https://localhost:8000/host/0/7/3/9", ["-f", str(config)],
             )
         self.assertEqual(forwarded, ["-f", str(config), "-p", metrics])

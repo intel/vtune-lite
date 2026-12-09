@@ -438,10 +438,6 @@ inline constexpr CliOption kCliOptions[] = {
        "Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling",
        "VTUNE_LITE_CaptureAssembly")
       .Requires("--metric-query,--metric-sampling,--stall-sampling"),
-  Opt::Bool("--capture-source", nullptr, "metrics",
-       "Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling",
-       "VTUNE_LITE_CaptureSource")
-      .Requires("--stall-sampling"),
   Opt::Value("--group", "-g", "enum", "metrics", "metric-group",
         "Hardware metric group (ComputeBasic by default)", "VTUNE_LITE_MetricGroup", nullptr, "ComputeBasic")
       .ChoicesFrom("metric-groups").Requires("--metric-query,--metric-sampling,--stall-sampling"),
@@ -688,13 +684,6 @@ static int FinalizeParse(ArgParseState& st) {
   if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1" && !st.stall_sampling_ &&
       utils::GetEnv("VTUNE_LITE_MetricQuery") != "1" && !st.metric_sampling_) {
     std::cerr << "[ERROR] Option --capture-assembly requires --metric-query (-q) or --metric-sampling (-k)" << std::endl;
-    return kParseErrorReported;
-  }
-
-  // The sources are copied from the line tables of the sampled kernels while the stall
-  // report is written (SourceCapture), so there is nothing to copy without stall sampling.
-  if (utils::GetEnv("VTUNE_LITE_CaptureSource") == "1" && !IsStallSampling()) {
-    std::cerr << "[ERROR] --capture-source requires --stall-sampling" << std::endl;
     return kParseErrorReported;
   }
 
@@ -1562,6 +1551,23 @@ int main(int argc, char *argv[]) {
     app_args.push_back(argv[i]);
   }
   app_args.push_back(nullptr);
+
+  // The application's name, for the default metric file names (no -o). Set before any
+  // LoggerFactory is created: the -k and stall reports are written here, where the
+  // process name is vtune-lite, and the -q report in the application, which inherits it.
+  {
+    CXX_STD_FILESYSTEM_NAMESPACE::path app_path(app_args[0]);
+    std::string app_name = app_path.filename().string();
+#ifdef _WIN32
+    // Drop the .exe extension, in any case (".EXE"), as ComputeAppName() does.
+    std::string ext = app_path.extension().string();
+    for (auto& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (ext == ".exe") {
+      app_name = app_path.stem().string();
+    }
+#endif /* _WIN32 */
+    utils::SetEnv("VTUNE_LITE_AppName", app_name.c_str());
+  }
 
   CreateConfigLog(vtune_lite_version, vtune_lite_args, app_args);
 

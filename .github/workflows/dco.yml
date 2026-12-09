@@ -11,6 +11,10 @@ permissions:
 jobs:
   signoff:
     name: Signed-off-by check
+
+    # Needs the self-hosted runners; runs only where the repository variable is set.
+    if: vars.VTUNE_LITE_RUN_DCO == 1
+
     runs-on: [self-hosted, Linux, pti]
     timeout-minutes: 5
 

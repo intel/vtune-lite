@@ -2,8 +2,8 @@
 
 ## Introduction
 
-Intel® VTune™ Lite (command `vtune-lite`) is a performance tool for Intel(R) oneAPI applications. It traces and profiles host/device activities, interactions, and hardware utilization for
-Intel(R) GPU applications.
+Intel® VTune™ Lite (command `vtune-lite`) is a performance tool for Intel® oneAPI applications. It traces and profiles host/device activities, interactions, and hardware utilization for
+Intel® GPU applications.
 
 <!-- OSS-STRIP-BEGIN -->
 Security properties, secure defaults and the settings that widen the tool's
@@ -17,7 +17,7 @@ handled once reported in [doc/vulnerability_handling.md](doc/vulnerability_handl
 
 ## Migrating from unitrace
 
-Intel® VTune™ Lite 2.4.1 is the former unitrace tool, renamed. The old names are not kept as aliases, so scripts and environment settings must be updated:
+Intel® VTune™ Lite 3.0.0 is the former unitrace tool, renamed. The old names are not kept as aliases, so scripts and environment settings must be updated:
 
 | unitrace | vtune-lite |
 |---|---|
@@ -33,25 +33,25 @@ Intel® VTune™ Lite 2.4.1 is the former unitrace tool, renamed. The old names 
 | `import uniview`, `import analyzeperfmetrics`, `import mergetrace`, ... from `scripts/` | `from vtune_lite_tools import view, perfmetrics, mergetrace, ...` with `share/vtune-lite/python` (or `scripts/`) on `sys.path`; see [Command-line tools and their Python modules](#command-line-tools-and-their-python-modules) |
 | `combined_trace*.json` written by `uniview.py` | same file names, written by `vtune-lite-view` |
 
-The command-line options are unchanged. The repository history and the `unitrace-v*` tags keep the old name.
+The command-line options are unchanged. The earlier history of the tool, under the old name, is in [intel/pti-gpu](https://github.com/intel/pti-gpu) under `tools/unitrace`.
 
 ## Supported Platforms
 
 - Linux
 - Windows
-- Intel(R) oneAPI Base Toolkits
-- Intel(R) GPUs
+- Intel® oneAPI Base Toolkits
+- Intel® GPUs
 
 ## Requirements
 
 - CMake 3.22 or above (CMake versions prior to 3.22 are not fully tested or validated)
 - C++ compiler with C++17 support
-- Intel(R) oneAPI Base Toolkits
+- Intel® oneAPI Base Toolkits
 - Python 3.10 or later
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
-- Intel(R) MPI (optional)
+- Intel® MPI (optional)
 
 ## Build and Install
 
@@ -61,8 +61,8 @@ helpers in `test/utils/`, and its CMake helpers and header-fetch scripts in
 repository-level `utils/`, `tools/utils/` or `build_utils/` directories.
 
 ```sh
-set up Intel(R) oneAPI environment
-set up Intel(R) MPI Environment (optional)
+set up Intel® oneAPI environment
+set up Intel® MPI Environment (optional)
 ```
 
 ### Linux
@@ -215,6 +215,8 @@ If the tests are already built and rebuilding the tests is not needed, you can u
 python test_vtune_lite.py --run
 ```
 
+**--run** first removes the earlier logs, results and metric scratch of the selected tests (all tests when **--test-name** is omitted), so a report left by an earlier run cannot decide the outcome of this one. The workload build tree is kept. Do not share an output directory (**--output-dir**) between concurrent runs. **--run** stops before deleting anything if the test binaries or vtune-lite are missing.
+
 The test workloads are built incrementally in **test/cpp_test/build** and then
 installed into the vtune-lite build directory, so a clean vtune-lite build does not
 rebuild them. Logs and vtune-lite output go to the build directory too:
@@ -319,7 +321,6 @@ The options can be one or more of the following:
 --gen-metric-config <filename>                Generate a metric configuration file template with all supported predefined and programmable metrics
 --stall-sampling                              Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs
 --capture-assembly                            Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling
---capture-source                              Copy the source files of the sampled kernels, as named by their line information, into the result directory (src subdirectory). Needs --stall-sampling
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
                                               by --device-list
@@ -575,7 +576,7 @@ The **--chrome-mpi-logging** traces MPI activities
 
 The **--chrome-syclrt-logging** traces SYCL runtime activities.
 
-The **--chrome-ur-logging** traces Unified Runtime (UR) activities. Unified Runtime is the implementation layer beneath the SYCL runtime (the modern successor to the SYCL Plugin Interface), so this option is primarily useful for Intel GPU software stack developers.
+The **--chrome-ur-logging** traces Unified Runtime (UR) activities. Unified Runtime is the implementation layer beneath the SYCL runtime (the modern successor to the SYCL Plugin Interface), so this option is primarily useful for Intel® GPU software stack developers.
 
 The **--chrome-sycl-logging** traces both SYCL runtime and Unified Runtime activities. It is kept for backward compatibility and is equivalent to passing both **--chrome-syclrt-logging** and **--chrome-ur-logging**.
 
@@ -586,7 +587,7 @@ The **--chrome-ccl-logging** traces CCL runtime activities
 
 Similarly, one can use **--chrome-dnn-logging** for oneDNN.
 
-The **--chrome-itt-logging** traces activities in applications instrumented using Intel(R) Instrumentation and Tracing Technology APIs
+The **--chrome-itt-logging** traces activities in applications instrumented using Intel® Instrumentation and Tracing Technology APIs
 
 ![ITT logging!](/doc/images/chrome_itt_logging.png)
 
@@ -674,9 +675,8 @@ Different profiling data is stored in different files. The table below shows the
 | -c | call_logging.txt |
 | --ccl-summary-report | ccl_summary_report.txt |
 | -t | device_timeline.txt |
-| -k/-q/--stall-sampling | metrics_<device_id>.csv |
-| --stall-sampling | asm/<device_id>.<pid>.<kernel_id>.asm |
-| --capture-source | src/<source path>, src/sources.json |
+| -k/-q/--stall-sampling | metrics_<device_id>.csv and kernelinfo_<device_id>.csv |
+| --stall-sampling | asm/<device_id>.<pid>.<kernel_id>.asm, asm/<device_id>.<pid>.<kernel_id>.bin |
 | --chrome-kmd-logging | oskmd.json |
 
 > [!NOTE]
@@ -708,25 +708,31 @@ The **--metric-query [-q]** option enables metric query for each kernel instance
    ```sh
    vtune-lite -q -o perfquery.csv myapp
    ```
-Performance metrics data are stored in **perfquery.\<pid\>.csv** file.
+Performance metrics data are stored in **perfquery.metrics.\<pid\>.csv** file, and the kernel names in **perfquery.kernelinfo.\<pid\>.csv** (see below). The metrics always go to files: without **-o** they are named after the application, as if **-o \<app\>.csv** were given (**myapp.metrics.\<pid\>.csv** and **myapp.kernelinfo.\<pid\>.csv**), in the **--output-dir-path** directory or the current directory if that is not given. An MPI rank's files have its rank after the pid. This holds for **--metric-sampling [-k]** and **--stall-sampling** too.
 
 ![Metric Query!](/doc/images/metric-query.png)
 
-The metrics file holds one section per kernel instance. Each section has two subsections: a subsection of the kernel's name with shape and its global instance id followed by a subsection of the metric data:
+The report is split in two files in the same directory. The kernel info file (**kernelinfo** in place of **metrics** in the metrics file name) has one row per kernel, with its kernel info id and its full name, as the console shows it: the SIMD width, the group count and the group size of a compute kernel, the size in bytes of a memory command. A kernel launched with another group count (or a memory command of another size) is another kernel here, with its own row:
 
 ```sh
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]", 4
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-41360937, 74196135, 1793, 82.172699, 17.319138
-
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]", 5
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-41425831, 74306291, 1794, 82.201385, 17.290176
+KernelInfoId, Kernel
+1, "GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]"
+2, "GEMM[SIMD32 {4096; 1; 1} {128; 1; 1}]"
 ```
 
-The **GlobalInstanceId** uniquely identifies a kernel dispatch on a device in the process.
+The metrics file has the metric data, one row per kernel instance, led by the instance's global instance id and its kernel info id:
+
+```sh
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+4, 1, 41360937, 74196135, 1793, 82.172699, 17.319138
+5, 1, 41425831, 74306291, 1794, 82.201385, 17.290176
+6, 2, 20734417, 37193307, 1793, 81.921303, 17.587211
+```
+
+| Column | Meaning |
+|--------|---------|
+| GlobalInstanceId | Uniquely identifies a kernel dispatch on a device in the process |
+| KernelInfoId | The kernel, as in the kernel info file. A kernel launched through Level Zero and through OpenCL has two. Unique in the file, also across its devices and the application's processes |
 
 By default, counters in **ComputeBasic** metric group are profiled. You can use the **--group [-g]** option to specify a different group. All available metric groups can be listed by **--metric-list** option.
 
@@ -737,20 +743,20 @@ Different from the **--metric-query [-q]** option, the **--metric-sampling [-k]*
    ```sh
    vtune-lite -k -o perfmetrics.csv myapp
    ```
-Performance metrics data are stored in **perfmetrics.\<pid\>.csv** file.
+Performance metrics data are stored in **perfmetrics.metrics.\<pid\>.csv** and **perfmetrics.kernelinfo.\<pid\>.csv** files.
 
 ![Metric Sampling!](/doc/images/metric-sampling.png)
 
-The metrics file has the same format as the **--metric-query [-q]** file, one section per kernel instance:
+The report has the same format as the **--metric-query [-q]** one, with one row per sample in the metrics file:
 
 ```sh
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {2; 2048; 1} {1024; 1; 1}]", 1
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-26666, 31998, 1199, 99.906242, 0.000000
-26666, 31998, 1199, 90.833801, 0.000000
-26666, 31998, 1199, 0.000000, 0.000000
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+1, 2, 26666, 31998, 1199, 99.906242, 0.000000
+1, 2, 26666, 31998, 1199, 90.833801, 0.000000
+1, 2, 26666, 31998, 1199, 0.000000, 0.000000
 ```
+
+With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file, with kernel info id 0, which no real kernel has; each gap has its own global instance id.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option, for example:
 
@@ -764,53 +770,35 @@ The **--metric-sampling [-k]** option alone samples all devices, but it can be u
 
 #### Sample Stalls at Instruction Level
 
-The **--stall-sampling** option works on Intel(R) Data Center GPU Max Series and later products.
+The **--stall-sampling** option works on Intel® Data Center GPU Max Series and later products.
 
-The metrics file holds one section per kernel. Each section has two subsections: a subsection of the kernel's name, the pid of the process and its kernel id, followed by a subsection of the stall data with one row per sampled instruction:
+The report is split in two files as for **--metric-query [-q]**. The kernel info file has one row per kernel, with the pid of the process, its kernel id and its name:
 
 ```sh
-Kernel,Pid,KernelId
-"GEMM",3315113,120
-Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Events],SbidStall[Events]
-"gemm.cl:12",0x00000080,"(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}","NA",0,2,0
-"gemm.cl:17:41",0x000001b8,"(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}","0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}",4,0,3
+Pid, KernelId, Kernel
+3315113, 120, "GEMM"
+```
+
+The metrics file has the stall data, one row per sampled instruction, each led by the pid and kernel id of its kernel:
+
+```sh
+Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], ControlStall[Events], SbidStall[Events]
+3315113, 120, "gemm.cl:12", 0x00000080, "(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}", "NA", 0, 2, 0
+3315113, 120, "gemm.cl:17:41", 0x000001b8, "(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}", "0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}", 4, 0, 3
 ```
 
 | Column | Meaning |
 |--------|---------|
+| Pid, KernelId | The kernel of the row, as in the kernel info file. They also name the kernel's `<device>.<pid>.<kernel id>.asm` file |
 | Source | Source location of the instruction, as `<file>:<line>[:<column>]`, or `NA` where the module carries no line information |
 | Offset | Offset of the instruction from the start of the kernel's code |
 | Instruction | The instruction the sample landed on, or `unknown` where the kernel could not be disassembled |
 | Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known |
 | the rest | One column per stall type, counting the sampled events of that type at this instruction. `Active[Events]` counts executing rather than stalling |
 
-The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its section). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
+The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its kernel info row). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
 
-The report and the `.asm` files name each source as the line information recorded it at build time, and a viewer reads that file from disk as it is now, so after the sources change the lines no longer match. The **--capture-source** option keeps the text that was compiled together with the result: every source file the sampled kernels' line information names is copied into the result directory's `src` subdirectory (`src.<pid>` or `src.<pid>.<rank>` next to the **-o** file otherwise, like `asm`). Each copy is named by its file and parent folder, and gets more parent folders only when two different files would otherwise share a name (or a number, as in `foo_2.h`, when the folders run out). With kernels in `/home/me/proj/gemm/kernel.cpp` and `/home/me/proj/conv/kernel.cpp` and a SYCL header inlined into them:
-
-```
-src/gemm/kernel.cpp
-src/conv/kernel.cpp
-src/common/tile.h
-src/sycl/accessor.hpp
-src/sources.json
-```
-
-`sources.json` maps each recorded path to its copy, so a viewer finds the copy without guessing:
-
-```json
-{
-  "schemaVersion": 1,
-  "sources": {
-    "/home/me/proj/gemm/kernel.cpp": "gemm/kernel.cpp",
-    "/home/me/proj/conv/kernel.cpp": "conv/kernel.cpp",
-    "/home/me/proj/common/tile.h": "common/tile.h",
-    "/opt/intel/oneapi/compiler/2025.2/include/sycl/accessor.hpp": "sycl/accessor.hpp"
-  }
-}
-```
-
-A relative recorded path is looked up from the working directory of the run. A file that is not found, is not a regular file or is larger than 16 MiB is reported and skipped, and nothing is copied for kernels built without line information (**-g**).
+Beside each `.asm` file is a `.bin` file of the same name: the binary of the GPU module the kernel is in, as the driver returned it. For a kernel built with **-g** it holds the debug information (DWARF), where a viewer finds the full paths of the kernel's source files. A module keeps the code and the debug information of all its kernels together, so the file is the whole module. When several kernels of one module are sampled, their `.bin` files are one file under several names (hard links), so the module takes disk space once: `0.12.120.bin` and `0.12.122.bin` are the same file when kernels 120 and 122 are in one module. Where the file system has no hard links, each is a full copy. Copying the result directory with `cp -a`, `rsync -H` or `tar` keeps the links, and other tools make full copies.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option.
 
@@ -822,7 +810,7 @@ With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-asse
 $ vtune-lite -q --capture-assembly ./testapp
 ```
 
-A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel(R) Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
+A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
 
 #### Sample Metrics of MPI Ranks
 
@@ -885,7 +873,7 @@ programmable{                    # optional, at most once
 * A parameter value must be one of the valid values of the parameter on the device. The template lists them in a **# Valid values:** comment, e.g. **0:11,16:31** means 0 to 11 and 16 to 31. If the device reports no valid values for a parameter, the value is passed to the driver, which checks it.
 * At most one parameter of a programmable metric can be a range list. The metric is created once for every value in the list, so **Disaggregation=[0:3]** creates the metrics of XeCore 0, 1, 2 and 3.
 
-The examples below use the names and valid values of an Intel(R) Arc(TM) B-Series GPU (BMG G31, device ID 0xE221). Other GPUs, and even other boards of the same model (the available XeCores differ), can differ: use **--gen-metric-config** to get the list for your device.
+The examples below use the names and valid values of an Intel® Arc™ B-Series GPU (BMG G31, device ID 0xE221). Other GPUs, and even other boards of the same model (the available XeCores differ), can differ: use **--gen-metric-config** to get the list for your device.
 
 Example selecting a predefined metric group:
 

@@ -13,6 +13,7 @@
 #include <level_zero/ze_api.h>
 #include <level_zero/zet_api.h>
 #include <level_zero/layers/zel_tracing_api.h>
+#include <level_zero/zet_intel_gpu_metric.h>
 #include "ze_loader.h"
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <atomic>
 #include <thread>
@@ -36,12 +38,12 @@
 #include "utils_ze.h"
 #include "utils/vtune_lite_assert.h"
 #include "logger_factory.h"
+#include "metric_reporter.h"
 #include "unicontrol.h"
 #include "kernel_asm_writer.h"
 #include "kernel_disassembler.h"
 #include "kernel_extractor.h"
 #include "source_resolver.h"
-#include "source_capture.h"
 #include <inttypes.h>
 #include "ze_metrics_config.h"
 
@@ -256,63 +258,72 @@ struct ZeDeviceDescriptor {
 
 // ---------------------------------------------------------------------------
 // Intermediate metric query file (.q)
-//   [int32 device][size_t kname_size][kname][uint64 instance_id][uint64 data_size][data]
+//   [int32 device][size_t kname_size][kname][uint64 instance_id][uint64 kernel_info_id]
+//   [uint64 data_size][data]
 // ---------------------------------------------------------------------------
 
 // One record of the intermediate metric query file (.metrics.<pid>.q) the
 // collector writes for each profiled kernel instance (-q/--metric-query):
 //   device_       index of the device in the profiler's device list
-//   kernel_name_  the kernel name as GetZeKernelCommandName() wrote it
-//   instance_id_  global kernel instance id
+//   kernel_name_     the full kernel name as GetZeKernelCommandName() wrote it, quoted
+//   instance_id_     global kernel instance id
+//   kernel_info_id_  the KernelInfoId of the kernel name (UniKernelInfoId)
 //   data_         the raw metric query result, for
 //                 zetMetricGroupCalculateMultipleMetricValuesExp()
 struct MetricQueryRecord {
   int32_t device_ = 0;
   std::string kernel_name_;
   uint64_t instance_id_ = 0;
+  uint64_t kernel_info_id_ = 0;
   std::vector<uint8_t> data_;
 };
 
 // Upper bounds on the sizes a .q record may claim, so a corrupt file cannot drive an
-// allocation of whatever its length fields say. A kernel name is far below 64 KB,
-// and a query result never exceeds the profiler's own MAX_METRIC_BUFFER.
+// allocation of whatever its length fields say. A kernel name is far below
+// 64 KB, and a query result never exceeds the profiler's own MAX_METRIC_BUFFER.
 constexpr uint64_t kMaxKernelNameSize = 64 * 1024;
 constexpr uint64_t kMaxMetricRecordSize = 8ULL * 1024ULL * 1024ULL;  // MAX_METRIC_BUFFER
+
+// Reads a [size_t size][bytes] string of at most kMaxKernelNameSize bytes into str.
+// Returns false if it is short or too long (a warning is printed).
+inline bool ReadMetricQueryString(std::istream& in, std::string& str) {
+  size_t size = 0;
+  in.read(reinterpret_cast<char*>(&size), sizeof(size_t));
+  if (in.gcount() != sizeof(size_t)) {
+    return false;
+  }
+  if (size > kMaxKernelNameSize) {
+    std::cerr << "[WARNING] Intermediate metrics file is invalid. String size " << size << " is too large. Output likely to be incomplete." << std::endl;
+    return false;
+  }
+  str.resize(size);
+  in.read(&str[0], size);
+  return (static_cast<size_t>(in.gcount()) == size);
+}
+
+inline bool ReadMetricQueryUint64(std::istream& in, uint64_t& value) {
+  in.read(reinterpret_cast<char*>(&value), sizeof(uint64_t));
+  return (in.gcount() == sizeof(uint64_t));
+}
 
 // Reads the next record of a .q file into record.
 //   in      the .q file, opened in binary mode
 //   record  receives the record; its buffers are reused from call to call
 // Returns true for a complete record; false at the end of the file, on a short
-// (truncated) record, or when the kernel name or data size exceeds
+// (truncated) record, or when a name or the data size exceeds
 // kMaxKernelNameSize or kMaxMetricRecordSize (a warning is printed). The caller
 // still has to check record.device_ against its own device list.
 inline bool ReadMetricQueryRecord(std::istream& in, MetricQueryRecord& record) {
-  size_t kname_size = 0;
   uint64_t data_size = 0;
 
   in.read(reinterpret_cast<char*>(&record.device_), sizeof(int32_t));
   if (in.gcount() != sizeof(int32_t)) {
     return false;
   }
-  in.read(reinterpret_cast<char*>(&kname_size), sizeof(size_t));
-  if (in.gcount() != sizeof(size_t)) {
-    return false;
-  }
-  if (kname_size > kMaxKernelNameSize) {
-    std::cerr << "[WARNING] Intermediate metrics file is invalid. Kernel name size " << kname_size << " is too large. Output likely to be incomplete." << std::endl;
-    return false;
-  }
-  record.kernel_name_.resize(kname_size);
-  in.read(&record.kernel_name_[0], kname_size);
-  if (static_cast<size_t>(in.gcount()) != kname_size) {
-    return false;
-  }
-  in.read(reinterpret_cast<char*>(&record.instance_id_), sizeof(uint64_t));
-  if (in.gcount() != sizeof(uint64_t)) {
-    return false;
-  }
-  in.read(reinterpret_cast<char*>(&data_size), sizeof(uint64_t));
-  if (in.gcount() != sizeof(uint64_t)) {
+  if (!ReadMetricQueryString(in, record.kernel_name_) ||
+      !ReadMetricQueryUint64(in, record.instance_id_) ||
+      !ReadMetricQueryUint64(in, record.kernel_info_id_) ||
+      !ReadMetricQueryUint64(in, data_size)) {
     return false;
   }
   if (data_size > kMaxMetricRecordSize) {
@@ -370,35 +381,44 @@ inline SegmentStatus ReadMetricSegment(std::istream& in, uint8_t* buffer, uint64
 }
 
 // ---------------------------------------------------------------------------
-// Kernel times (.ktime): sub-device, global instance id, metric start, metric end
+// Kernel times (.ktime): sub-device, global instance id, kernel info id, metric start,
+// metric end, kernel name
 // ---------------------------------------------------------------------------
 
 // One record of a kernel time file (.ktime), one field per line: the sub-device
-// (-1: the whole device), the global kernel instance id, and the metric sampling
-// timestamps at which the kernel started and ended.
+// (-1: the whole device), the global kernel instance id, the KernelInfoId of the kernel
+// name (UniKernelInfoId), the metric sampling timestamps at which the kernel started and
+// ended, and the full kernel name, quoted.
 struct KernelTimeRecord {
   int32_t subdevice_id_ = 0;
   uint64_t global_instance_id_ = 0;
+  uint64_t kernel_info_id_ = 0;
   uint64_t metric_start_ = 0;
   uint64_t metric_end_ = 0;
+  std::string kernel_name_;
 };
 
 // Reads the next record of a .ktime file into record.
 //   in      the .ktime file
 //   record  receives the record
-// Returns true for a complete record of four lines, with or without a newline after
-// the last one; false at the end of the file, including a truncated last record. Numbers that do not parse read as 0.
+// Returns true for a complete record of six lines, with or without a newline after
+// the last one; false at the end of the file, including a truncated last record.
+// Numbers that do not parse read as 0.
 inline bool ReadKernelTimeRecord(std::istream& in, KernelTimeRecord& record) {
-  std::string field[4];
+  std::string field[5];
   for (std::string& line : field) {
     if (!std::getline(in, line)) {
       return false;
     }
   }
+  if (!std::getline(in, record.kernel_name_)) {
+    return false;
+  }
   record.subdevice_id_ = std::strtol(field[0].c_str(), nullptr, 0);
-  record.global_instance_id_ = std::strtoll(field[1].c_str(), nullptr, 0);
-  record.metric_start_ = std::strtoll(field[2].c_str(), nullptr, 0);
-  record.metric_end_ = std::strtoll(field[3].c_str(), nullptr, 0);
+  record.global_instance_id_ = std::strtoull(field[1].c_str(), nullptr, 0);
+  record.kernel_info_id_ = std::strtoull(field[2].c_str(), nullptr, 0);
+  record.metric_start_ = std::strtoull(field[3].c_str(), nullptr, 0);
+  record.metric_end_ = std::strtoull(field[4].c_str(), nullptr, 0);
   return true;
 }
 
@@ -536,12 +556,11 @@ class ZeMetricProfiler {
     }
 
     LoggerFactory* logger_factory = LoggerFactory::Create();
-    std::pair<std::string, std::string> metrics_files = logger_factory->SearchRawMetricFiles(pid);
-    std::string metrics_file_name = metrics_files.first;
-    std::shared_ptr<UniLogger> metrics_logger = std::make_shared<UniLogger>(metrics_files.second);
-    if (metrics_logger == nullptr) {
-      std::cerr << "[ERROR] Failed to create metric data file" << std::endl;
-    }
+    RawMetricFiles metrics_files = logger_factory->SearchRawMetricFiles(pid);
+    std::string metrics_file_name = metrics_files.temp_;
+    std::shared_ptr<UniLogger> metrics_logger = std::make_shared<UniLogger>(metrics_files.metrics_);
+    std::shared_ptr<UniLogger> kernel_info_logger = std::make_shared<UniLogger>(metrics_files.kernel_info_);
+    MetricReporter writer(metrics_logger, kernel_info_logger, MetricReporter::Layout::kInstances);
 
     // raw metrics are in <VTUNE_LITE_DataDir>/.metrics.<pid>.q
     std::ifstream mf(metrics_file_name, std::ios::binary);
@@ -564,7 +583,6 @@ class ZeMetricProfiler {
         std::cerr << "[WARNING] Intermediate metrics file is invalid. Device " << device << " is unknown. Output likely to be incomplete." << std::endl;
         continue;
       }
-      const std::string& kname = record.kernel_name_;
       const uint64_t instance_id = record.instance_id_;
       const uint64_t data_size = record.data_.size();
       std::vector<uint8_t>& metrics_data = record.data_;
@@ -578,19 +596,12 @@ class ZeMetricProfiler {
           VTUNE_LITE_ASSERT(!metric_names.empty());
 
           if (logger_factory->IsLegacy()) {
-             metrics_logger->Log("\n=== Device #" + std::to_string(did) + " Metrics ===\n");
+            writer.BeginDevice(did);
           }
 
-          // Query metrics are written as a self-contained section per kernel-instance, the
-          // shape stall and time-based sampling also use:
-          //   Kernel, GlobalInstanceId              <- section label, naming the identity
-          //   "<name>", <instance id>                  the section carries
-          //   [SubDeviceId, ]<counter names...>     <- column header: the sub-device, then
-          //   [<sub-device>, ]<counter values...>      all metrics in metric_names order;
-          //                                            one row per sub-device
-          // SubDeviceId is written only when there is more than one sub-device.
-          // The counter names are the same for every section of a device, so build them
-          // once per device change.
+          // Keyed by GlobalInstanceId (see MetricReporter); the columns are
+          // [SubDeviceId, ]<all metrics>, one row per sub-device. SubDeviceId is written
+          // only when there is more than one sub-device.
           counter_header.clear();
           for (size_t i = 0; i < metric_names.size(); i++) {
             if (i > 0) {
@@ -598,7 +609,6 @@ class ZeMetricProfiler {
             }
             counter_header += metric_names[i];
           }
-          counter_header += "\n";
         }
       }
 
@@ -624,12 +634,11 @@ class ZeMetricProfiler {
 
         if (status == ZE_RESULT_SUCCESS) {
           const bool with_sub_device = (num_samples > 1);
-          // The leading newline puts a blank line before every section.
-          std::string str = "\nKernel, GlobalInstanceId\n" + kname + ", " +
-                            std::to_string(instance_id) + "\n" +
-                            (with_sub_device ? "SubDeviceId, " : "") + counter_header;
+          writer.BeginInstance(record.kernel_name_, record.kernel_info_id_, instance_id,
+                               (with_sub_device ? "SubDeviceId, " : "") + counter_header);
           for (uint32_t i = 0; i < num_samples; ++i) {
             uint32_t size = samples[i];
+            std::string str;
 
             // A sample per sub-device, i being the sub-device
             if (with_sub_device) {
@@ -642,9 +651,8 @@ class ZeMetricProfiler {
               }
               str += PrintTypedValue(value[j]);
             }
-            str += "\n";
+            writer.Row(str);
           }
-          metrics_logger->Log(str);
         }
         else {
           std::cerr << "[WARNING] Not able to calculate metrics" << std::endl;
@@ -656,9 +664,8 @@ class ZeMetricProfiler {
     }
     std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
 
-    if (!metrics_logger->GetLogFileName().empty()) {
-      std::cerr << "[INFO] Kernel metrics are stored in " << metrics_logger->GetLogFileName() << std::endl;
-    }
+    writer.Flush();
+    PrintReportFiles("Kernel", metrics_logger, kernel_info_logger);
   }
 #endif /* _WIN32 */
 
@@ -676,11 +683,33 @@ class ZeMetricProfiler {
     EnumerateDevices(app_pid, dir);
   }
 
-  void GetStallSamplingIPMask(uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
+  void GetStallSamplingIPMask(ze_driver_handle_t driver, zet_metric_group_handle_t group, uint32_t vendorId, uint32_t ipVersion, uint64_t &mask, uint32_t &shift) {
     if (vendorId != 0x8086) {
       mask = UINT64_MAX;
       shift = 0;
       return;
+    }
+
+    //
+    // If level-zero driver supports zetIntelMetricTypeIpBitsExp, use it to get the IP mask and shift for stall sampling.
+    //
+    decltype(&zetIntelMetricTypeIpBitsExp) p_zetIntelMetricTypeIpBitsExp;
+    if (ZE_FUNC(zeDriverGetExtensionFunctionAddress)(driver, "zetIntelMetricTypeIpBitsExp", (void **)&p_zetIntelMetricTypeIpBitsExp) == ZE_RESULT_SUCCESS && p_zetIntelMetricTypeIpBitsExp != nullptr) {
+      uint32_t numAPIs = 0;
+      ze_result_t status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, nullptr);
+      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
+
+      std::vector<zet_intel_metric_type_ip_bits_exp_t> bits(numAPIs);
+      status = (*p_zetIntelMetricTypeIpBitsExp)(group, &numAPIs, bits.data());
+      VTUNE_LITE_ASSERT(status == ZE_RESULT_SUCCESS);
+
+      for (uint32_t i = 0; i < numAPIs; i++) {
+        if (!strcmp(bits[i].calculationApiName, "zetMetricGroupCalculateMultipleMetricValuesExp")) {
+          mask = (bits[i].ipValidBits >= 64) ? UINT64_MAX : ((uint64_t(1) << bits[i].ipValidBits) - 1);
+          shift = bits[i].ipShiftLeftBitCount;
+          return;
+        }
+      }
     }
 
     shift = 3;
@@ -748,12 +777,6 @@ class ZeMetricProfiler {
         VTUNE_LITE_ASSERT(props.timerResolution != 0);
         VTUNE_LITE_ASSERT(props.kernelTimestampValidBits != 0);
 
-        if (stall_sampling) {
-          GetStallSamplingIPMask(props.vendorId, ip_version.ipVersion,
-			         desc->stall_sampling_ip_mask,
-			         desc->stall_sampling_ip_shift);
-        }
-
         desc->device_timer_frequency_ = props.timerResolution;
         desc->device_timer_mask_ = (props.kernelTimestampValidBits == 64) ? (std::numeric_limits<uint64_t>::max)() : ((1ull << props.kernelTimestampValidBits) - 1ull);
 
@@ -774,6 +797,12 @@ class ZeMetricProfiler {
           delete desc->metricsManager_;
           delete desc;
           continue;
+        }
+
+        if (stall_sampling) {
+          GetStallSamplingIPMask(driver, group, props.vendorId, ip_version.ipVersion,
+			         desc->stall_sampling_ip_mask,
+			         desc->stall_sampling_ip_shift);
         }
 
         zet_metric_group_properties_t metric_group_prop;
@@ -925,6 +954,7 @@ class ZeMetricProfiler {
   struct ZeKernelInfo {
     int32_t subdevice_id;
     uint64_t global_instance_id;
+    uint64_t kernel_info_id;
     uint64_t metric_start;
     uint64_t metric_end;
     std::string kernel_name;
@@ -1030,10 +1060,6 @@ class ZeMetricProfiler {
     // Source locations, listing and defs (kernel_asm_writer.h); a kernel IGA refuses keeps
     // its source locations, and its rows report source and counts only.
     DisassembleKernel(binary, entry.first.second, props);
-    if (SourceCapture::Enabled() && !std::get<4>(props).empty()) {
-      // --capture-source: note the files slot 4's source locations name.
-      source_capture_.Add(std::get<4>(props));
-    }
 
     // The shared functions it calls: its relocations into the void program, then the
     // calls among shared functions. Only for a module that has them. Needs no
@@ -1136,22 +1162,8 @@ class ZeMetricProfiler {
     return text;
   }
 
-  // A CSV string cell (RFC 4180): quoted, with embedded quotes doubled. Every string cell
-  // needs it, since instruction text and demangled names contain commas.
-  static std::string Quote(const std::string& value) {
-    std::string cell("\"");
-    for (const char c : value) {
-      if (c == '"') {
-        cell += '"';
-      }
-      cell += c;
-    }
-    cell += '"';
-    return cell;
-  }
-
   // The Source cell: "<file>:<line>[:<column>]", or "NA" for no location, no file or
-  // line 0 (no statement). Unquoted; the caller applies Quote().
+  // line 0 (no statement). Unquoted; the caller applies QuoteField().
   static std::string FormatSourceLocation(const SourceLocation* location) {
     if (location == nullptr || location->file_path_.empty() || location->line_ == 0) {
       return "NA";
@@ -1167,7 +1179,7 @@ class ZeMetricProfiler {
   // The Dependency cell: the instructions producing the values this one reads, each as
   // "<offset> (<source>)[: <instruction>]", joined by " | ", or "NA" if none. Live-ins and
   // defs with no instruction offset are skipped. Consumers split on " (", ")" and ": ".
-  // Unquoted; the caller applies Quote().
+  // Unquoted; the caller applies QuoteField().
   std::string FormatDependencies(const DefsAndUses& defs,
                                  const std::vector<SourceLocation>& locations,
                                  const UsedBy* instruction) const {
@@ -1199,8 +1211,7 @@ class ZeMetricProfiler {
   // samples with the kernels the collector recorded and write the report. raw_metrics is
   // the caller's buffer, reused across devices. Returns false when the run cannot be
   // continued at all, as opposed to this device having nothing to report.
-  bool ComputeStallMetrics(const ZeDeviceDescriptor* device,
-                           const std::shared_ptr<UniLogger>& metric_logger,
+  bool ComputeStallMetrics(const ZeDeviceDescriptor* device, MetricReporter& writer,
                            uint8_t* raw_metrics) {
     DeviceModuleProps modules = ReadModuleAndKernelProps(device->device_id_);
     if (modules.size() == 0) {
@@ -1308,18 +1319,15 @@ class ZeMetricProfiler {
     }
 
     if (logger_factory_->IsLegacy()) {
-      std::string banner("\n=== Device #");
-      banner += std::to_string(device->device_id_) + " Metrics ===\n";
-      metric_logger->Log(banner);
+      writer.BeginDevice(device->device_id_);
     }
 
-    // The column header repeated in every kernel section. metric_list[0] is the IP
-    // (reported as Offset); the rest are the stall types, in row order.
-    std::string column_header("Source,Offset,Instruction,Dependency");
+    // The columns of every kernel's rows. metric_list[0] is the IP (reported as Offset);
+    // the rest are the stall types, in row order.
+    std::string column_header("Source, Offset, Instruction, Dependency");
     for (size_t i = 1; i < metric_list.size(); i++) {
-      column_header += "," + metric_list[i];
+      column_header += ", " + metric_list[i];
     }
-    column_header += "\n";
 
     // Fetched on the first .asm file, since fetching it creates the directory.
     std::string disasm_dir;
@@ -1404,14 +1412,12 @@ class ZeMetricProfiler {
           found.push_back({current_module, &props});
         }
 
-        // Open a self-contained section for the new kernel: its demangled name, pid and
-        // kernel id (which also name its .asm file), then the column header.
-        std::string header("\nKernel,Pid,KernelId\n");
-        header += Quote(utils::Demangle(std::get<0>(props).c_str())) + "," +
-                  std::to_string(current_module->first.second) + "," +
-                  std::to_string(std::get<1>(props)) + "\n";
-        header += column_header;
-        metric_logger->Log(header);
+        // Open the new kernel: its demangled name, keyed by pid and kernel id (which also
+        // name its .asm file).
+        writer.BeginStallKernel(QuoteField(utils::Demangle(std::get<0>(props).c_str())),
+                           std::to_string(current_module->first.second) + ", " +
+                               std::to_string(std::get<1>(props)),
+                           column_header);
       }
 
       const uint64_t base_addr = current_base;
@@ -1433,17 +1439,16 @@ class ZeMetricProfiler {
         current_source_location = FindSourceLocation(std::get<4>(props), offset);
       }
 
-      std::string row = Quote(FormatSourceLocation(current_source_location)) + "," +
-                        HexOffset(offset) + "," + Quote(text) + "," +
-                        Quote(FormatDependencies(std::get<6>(props), std::get<4>(props),
+      std::string row = QuoteField(FormatSourceLocation(current_source_location)) + ", " +
+                        HexOffset(offset) + ", " + QuoteField(text) + ", " +
+                        QuoteField(FormatDependencies(std::get<6>(props), std::get<4>(props),
                                                  instruction));
 
       // One count per stall type, in header order.
       for (size_t k = 0; k < (metric_list.size() - 1); k++) {
-        row += "," + std::to_string(stall[k]);
+        row += ", " + std::to_string(stall[k]);
       }
-      row += "\n";
-      metric_logger->Log(row);
+      writer.Row(row);
     }
 
     // One .asm file per kernel samples landed in, the directory created on the first.
@@ -1457,8 +1462,12 @@ class ZeMetricProfiler {
       if (prologue.empty()) {
         prologue = FormatSharedFunctions(*module, *kernel, found);
       }
-      WriteOutKernelAssembly(logger_factory_, disasm_dir, device->device_id_,
-                             module->first.second, *kernel, prologue, epilogue);
+      // And its binary beside it, for a viewer to read the debug information from.
+      if (WriteOutKernelAssembly(logger_factory_, disasm_dir, device->device_id_,
+                                 module->first.second, *kernel, prologue, epilogue)) {
+        WriteOutKernelBinary(logger_factory_, disasm_dir, device->device_id_,
+                             module->first.second, std::get<1>(*kernel), module->second);
+      }
     }
 
     return true;
@@ -1466,10 +1475,11 @@ class ZeMetricProfiler {
 
   // The time-based half of ComputeMetricsSampled: line one device's metric samples up
   // against the intervals the kernels ran in and write the report. raw_metrics is the
-  // caller's buffer, reused across devices.
-  void ComputeTimedMetrics(const ZeDeviceDescriptor* device,
-                           const std::shared_ptr<UniLogger>& metric_logger,
-                           uint8_t* raw_metrics) {
+  // caller's buffer, reused across devices. next_kernel_info_id is the report's next
+  // KernelInfoId, also shared across devices, since in a legacy report all the devices
+  // share the one kernel info file.
+  void ComputeTimedMetrics(const ZeDeviceDescriptor* device, MetricReporter& writer,
+                           uint8_t* raw_metrics, uint64_t& next_kernel_info_id) {
     std::vector<ZeKernelInfo> kinfo;
     uint64_t max_global_instance_id = 0;
     double device_ns_per_cycle = (static_cast<double>(NSEC_IN_SEC) / static_cast<double>(device->device_timer_frequency_));
@@ -1477,17 +1487,31 @@ class ZeMetricProfiler {
 
     // enumerate all kernel time files
     std::vector<std::string> ktime_file_paths = logger_factory_->SearchFilesByType(LOGGER_TYPE_KTIME, device->device_id_);
+    // The files are of all the application's processes, and a KernelInfoId is unique
+    // only in the process that gave it (UniKernelInfoId): two processes can give one id
+    // to different kernels. A file is one process, so (file, id) is one kernel; the
+    // report renumbers them so that its ids are unique in it. KERNEL_INFO_ID_NO_KERNEL
+    // stays, it is the idle samples' (see the dummy kernels below).
     for (const auto& ktime_path: ktime_file_paths) {
       std::ifstream kf = std::ifstream(ktime_path);
       if (!kf.is_open()) {
         continue;
       }
 
+      std::unordered_map<uint64_t, uint64_t> file_kernel_info_ids;  // the file's id -> the report's
       KernelTimeRecord record;
       while (ReadKernelTimeRecord(kf, record)) {
         ZeKernelInfo info;
         info.subdevice_id = record.subdevice_id_;
         info.global_instance_id = record.global_instance_id_;
+        info.kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+        if (record.kernel_info_id_ != KERNEL_INFO_ID_NO_KERNEL) {
+          auto [id, inserted] = file_kernel_info_ids.try_emplace(record.kernel_info_id_, 0);
+          if (inserted) {
+            id->second = next_kernel_info_id++;
+          }
+          info.kernel_info_id = id->second;
+        }
         if (info.global_instance_id > max_global_instance_id) {
           max_global_instance_id = info.global_instance_id;
         }
@@ -1515,7 +1539,7 @@ class ZeMetricProfiler {
 
         info.metric_end = info.metric_start + elapsed;
 
-        std::getline(kf, info.kernel_name);
+        info.kernel_name = std::move(record.kernel_name_);
         if ((info.metric_start != 0) && (info.metric_end != 0) && (!info.kernel_name.empty())) {
           kinfo.push_back(std::move(info));
         }
@@ -1545,19 +1569,12 @@ class ZeMetricProfiler {
       return;
     }
 
-    std::string header;
     if (logger_factory_->IsLegacy()) {
-      header = "\n=== Device #";
-      header += std::to_string(device->device_id_) + " Metrics ===\n";
-      metric_logger->Log(header);
+      writer.BeginDevice(device->device_id_);
     }
 
-    // Time-based sampling is written as a self-contained section per kernel-instance:
-    //   Kernel, GlobalInstanceId          <- section label (distinguishes this format
-    //   "<name>", <global_instance_id>       from the stall one, "Kernel,Pid,KernelId")
-    //   <counter names...>                <- column header: all metrics, in metric_list order
-    //   <counter values...>               <- one row per time sample
-    // The counter column header is the same for every section, so build it once.
+    // Keyed by GlobalInstanceId (see MetricReporter); one row per time sample, with
+    // all metrics in metric_list order.
     std::string counter_header;
     for (size_t i = 0; i < metric_list.size(); i++) {
       if (i != 0) {
@@ -1565,16 +1582,10 @@ class ZeMetricProfiler {
       }
       counter_header += metric_list[i];
     }
-    counter_header += "\n";
 
     uint64_t current_instance = (std::numeric_limits<uint64_t>::max)();
-    auto WriteOutInstanceHeader = [&metric_logger, &counter_header]
-                                  (const std::string& kernel_name, uint64_t id) {
-      // The leading newline puts a blank line before every instance.
-      metric_logger->Log("\nKernel, GlobalInstanceId\n" + kernel_name + ", " +
-                         std::to_string(id) + "\n");
-      metric_logger->Log(counter_header);
-    };
+    // Idle samples belong to no kernel: KERNEL_INFO_ID_NO_KERNEL, which no kernel name has
+    const std::string idle_name("\"NoKernel\"");
 
     uint64_t dummy_global_instance_id = max_global_instance_id + min_dummy_instance_id;  // for idle samples
 
@@ -1630,7 +1641,7 @@ class ZeMetricProfiler {
             cur_sampling_ts = ts;
             if ((ts >= kit->metric_start) && (ts <= kit->metric_end)) {
               if (current_instance != kit->global_instance_id) {
-                WriteOutInstanceHeader(kit->kernel_name, kit->global_instance_id);
+                writer.BeginInstance(kit->kernel_name, kit->kernel_info_id, kit->global_instance_id, counter_header);
                 current_instance = kit->global_instance_id;
               }
 
@@ -1645,8 +1656,7 @@ class ZeMetricProfiler {
                   str += PrintTypedValue(v[k]);
                 }
               }
-              str += "\n";
-              metric_logger->Log(str);
+              writer.Row(str);
               ++j; // move to next sample
             }
             else {
@@ -1661,18 +1671,11 @@ class ZeMetricProfiler {
                 ++j; // move to next sample
                 // does not belong to any kernel/command
                 if (idle_sampling_) {
-                  // one idle section per gap: dummy_global_instance_id advances with kit,
-                  // so each gap preceding a different kernel becomes its own section
+                  // one idle instance per gap: dummy_global_instance_id advances with kit,
+                  // so each gap preceding a different kernel gets its own GlobalInstanceId
                   if (current_instance != dummy_global_instance_id) {
-                    auto sz = kit->kernel_name.size();
-                    std::string idle_name;
-                    if (sz > 2) {
-                      idle_name = "\"NoKernel(Before " + kit->kernel_name.substr(1, sz - 2)  + ")\"";
-                    }
-                    else {
-                      idle_name = "\"NoKernel\"";
-                    }
-                    WriteOutInstanceHeader(idle_name, dummy_global_instance_id);
+                    writer.BeginInstance(idle_name, KERNEL_INFO_ID_NO_KERNEL, dummy_global_instance_id,
+                                         counter_header);
                     current_instance = dummy_global_instance_id;
                   }
 
@@ -1688,8 +1691,7 @@ class ZeMetricProfiler {
                       str += PrintTypedValue(v[k]);
                     }
                   }
-                  str += "\n";
-                  metric_logger->Log(str);
+                  writer.Row(str);
                 }
               }
             }
@@ -1708,13 +1710,17 @@ class ZeMetricProfiler {
     UniMemory::ExitIfOutOfMemory((void *)raw_metrics);
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
-    // A --result-dir run has a file per device, a legacy run one for all of them.
-    std::set<std::string> metric_files;
+    std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
+    // A --result-dir run has a metrics and a kernel info file per device, a legacy run one
+    // pair for all of them. Keyed by metrics file name.
+    std::map<std::string, std::pair<std::shared_ptr<UniLogger>, std::shared_ptr<UniLogger>>> report_files;
 
     // Post-processing can take long on large workloads; say so once, for all devices.
     std::cerr << "[INFO] Post-processing metric data is in progress. "
               << "This may take a while, please do not interrupt." << std::endl;
 
+    // The -k report's KernelInfoIds, unique across its devices (see ComputeTimedMetrics()).
+    uint64_t next_kernel_info_id = KERNEL_INFO_ID_NO_KERNEL + 1;
     for (auto [handle, device] : device_descriptors_) {
       if (device->parent_device_ != nullptr) {
         // subdevice
@@ -1722,27 +1728,27 @@ class ZeMetricProfiler {
       }
 
       metric_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_METRICS_SAMPLING, device->device_id_, true, true);
+      kernel_info_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KERNEL_INFO, device->device_id_, true, true);
+      MetricReporter writer(metric_logger, kernel_info_logger,
+                            device->stall_sampling_ ? MetricReporter::Layout::kStalls
+                                                    : MetricReporter::Layout::kInstances);
       if (device->stall_sampling_) {
-        if (!ComputeStallMetrics(device, metric_logger, raw_metrics)) {
+        if (!ComputeStallMetrics(device, writer, raw_metrics)) {
           free(raw_metrics);
-          source_capture_.Finalize(*logger_factory_);  // copy what was seen so far
           return;
         }
       }
       else {
-        ComputeTimedMetrics(device, metric_logger, raw_metrics);
+        ComputeTimedMetrics(device, writer, raw_metrics, next_kernel_info_id);
       }
-      metric_logger->Flush();
-      if (metric_logger->IsLogToFile() && !metric_logger->IsEmpty()) {
-        metric_files.insert(metric_logger->GetLogFileName());
-      }
+      writer.Flush();
+      report_files.emplace(metric_logger->GetLogFileName(),
+                           std::make_pair(metric_logger, kernel_info_logger));
     }
     free (raw_metrics);
-    // Copy the sources every device's kernels named, once. A no-op without --capture-source.
-    source_capture_.Finalize(*logger_factory_);
     std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
-    for (const auto& file : metric_files) {
-      std::cerr << "[INFO] Device metrics are stored in " << file << std::endl;
+    for (const auto& [file, loggers] : report_files) {
+      PrintReportFiles("Device", loggers.first, loggers.second);
     }
   }
 
@@ -2047,7 +2053,6 @@ class ZeMetricProfiler {
   std::string data_dir_name_;
   LoggerFactory* logger_factory_;
   bool idle_sampling_;
-  SourceCapture source_capture_;  // --capture-source, filled by ComputeStallMetrics
 };
 
 #endif // VTUNE_LITE_LEVEL_ZERO_METRICS_H_

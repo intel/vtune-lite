@@ -19,6 +19,7 @@
 #include <shared_mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <chrono>
 
@@ -26,6 +27,7 @@
 #include "utils/cl_utils.h"
 #include "collector_options.h"
 #include "utils/unilogger.h"
+#include "utils/metric_reporter.h"
 #include "unikernel.h"
 #include "unicontrol.h"
 
@@ -154,6 +156,28 @@ struct ClFunction {
 using ClFunctionInfoMap = std::map<std::string, ClFunction>;
 static std::shared_mutex cl_kernel_command_properties_mutex_;
 static std::map<uint64_t, ClKernelProps> cl_kernel_command_properties_;
+// The KernelInfoIds of the kernels launched through OpenCL (see UniKernelInfoId), by full
+// kernel name. A name seen before is looked up under a shared lock; only a new name takes
+// the lock exclusively.
+static std::shared_mutex cl_kernel_info_ids_mutex_;
+static std::unordered_map<std::string, uint64_t> cl_kernel_info_ids_;
+
+inline uint64_t GetClKernelInfoId(const std::string& full_name) {
+  {
+    std::shared_lock<std::shared_mutex> lock(cl_kernel_info_ids_mutex_);
+    auto it = cl_kernel_info_ids_.find(full_name);
+    if (it != cl_kernel_info_ids_.end()) {
+      return it->second;
+    }
+  }
+  std::unique_lock<std::shared_mutex> lock(cl_kernel_info_ids_mutex_);
+  // Another thread may have added the name since the shared lock was released.
+  auto [it, inserted] = cl_kernel_info_ids_.try_emplace(full_name, 0);
+  if (inserted) {
+    it->second = UniKernelInfoId::GetKernelInfoId();
+  }
+  return it->second;
+}
 
 // Names of all active OpenCL devices
 std::map<cl_device_id, std::pair<uint32_t, std::string>>& GetDevicesNameMap() {
@@ -173,7 +197,8 @@ struct ClKernelProfileRecord {
   uint64_t global_instance_id_ = 0;
   uint64_t device_started_;
   uint64_t device_ended_;
-  std::string kernel_name_;
+  std::string kernel_name_;         // the full kernel name (GetVerboseName())
+  uint64_t kernel_info_id_ = 0;     // the KernelInfoId of kernel_name_ (cl_kernel_info_ids_)
 };
 
 typedef void (*OnClFunctionFinishCallback)(std::vector<uint64_t> *kids, FLOW_DIR flow_dir, API_TRACING_ID api_id, uint64_t started, uint64_t ended);
@@ -455,11 +480,9 @@ class ClCollector {
       for (const auto &dev_kprofile : device_kprofiles) {
         std::shared_ptr<UniLogger> ktime_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KTIME, dev_kprofile.first, true, true);
         for (const auto &profile : dev_kprofile.second) {
-          ktime_logger->Log(std::to_string((-1)) + "\n");
-          ktime_logger->Log(std::to_string(profile.global_instance_id_) + "\n");
-          ktime_logger->Log(std::to_string(profile.device_started_) + "\n");
-          ktime_logger->Log(std::to_string(profile.device_ended_) + "\n");
-          ktime_logger->Log("\"" + profile.kernel_name_ + "\"\n");
+          ktime_logger->Log(KernelTimeRecordText(-1, profile.global_instance_id_,
+                                                 profile.kernel_info_id_, profile.device_started_,
+                                                 profile.device_ended_, QuoteField(profile.kernel_name_)));
         }
         ktime_logger->Flush();
       }
@@ -1126,7 +1149,12 @@ class ClCollector {
         ze_started = static_cast<double>(started) / ns_per_cycle;
         ze_ended = static_cast<double>(ended) / ns_per_cycle;
 
-        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended, std::move(name)};
+        // Always the full name, as Level Zero writes it: the kernel info file has a row
+        // per kernel and launch shape, whether or not the console shows the shapes.
+        std::string full_name = options_.verbose ? std::move(name) : GetVerboseName(&(instance->props));
+        const uint64_t kernel_info_id = GetClKernelInfoId(full_name);
+        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended,
+                                  std::move(full_name), kernel_info_id};
 
         profile_records_.push_back(std::move(rec));
       }

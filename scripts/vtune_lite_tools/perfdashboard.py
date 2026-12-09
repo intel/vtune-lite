@@ -3,6 +3,7 @@
 # Self-contained cutdown dashboard.
 # Features:
 #   - Upload a CSV performance file        (file_csv_input1)
+#     and the kernel info file beside it  (file_kernel_info_input)
 #   - Choose graph display mode            (graph_mode_group)
 #   - Select counters to visualise         (counter_multi_choice)
 #
@@ -366,7 +367,8 @@ def select_eustall_kernel(frame, gid=None, kernel_name=None, trace_path=None, pi
                             and "metrics" in event.get("args", {})), None)
     if not kernel_name:
         raise ValueError(f"Cannot resolve kernel for GID {gid}; provide the matching trace JSON.")
-    kernel_name = re.sub(r"\[SIMD.*\]$", "", kernel_name.strip().strip('"'))
+    # The shapes: "[SIMD16 {..} {..}]", or "[{..} {..}]" without a SIMD width.
+    kernel_name = re.sub(r"\[(SIMD|\{).*\]$", "", kernel_name.strip().strip('"'))
     names = frame.iloc[:, 0].astype(str).str.strip().str.strip('"')
     selected = frame.loc[names == kernel_name].copy()
     if selected.empty:
@@ -723,7 +725,10 @@ def show_counter_series_stack(metric_name, counter_series_1, counter_series_2=No
 
 # ── Widgets ───────────────────────────────────────────────────────────────────
 
-file_csv_input1 = FileInput(accept=".csv", width=400)
+file_csv_input1 = FileInput(title="Metrics file", accept=".csv", width=400)
+# The kernel info file vtune-lite writes beside the metrics file (kernelinfo in place of
+# metrics in its name); it names the kernels. Optional: without it they are "unknown".
+file_kernel_info_input = FileInput(title="Kernel info file (optional)", accept=".csv", width=400)
 compare_kernel_input = TextInput(title="Compare With", max_width=400, sizing_mode="stretch_width")
 kernel_name = Div(text="", sizing_mode="stretch_width", styles={"overflow-wrap": "anywhere"})
 compare_kernel_name = Div(text="", sizing_mode="stretch_width", styles={"overflow-wrap": "anywhere"})
@@ -782,15 +787,16 @@ GRAPH_MODES = ["plotOverlaid", "plotAllSampleAsTabs", "plotAllSampleAsStack"]
 def read_metrics(path):
     """Read every device's metric table in *path* into one frame, aligned by column name.
 
-    The sections are parsed by analyzeperfmetrics, which reads all three layouts vtune-lite
-    writes: query, time-based and stall. The all-NaN rows it ends each instance with are
-    dropped; the dashboard tells instances apart by GlobalInstanceId.
+    The tables are parsed by analyzeperfmetrics, which reads all three layouts vtune-lite
+    writes: query, time-based and stall, the kernel names coming from the kernel info file
+    beside *path*. The all-NaN rows it ends each instance with are dropped; the dashboard
+    tells instances apart by GlobalInstanceId.
     """
-    frames = [apm.ReadMetricFrame(path, header, last, kind)
-              for _, header, last, kind in apm.ScanDeviceSections(path)]
+    frames = [apm.ReadMetricFrame(path, header, last, kind, device)
+              for device, header, last, kind in apm.ScanDeviceSections(path)]
     frames = [frame.dropna(how="all") for frame in frames if not frame.empty]
     if not frames:
-        raise ValueError("No metric data rows found in CSV")
+        raise ValueError(apm.PreSplitFormatError(path) or "No metric data rows found in CSV")
     return pd.concat(frames, ignore_index=True, sort=False)
 
 
@@ -825,21 +831,59 @@ def index_kernels(df):
     metric_plot_layout.children = []
 
 
+# The uploaded files, as the browser sends them (base64); either may come first. They
+# are decoded in load_uploads(), where a bad file is reported rather than raised.
+uploaded_metrics = None
+uploaded_kernel_info = None
+# Whether uploaded_kernel_info has been read with a metrics file. A metrics file uploaded
+# after that is another report, so it does not take the previous one's kernel names.
+kernel_info_used = False
+# Whether the metrics on screen were read with a kernel info file. A kernel info file
+# uploaded after that belongs to the next report, so it waits for that report's metrics
+# rather than relabelling the one on screen.
+metrics_have_kernel_info = False
+
+
 def upload_csv_input1(attr, old, new):
-    global df_input1, df_kernel, df_kernel2, csv1_col_map
+    global uploaded_metrics, uploaded_kernel_info
+    if kernel_info_used:
+        uploaded_kernel_info = None
+    uploaded_metrics = new
+    load_uploads()
+
+
+def upload_kernel_info_input(attr, old, new):
+    global uploaded_kernel_info, kernel_info_used
+    uploaded_kernel_info = new
+    kernel_info_used = False
+    if uploaded_metrics is not None and not metrics_have_kernel_info:
+        load_uploads()  # re-read the metrics with the kernel names
+    elif uploaded_metrics is not None:
+        status_div.text = "<b>Kernel info loaded.</b> It will be used with the next metrics file."
+
+
+def load_uploads():
+    global df_input1, df_kernel, df_kernel2, csv1_col_map, kernel_info_used, metrics_have_kernel_info
 
     try:
-        # The parsers read by line number from a path, so the upload goes to a file.
+        # The parsers read by line number from a path, so the uploads go to files, named
+        # so that apm.KernelInfoPath() pairs them.
         with tempfile.TemporaryDirectory() as tmpdir:
-            path = osp.join(tmpdir, "upload.csv")
+            path = osp.join(tmpdir, "upload.metrics.csv")
             with open(path, "wb") as upload:
-                upload.write(base64.b64decode(new))
+                upload.write(base64.b64decode(uploaded_metrics))
+            if uploaded_kernel_info is not None:
+                with open(osp.join(tmpdir, "upload.kernelinfo.csv"), "wb") as upload:
+                    upload.write(base64.b64decode(uploaded_kernel_info))
             df_input1 = read_metrics(path)
     except Exception as e:
         print("Error: Could not read file as CSV.", e)
-        status_div.text = "<b style='color:red'>Error: Could not read file as CSV.</b>"
+        status_div.text = ("<b style='color:red'>Error: Could not read file as CSV.</b> "
+                           + escape(str(e)))
         metric_plot_layout.children = []
         return
+    kernel_info_used = uploaded_kernel_info is not None
+    metrics_have_kernel_info = kernel_info_used
 
     csv1_col_map = build_counter_column_map(df_input1)
     df_col_map_dict[id(df_input1)] = csv1_col_map
@@ -854,6 +898,7 @@ def upload_csv_input1(attr, old, new):
     status_div.text = (
         f"<b>CSV loaded:</b> {df_input1.shape[0]} rows × {df_input1.shape[1]} columns. "
         f"<b>{len(counter_multi_choice.options)}</b> counters available."
+        + ("" if kernel_info_used else " Upload its kernel info file for the kernel names.")
     )
     print(f"CSV loaded: {df_input1.shape}")
 
@@ -1068,6 +1113,7 @@ def graph_mode_changed(attr, old, new):
 # ── Wire up callbacks ─────────────────────────────────────────────────────────
 
 file_csv_input1.on_change('value', upload_csv_input1)
+file_kernel_info_input.on_change('value', upload_kernel_info_input)
 compare_kernel_input.on_change('value', kernel_id_callback)
 counter_multi_choice.on_change("value", counter_selection_callback)
 graph_mode_group.on_change("active", graph_mode_changed)
@@ -1080,6 +1126,7 @@ controls = column(
     compare_kernel_input,
     compare_kernel_name,
     file_csv_input1,
+    file_kernel_info_input,
     status_div,
     sizing_mode="stretch_width",
 )
@@ -1139,6 +1186,7 @@ else:
 
     if startup_args.csv_path:
         file_csv_input1.visible = False
+        file_kernel_info_input.visible = False
         curdoc().title = "vtune-lite Counter Viewer"
 
     curdoc().add_root(layout)
