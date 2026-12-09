@@ -5,9 +5,6 @@
 Intel® VTune™ Lite (command `vtune-lite`) is a performance tool for Intel® oneAPI applications. It traces and profiles host/device activities, interactions, and hardware utilization for
 Intel® GPU applications.
 
-To have an AI agent profile an application with vtune-lite and explain the results, see the
-[agent skill](skills/README.md).
-
 <!-- OSS-STRIP-BEGIN -->
 Security properties, secure defaults and the settings that widen the tool's
 reach are described in [doc/secure_deployment.md](doc/secure_deployment.md);

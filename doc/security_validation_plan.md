@@ -25,8 +25,6 @@ requests and release checklists.
   output file permissions, the private data directory, session control,
   collector loading, metric collection enablement, the dashboard/metrics server
   bind address.
-* The agent skill under `skills/` (text only): the commands it tells an agent
-  to run and the result data it tells the agent to read.
 * Build-time controls: compiler hardening flags, dependency pinning, static
   analysis of the Python code.
 * Linux (Ubuntu 24.04 on the CI runners and lab machines) and Windows.
@@ -36,19 +34,15 @@ requests and release checklists.
 * The GPU driver, Level Zero / OpenCL runtimes, oneAPI compilers and the
   operating system: trusted platform components (see trust assumptions).
 * The correctness of the profiled application.
-* The AI agent client, its approval prompt and the model provider:
-  user-chosen third-party software (see trust assumptions).
 * Performance validation (covered by the functional test suite and the
   profiling-overhead measurements done per change).
 * Privacy: vtune-lite processes no personal data. The only person-related
   values it handles are the invoking user's identity (uid / user name, used to
   scope file ownership and the per-user control channel) and whatever the
   profiled application puts into kernel names, which are written to the user's
-  own trace files. vtune-lite itself sends no data off the host; an agent
-  following the agent skill may send result data to its model provider (see
-  `doc/secure_deployment.md`, "Agent skill"). Privacy validation of
-  vtune-lite itself is therefore limited to SV-07/SV-08 (output stays
-  owner-only) and SV-30 (no network listener beyond localhost).
+  own trace files. No data leaves the host. Privacy validation is therefore
+  limited to SV-07/SV-08 (output stays owner-only) and SV-30 (no network
+  listener beyond localhost).
 
 ## 2. Trust assumptions
 
@@ -58,7 +52,6 @@ requests and release checklists.
 | The GPU driver and runtimes, the compilers, the OS kernel and libc | Other local users: anything they can pre-create or alter in shared locations (`/dev/shm`, `%TEMP%`, `/tmp`), including name squatting |
 | The installed vtune-lite binaries and their installation directory | Input files the user points the tool at (metric configuration, filter files, traces given to the scripts): parsed defensively, never trusted for structure |
 | Files the tool itself wrote into its private, owner-only data directory (parsed robustly, not strictly) | Network peers of the dashboard/metrics server (bound to localhost; still treated as untrusted input) |
-| The AI agent client, acting as the user, and its approval prompt for the commands the agent runs | Result text an agent reads (kernel names, paths, host name): a model may follow instructions embedded in it |
 
 A consequence recorded in `doc/secure_deployment.md`: the launcher and the
 profiled application must run as the same user. A target that changes identity
@@ -128,7 +121,7 @@ review. Locally: `python3 .github/scripts/check_security_validation_plan.py`.
 | **O6** Failures are visible, never silent, and never kill the user's application | Injection failure exiting 0; collector `exit()` inside the target; orphaned suspended target; collector self-deadlock; unreleased collector memory | `[ERROR]` + non-zero exit at the launcher; collector degrades to "no control channel"; suspended target terminated on failure; thread-local initialization before collector locks; descriptor and payload ownership | SV-21..SV-24, SV-32, SV-34, SV-36 |
 | **O7** Binaries carry standard exploit mitigations | Missing stack protector / CET / RELRO / NX / PIE / DEP / ASLR / CFG | `cmake/Hardening.cmake` applied to all targets and sub-builds | SV-25, SV-26 |
 | **O8** Third-party, script and native code meets baseline | Known-bad Python patterns; unpinned dependencies; C++ defects reachable from traced API calls | Bandit gate; pinned third-party commits (`cmake/ThirdPartyVersions.cmake`); nightly Coverity with per-release disposition | SV-27, SV-28, SV-35 |
-| **O9** Secure by default | Metrics / dashboard / wide permissions on without opt-in | Defaults table in `doc/secure_deployment.md` | SV-29, SV-30, SV-37 |
+| **O9** Secure by default | Metrics / dashboard / wide permissions on without opt-in | Defaults table in `doc/secure_deployment.md` | SV-29, SV-30 |
 
 ## 6. Test case list
 
@@ -174,7 +167,6 @@ run per release (fuzz campaigns, `test/security` scripts); **M** manual.
 | SV-34 | P2 | A | Collector descriptor/buffer/payload ownership, command-list handle reuse and late destroy callbacks, plus cross-thread regular-list reset/destroy | Sanitizer-backed replay checks normal/finalized teardown and stubbed native-resource retirement: old-context allocations are reclaimed, pending storage stays alive, failed/old destroy callbacks preserve live replacement state, and reset retains reusable timestamp slices. GPU metric-query cases retain metric rows after cross-thread cleanup while the submitter remains alive without draining its own queries | `fuzz_collector_lifetime`, `ze_gemm_metric_thread_reset`, `ze_gemm_metric_thread_destroy` |
 | SV-35 | P1 | R | Coverity static analysis of the C++ sources (security, concurrency and constraint checkers), managed internally | Every outstanding CID is dispositioned in Coverity Connect before a release: fixed, or classified False Positive / Intentional with a comment; no undispositioned High or Critical defect | managed internally; disposition review per release |
 | SV-36 | P1 | A | `--stop` of a named session while the target still has GPU work in flight, 20 rounds: the collector flushes from its watcher thread outside any tracing callback while holding its submission lock | Every round: target exits 0, no `terminate called` / `Resource deadlock avoided` in its output, non-empty device timing report; a round where the target finishes before `--stop` is reported Skipped, never failed | `ze_gemm_session_stop` |
-| SV-37 | P2 | M | Agent skill text under `skills/`: the commands it tells an agent to run | No command needs root or administrator rights or changes a system setting (such as the `paranoid` sysctl); counter access and elevated runs are left to the user, as `doc/secure_deployment.md` ("Agent skill") says | Review per change to `skills/` |
 
 ## 7. Configuration verification
 

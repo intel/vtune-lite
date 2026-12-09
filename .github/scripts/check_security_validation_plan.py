@@ -38,7 +38,6 @@ SECURITY_RELEVANT = [
     "src/**",
     "scripts/*.py",
     "scripts/**/*.py",
-    "skills/**",
     "test/security/*",
     "test/security_runtime_test.py",
     "test/test_dashboard_bridge.py",
