@@ -320,8 +320,7 @@ The options can be one or more of the following:
 --metric-config <filename>                    Configuration file with metrics to collect
 --gen-metric-config <filename>                Generate a metric configuration file template with all supported predefined and programmable metrics
 --stall-sampling                              Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs
---skip-def-analysis                           Skip dependency analysis behind the stall report's Dependency column, which can take long
-                                              for large kernels. Needs --stall-sampling
+--skip-def-analysis                           Skip the dependency analysis behind the stall report's Dependency column and the .asm files' defs, which can take long for large kernels. Needs --stall-sampling or --capture-assembly
 --capture-assembly                            Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
@@ -798,7 +797,7 @@ Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], ControlS
 | Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known |
 | the rest | One column per stall type, counting the sampled events of that type at this instruction. `Active[Events]` counts executing rather than stalling |
 
-The Dependency column comes from a whole-kernel dependency analysis, done after the application exits, whose time grows faster than the kernel's size: seconds for a few thousand instructions, minutes past ten thousand. vtune-lite names each kernel as it disassembles it, so a long post-processing step shows which kernel it is on. With **--skip-def-analysis** the analysis is skipped: the rows keep their Source and Instruction, and Dependency is `NA`.
+The Dependency column comes from a whole-kernel dependency analysis, done after the application exits, whose time grows faster than the kernel's size: seconds for a few thousand instructions, minutes past ten thousand. vtune-lite names each kernel as it disassembles it, so a long post-processing step shows which kernel it is on. With **--skip-def-analysis** the analysis is skipped: the rows keep their Source and Instruction, and Dependency is `NA` for every row, so it no longer tells a skipped analysis from an instruction with no known producer. The `.asm` files then say so in their defs section: `// Not computed: disabled with --skip-def-analysis`. The option works the same with **--capture-assembly**.
 
 The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its kernel info row). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
 
@@ -814,7 +813,7 @@ With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-asse
 $ vtune-lite -q --capture-assembly ./testapp
 ```
 
-A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
+A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and, unless **--skip-def-analysis** is given, the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
 
 #### Sample Metrics of MPI Ranks
 

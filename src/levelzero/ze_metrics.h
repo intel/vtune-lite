@@ -1062,17 +1062,9 @@ class ZeMetricProfiler {
     // keep their Source and Instruction, with an NA Dependency.
     const bool with_defs = utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") != "1";
 
-    // Post-processing can take long on a large kernel; name the one in progress so
-    // the run does not look hung.
-    std::cerr << "[INFO] Disassembling kernel " << utils::Demangle(std::get<0>(props).c_str())
-              << " of process " << entry.first.second
-              << (with_defs ? " with dependency info (skip it with "
-                              "--skip-def-analysis)"
-                            : " without dependency info")
-              << std::endl;
-
-    // Source locations, listing and defs (kernel_asm_writer.h); a kernel IGA refuses keeps
-    // its source locations, and its rows report source and counts only.
+    // Source locations, listing and defs (kernel_asm_writer.h), naming the kernel as it
+    // goes; a kernel IGA refuses keeps its source locations, and its rows report source
+    // and counts only.
     DisassembleKernel(binary, entry.first.second, props, with_defs);
 
     // The shared functions it calls: its relocations into the void program, then the

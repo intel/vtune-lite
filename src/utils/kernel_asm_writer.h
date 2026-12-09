@@ -152,6 +152,14 @@ inline bool FindKernelBinary(const std::vector<uint8_t>& binary, KernelProps& pr
 // large kernels, is skipped: the listing has no defs and the Dependency column is NA.
 inline void DisassembleKernel(const std::vector<uint8_t>& binary, uint32_t pid,
                               KernelProps& props, bool with_defs = true) {
+  // Post-processing can take long on a large kernel; name the one in progress so the run
+  // does not look hung.
+  const std::string kname = utils::Demangle(std::get<0>(props).c_str());
+  std::cerr << "[INFO] Disassembling kernel " << kname << " of process " << pid
+            << (with_defs ? " with dependency info (skip it with --skip-def-analysis)"
+                          : " without dependency info")
+            << std::endl;
+
   // Source locations from the module's line information; none without -g.
   if (!ResolveAllKernelInstructions(binary.data(), binary.size(), std::get<0>(props),
                                     std::get<4>(props))) {
@@ -168,8 +176,7 @@ inline void DisassembleKernel(const std::vector<uint8_t>& binary, uint32_t pid,
   } else {
     std::get<3>(props).clear();
     std::get<7>(props) = true;
-    std::cerr << "[ERROR] Unable to disassemble kernel "
-              << utils::Demangle(std::get<0>(props).c_str()) << " of process " << pid
+    std::cerr << "[ERROR] Unable to disassemble kernel " << kname << " of process " << pid
               << std::endl;
   }
 }
@@ -329,9 +336,10 @@ inline void WriteOutKernelBinary(const LoggerFactory* logger_factory,
 }
 
 // --capture-assembly: writes an .asm file for every kernel in the .kprops files of all
-// devices and processes. Call after the traced processes are done writing.
-inline void DumpKernelAssembly(const LoggerFactory* logger_factory,
-                                       const std::string& data_dir) {
+// devices and processes. Call after the traced processes are done writing. Without
+// with_defs (--skip-def-analysis) the .asm files have no defs; see DisassembleKernel().
+inline void DumpKernelAssembly(const LoggerFactory* logger_factory, const std::string& data_dir,
+                               bool with_defs) {
   // Fetched on the first .asm file, since fetching it creates the directory.
   std::string disasm_dir;
   size_t num_files = 0;
@@ -389,7 +397,7 @@ inline void DumpKernelAssembly(const LoggerFactory* logger_factory,
           continue;
         }
 
-        DisassembleKernel(binary, pid, props);
+        DisassembleKernel(binary, pid, props, with_defs);
 
         if (disasm_dir.empty()) {
           disasm_dir = logger_factory->GetDisasmDirPath();
