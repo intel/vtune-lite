@@ -1213,8 +1213,33 @@ struct ZeCommandList {
   void ClearCommands() {
     for (auto command : commands_) delete command;
     commands_.clear();
+    ForgetMutableCommands();
     for (auto query : metric_queries_) delete query;
     metric_queries_.clear();
+  }
+
+  // Appends a command to the shadow list. If the application asked for a mutable command
+  // id right before this append (zeCommandListGetNextCommandIdExp), the id is bound to
+  // this command so later updates of that id can mutate it. Caller holds command_lists_mutex_
+  // exclusively.
+  void RecordCommand(ZeCommand *command) {
+    commands_.push_back(command);
+    if (has_next_command_id_) {
+      mutable_commands_[next_command_id_] = command;
+      has_next_command_id_ = false;
+    }
+  }
+
+  // Mutable command ids are only valid for the commands recorded since the last reset.
+  void ForgetMutableCommands() {
+    mutable_commands_.clear();
+    has_next_command_id_ = false;
+  }
+
+  void ForgetMutableCommand(const ZeCommand *command) {
+    for (auto it = mutable_commands_.begin(); it != mutable_commands_.end();) {
+      it = (it->second == command) ? mutable_commands_.erase(it) : std::next(it);
+    }
   }
 
   ze_command_list_handle_t cmdlist_;
@@ -1231,6 +1256,11 @@ struct ZeCommandList {
   bool implicit_scaling_;
   bool in_order_;
   std::vector<ZeCommand *> commands_;  // if non-immediate command list
+  // Mutable command list support: command id given to the application -> its shadow command
+  // in commands_ (owned by commands_, never deleted through this map).
+  std::map<uint64_t, ZeCommand *> mutable_commands_;
+  uint64_t next_command_id_ = 0;  // id returned for the command to be appended next
+  bool has_next_command_id_ = false;
   std::vector<ZeCommandMetricQuery *> metric_queries_;  // if non-immediate command list
   std::vector<ze_kernel_timestamp_result_t *> timestamps_on_event_reset_; // timestamps queried on event reset
   ze_kernel_timestamp_result_t *timestamps_on_commands_completion_; // timestamps queried on commands completion
@@ -3795,6 +3825,7 @@ class ZeCollector {
           ProcessAllCommandsSubmitted(nullptr);  // make sure commands submitted already are processed
         }
         ReleaseRecordedCommands(it->second->commands_, it->second->metric_queries_);
+        it->second->ForgetMutableCommands();
         // The released events are recreated unsignaled; nothing is left to reset.
         it->second->executed_while_paused_.store(false, std::memory_order_relaxed);
         it->second->event_to_timestamp_seq_.clear();
@@ -4098,6 +4129,7 @@ class ZeCollector {
             ZeCommand *command = *cmd_it;
             if (command->event_ == *(params->phEvent)) {
               std::cerr << "[INFO] Remove command from command list on event destroy" << std::endl;
+              it->second->ForgetMutableCommand(command);
               cmd_it = it->second->commands_.erase(cmd_it);
               continue;
             }
@@ -4493,7 +4525,7 @@ class ZeCollector {
 
         desc->timestamp_event_ = it->second->timestamp_event_to_signal_;
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4634,7 +4666,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4770,7 +4802,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4910,7 +4942,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -5036,7 +5068,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -5618,6 +5650,7 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
+      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5661,6 +5694,7 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
+      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5697,6 +5731,7 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
+      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5730,6 +5765,7 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
+      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5763,6 +5799,7 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
+      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -7014,6 +7051,197 @@ typedef struct _zex_kernel_register_file_size_exp_t {
         UpdateKernelGroupSize(*(params->phKernel),
                               ZeKernelGroupSize{*(params->pgroupSizeX), *(params->pgroupSizeY), *(params->pgroupSizeZ)});
       }
+    }
+  }
+
+  // ---- Mutable command lists (ze_mutable_command_list_exp) ----
+  // The shadow command list (ZeCommandList::commands_) is what gets cloned on every
+  // zeCommandQueueExecuteCommandLists, so a mutation of the application's command list must
+  // be applied to the shadow command it was bound to, or the profile keeps describing the
+  // command as it was first appended.
+
+  // Remembers the id the application got for the command it appends next.
+  void SetNextMutableCommandId(ze_command_list_handle_t command_list, uint64_t command_id) {
+    command_lists_mutex_.lock();
+    auto it = command_lists_.find(command_list);
+    if (it != command_lists_.end() && !it->second->immediate_) {
+      it->second->next_command_id_ = command_id;
+      it->second->has_next_command_id_ = true;
+    }
+    command_lists_mutex_.unlock();
+  }
+
+  // An append that is skipped or fails records no shadow command, so the id requested for it
+  // must not be left pending: it would bind to the next command recorded on the list.
+  void DropPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    command_lists_mutex_.lock();
+    auto it = command_lists_.find(command_list);
+    if (it != command_lists_.end()) {
+      it->second->has_next_command_id_ = false;
+    }
+    command_lists_mutex_.unlock();
+  }
+
+  // Applies fn to the shadow command of command_id; false if there is none (the command was
+  // not instrumented, or the list was reset).
+  template <typename F>
+  bool MutateShadowCommand(ze_command_list_handle_t command_list, uint64_t command_id, F fn) {
+    bool found = false;
+    command_lists_mutex_.lock();
+    auto it = command_lists_.find(command_list);
+    if (it != command_lists_.end()) {
+      auto cit = it->second->mutable_commands_.find(command_id);
+      if (cit != it->second->mutable_commands_.end()) {
+        fn(*it->second, *cit->second);
+        found = true;
+      }
+    }
+    command_lists_mutex_.unlock();
+    return found;
+  }
+
+  static void OnExitCommandListGetNextCommandIdExp(
+      ze_command_list_get_next_command_id_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
+      reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
+          *(params->phCommandList), **(params->ppCommandId));
+    }
+  }
+
+  static void OnExitCommandListGetNextCommandIdWithKernelsExp(
+      ze_command_list_get_next_command_id_with_kernels_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
+      reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
+          *(params->phCommandList), **(params->ppCommandId));
+    }
+  }
+
+  // Group count and group size updates arrive as a pNext chain of descriptors.
+  static void OnExitCommandListUpdateMutableCommandsExp(
+      ze_command_list_update_mutable_commands_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result != ZE_RESULT_SUCCESS || *(params->pdesc) == nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_command_list_handle_t command_list = *(params->phCommandList);
+    const void* node = (*(params->pdesc))->pNext;
+    while (node != nullptr) {
+      auto base = reinterpret_cast<const ze_base_desc_t*>(node);
+      if (base->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC) {
+        auto d = reinterpret_cast<const ze_mutable_group_count_exp_desc_t*>(node);
+        if (d->pGroupCount != nullptr) {
+          ze_group_count_t group_count = *(d->pGroupCount);
+          collector->MutateShadowCommand(command_list, d->commandId,
+            [&](ZeCommandList&, ZeCommand& command) { command.group_count_ = group_count; });
+        }
+      }
+      else if (base->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC) {
+        auto d = reinterpret_cast<const ze_mutable_group_size_exp_desc_t*>(node);
+        ZeKernelGroupSize group_size{d->groupSizeX, d->groupSizeY, d->groupSizeZ};
+        collector->MutateShadowCommand(command_list, d->commandId,
+          [&](ZeCommandList&, ZeCommand& command) { command.group_size_ = group_size; });
+      }
+      // kernel arguments and global offset do not change anything the tool reports
+      node = base->pNext;
+    }
+  }
+
+  // The command now runs another kernel: rebind the shadow command to its identity and group size.
+  static void OnExitCommandListUpdateMutableCommandKernelsExp(
+      ze_command_list_update_mutable_command_kernels_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result != ZE_RESULT_SUCCESS || *(params->ppCommandId) == nullptr || *(params->pphKernels) == nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    for (uint32_t i = 0; i < *(params->pnumKernels); i++) {
+      ze_kernel_handle_t kernel = (*(params->pphKernels))[i];
+      uint64_t kernel_id = 0;
+      ZeKernelGroupSize group_size{};
+      bool found = false;
+
+      kernel_command_properties_mutex_.lock_shared();
+      auto kit = active_kernel_properties_->find(kernel);
+      if (kit != active_kernel_properties_->end()) {
+        kernel_id = kit->second.id_;
+        group_size = kit->second.group_size_;
+        found = true;
+      }
+      kernel_command_properties_mutex_.unlock_shared();
+
+      if (!found) {
+        std::cerr << "[ERROR] Kernel (" << kernel << ") is not found." << std::endl;
+        continue;
+      }
+      collector->MutateShadowCommand(*(params->phCommandList), (*(params->ppCommandId))[i],
+        [&](ZeCommandList&, ZeCommand& command) {
+          command.kernel_command_id_ = kernel_id;
+          command.group_size_ = group_size;
+        });
+    }
+  }
+
+  // The tool owns the signal event of every instrumented command (it reads the timestamps from
+  // it), so an update that would remove the event (nullptr) gets a tool event instead.
+  static void OnEnterCommandListUpdateMutableCommandSignalEventExp(
+      ze_command_list_update_mutable_command_signal_event_exp_params_t* params,
+      void* global_data, void** instance_data) {
+    *instance_data = nullptr;
+    if (*(params->phSignalEvent) != nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_context_handle_t context = nullptr;
+    bool shadowed = false;
+    collector->command_lists_mutex_.lock_shared();
+    auto it = collector->command_lists_.find(*(params->phCommandList));
+    if (it != collector->command_lists_.end()) {
+      context = it->second->context_;
+      shadowed = it->second->mutable_commands_.count(*(params->pcommandId)) != 0;
+    }
+    collector->command_lists_mutex_.unlock_shared();
+    if (shadowed && context != nullptr) {
+      *(params->phSignalEvent) = collector->event_cache_.GetEvent(context);
+      *instance_data = *(params->phSignalEvent);  // the exit callback gives it back on failure
+    }
+  }
+
+  static void OnExitCommandListUpdateMutableCommandSignalEventExp(
+      ze_command_list_update_mutable_command_signal_event_exp_params_t* params, ze_result_t result,
+      void* global_data, void** instance_data) {
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_event_handle_t tool_event = reinterpret_cast<ze_event_handle_t>(*instance_data);
+    *instance_data = nullptr;
+    if (result != ZE_RESULT_SUCCESS) {
+      collector->event_cache_.ReleaseEvent(tool_event);
+      return;
+    }
+    ze_event_handle_t new_event = *(params->phSignalEvent);
+    ze_event_handle_t old_event = nullptr;
+    bool found = collector->MutateShadowCommand(*(params->phCommandList), *(params->pcommandId),
+      [&](ZeCommandList& cl, ZeCommand& command) {
+        old_event = command.event_;
+        command.event_ = new_event;
+        // timestamps queried on event reset are keyed by the signal event
+        auto eit = cl.event_to_timestamp_seq_.find(old_event);
+        if (eit != cl.event_to_timestamp_seq_.end()) {
+          int seq = eit->second;
+          cl.event_to_timestamp_seq_.erase(eit);
+          cl.event_to_timestamp_seq_[new_event] = seq;
+        }
+      });
+    if (found) {
+      // Earlier submissions of this command still read timestamps from the old event; the
+      // application has synchronized (required by the extension), so finish processing them
+      // before a tool event is recycled.
+      collector->ProcessAllCommandsSubmitted(nullptr);
+      collector->event_cache_.ReleaseEvent(old_event);  // no-op for events of the application
+    }
+    else {
+      collector->event_cache_.ReleaseEvent(tool_event);
     }
   }
 

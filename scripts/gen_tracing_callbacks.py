@@ -1151,6 +1151,14 @@ def main():
       "zeCommandListImmediateAppendCommandListsExp",
       "zeDriverGetExtensionFunctionAddress"]
 
+  # Mutable command list: mutations must reach the shadow command list.
+  kfunc_list += [
+      "zeCommandListGetNextCommandIdExp",
+      "zeCommandListGetNextCommandIdWithKernelsExp",
+      "zeCommandListUpdateMutableCommandsExp",
+      "zeCommandListUpdateMutableCommandKernelsExp",
+      "zeCommandListUpdateMutableCommandSignalEventExp"]
+
   # Stable graph APIs. The Exp ones are traced by wrapping the pointers returned
   # from zeDriverGetExtensionFunctionAddress; these are core, so they need callbacks.
   kfunc_list += [

@@ -439,6 +439,15 @@ requires = L0 PERFETTO
 command  = VTUNE_LITE_CounterBasedEvents=0 run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --sync-each --rounds 3
 scenario = --chrome-kernel-logging --output-format json
 
+# Mutable command list: the shadow command list must follow the mutations (group count,
+# kernel switch) applied between executions. The sample exits 77 (Skipped) where the
+# driver lacks the extension.
+[ze_mutable_cmdlist]
+platform = Linux
+requires = L0
+command  = run_test.py ze_mutable_cmdlist
+scenario = --chrome-kernel-logging --output-format json
+
 [ze_counterbased_events]
 platform = Linux
 command  = run_test.py -e cpp_test/ze_counterbased_events/check_outfiles.py ze_counterbased_events

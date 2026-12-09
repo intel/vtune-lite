@@ -1,0 +1,172 @@
+//==============================================================
+// Copyright (C) 2026 Intel Corporation
+//
+// SPDX-License-Identifier: MIT
+// =============================================================
+
+// Mutable command list: the tool keeps a shadow of every non-immediate command list, and
+// every mutation must reach it. One kernel is appended with a command id and executed
+// three times:
+//   1. add_one,      DATA_SIZE / 2 groups
+//   2. add_one,      DATA_SIZE groups     (group count updated)
+//   3. multiply_two, DATA_SIZE groups     (kernel switched)
+// The tool's report must show the updated group count and the new kernel name for runs 2
+// and 3. Exit status 77 means the driver does not support the extension.
+
+#include <level_zero/ze_api.h>
+
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "utils/ze_utils.h"
+
+constexpr int DATA_SIZE = 64;  // number of int elements
+
+#define ZE_CHECK(call)                                                               \
+  do {                                                                               \
+    ze_result_t _res = (call);                                                       \
+    if (_res != ZE_RESULT_SUCCESS) {                                                 \
+      std::cerr << "ERROR: " << #call << " failed with error 0x" << std::hex << _res \
+                << std::dec << std::endl;                                            \
+      return 1;                                                                      \
+    }                                                                                \
+  } while (0)
+
+static bool HasMutableCommandList(ze_driver_handle_t driver) {
+  uint32_t count = 0;
+  if (zeDriverGetExtensionProperties(driver, &count, nullptr) != ZE_RESULT_SUCCESS) {
+    return false;
+  }
+  std::vector<ze_driver_extension_properties_t> extensions(count);
+  if (zeDriverGetExtensionProperties(driver, &count, extensions.data()) != ZE_RESULT_SUCCESS) {
+    return false;
+  }
+  for (const auto& extension : extensions) {
+    if (strcmp(extension.name, ZE_MUTABLE_COMMAND_LIST_EXP_NAME) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int main() {
+  if (zeInit(ZE_INIT_FLAG_GPU_ONLY) != ZE_RESULT_SUCCESS) {
+    std::cerr << "ERROR: Failed to initialize Level Zero" << std::endl;
+    return 1;
+  }
+  ze_device_handle_t device = utils::ze::GetGpuDevice();
+  ze_driver_handle_t driver = utils::ze::GetGpuDriver();
+  if (device == nullptr || driver == nullptr) {
+    std::cerr << "ERROR: Unable to find GPU device" << std::endl;
+    return 1;
+  }
+  if (!HasMutableCommandList(driver)) {
+    std::cout << "Mutable command list extension not available on this driver" << std::endl;
+    return 77;
+  }
+
+  std::string kernel_path = utils::GetExecutablePath();
+  if (!kernel_path.empty() && kernel_path.back() != '/') {
+    kernel_path += '/';
+  }
+  kernel_path += "graph_kernels.spv";
+  std::vector<uint8_t> binary = utils::LoadBinaryFile(kernel_path);
+  if (binary.empty()) {
+    std::cerr << "ERROR: Unable to load kernel module: " << kernel_path << std::endl;
+    return 1;
+  }
+
+  ze_context_handle_t context = utils::ze::GetContext(driver);
+  if (context == nullptr) {
+    std::cerr << "ERROR: Failed to get Level Zero context" << std::endl;
+    return 1;
+  }
+
+  ze_module_desc_t module_desc = {ZE_STRUCTURE_TYPE_MODULE_DESC, nullptr, ZE_MODULE_FORMAT_IL_SPIRV,
+                                  static_cast<uint32_t>(binary.size()), binary.data(), nullptr,
+                                  nullptr};
+  ze_module_handle_t module = nullptr;
+  ZE_CHECK(zeModuleCreate(context, device, &module_desc, &module, nullptr));
+
+  ze_kernel_handle_t add_one = nullptr;
+  ze_kernel_handle_t multiply_two = nullptr;
+  ze_kernel_desc_t add_desc = {ZE_STRUCTURE_TYPE_KERNEL_DESC, nullptr, 0, "add_one"};
+  ze_kernel_desc_t mul_desc = {ZE_STRUCTURE_TYPE_KERNEL_DESC, nullptr, 0, "multiply_two"};
+  ZE_CHECK(zeKernelCreate(module, &add_desc, &add_one));
+  ZE_CHECK(zeKernelCreate(module, &mul_desc, &multiply_two));
+
+  void* buf = nullptr;
+  ze_device_mem_alloc_desc_t dev_desc = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+  ze_host_mem_alloc_desc_t host_desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+  ZE_CHECK(zeMemAllocShared(context, &dev_desc, &host_desc, DATA_SIZE * sizeof(int), 64, device,
+                            &buf));
+  int count = DATA_SIZE;
+  for (ze_kernel_handle_t kernel : {add_one, multiply_two}) {
+    ZE_CHECK(zeKernelSetArgumentValue(kernel, 0, sizeof(void*), &buf));
+    ZE_CHECK(zeKernelSetArgumentValue(kernel, 1, sizeof(int), &count));
+    ZE_CHECK(zeKernelSetGroupSize(kernel, 1, 1, 1));
+  }
+
+  // A mutable command list is a regular command list whose desc chains a mutable list desc
+  ze_mutable_command_list_exp_desc_t mutable_desc = {
+      ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_DESC, nullptr, 0};
+  ze_command_list_desc_t list_desc = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, &mutable_desc, 0, 0};
+  ze_command_list_handle_t list = nullptr;
+  ZE_CHECK(zeCommandListCreate(context, device, &list_desc, &list));
+
+  ze_command_queue_desc_t queue_desc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 0,
+                                        ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
+                                        ZE_COMMAND_QUEUE_PRIORITY_NORMAL};
+  ze_command_queue_handle_t queue = nullptr;
+  ZE_CHECK(zeCommandQueueCreate(context, device, &queue_desc, &queue));
+
+  // The command id is requested right before the command is appended
+  ze_mutable_command_id_exp_desc_t id_desc = {
+      ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC, nullptr,
+      ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_INSTRUCTION};
+  ze_kernel_handle_t kernels[2] = {add_one, multiply_two};
+  uint64_t command_id = 0;
+  ZE_CHECK(zeCommandListGetNextCommandIdWithKernelsExp(list, &id_desc, 2, kernels, &command_id));
+
+  ze_group_count_t groups = {DATA_SIZE / 2, 1, 1};
+  ZE_CHECK(zeCommandListAppendLaunchKernel(list, add_one, &groups, nullptr, 0, nullptr));
+  ZE_CHECK(zeCommandListClose(list));
+
+  auto execute = [&](const char* what) {
+    ze_result_t result = zeCommandQueueExecuteCommandLists(queue, 1, &list, nullptr);
+    if (result == ZE_RESULT_SUCCESS) {
+      result = zeCommandQueueSynchronize(queue, UINT64_MAX);
+    }
+    std::cout << what << (result == ZE_RESULT_SUCCESS ? " done" : " FAILED") << std::endl;
+    return result == ZE_RESULT_SUCCESS;
+  };
+
+  std::cout << "Target device: " << utils::ze::GetDeviceName(device) << std::endl;
+  if (!execute("1. add_one, group count 32")) return 1;
+
+  // Updates need the list to have finished executing, and close it afterwards
+  ze_group_count_t new_groups = {DATA_SIZE, 1, 1};
+  ze_mutable_group_count_exp_desc_t count_desc = {ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC,
+                                                  nullptr, command_id, &new_groups};
+  ze_mutable_commands_exp_desc_t update = {ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC,
+                                           &count_desc, 0};
+  ZE_CHECK(zeCommandListUpdateMutableCommandsExp(list, &update));
+  ZE_CHECK(zeCommandListClose(list));
+  if (!execute("2. add_one, group count 64")) return 1;
+
+  ZE_CHECK(zeCommandListUpdateMutableCommandKernelsExp(list, 1, &command_id, &multiply_two));
+  ZE_CHECK(zeCommandListClose(list));
+  if (!execute("3. multiply_two, group count 64")) return 1;
+
+  zeCommandQueueDestroy(queue);
+  zeCommandListDestroy(list);
+  zeMemFree(context, buf);
+  zeKernelDestroy(multiply_two);
+  zeKernelDestroy(add_one);
+  zeModuleDestroy(module);
+  zeContextDestroy(context);
+  return 0;
+}
