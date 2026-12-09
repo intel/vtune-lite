@@ -12,9 +12,10 @@ coverage) are meant to be added as functions in CHECKS below, without restructur
 anything else.
 
 Only the metrics file is read. Of the .asm and .bin files only their directory and
-that each .asm has its .bin are checked - see CHECKS for why. The one exception is
+that each .asm has its .bin are checked - see CHECKS for why. The exceptions are
 scenario 5's shared-function-calls and shared-function-lines, which read only the
-"Calls shared functions" and "Shared function" sections.
+"Calls shared functions" and "Shared function" sections, and skip-def-analysis, which
+reads only the first line of the "Assembly" and "Defs" sections of every .asm.
 
 Scenario 5 adds checks for functions that are not inlined and so live in the
 module's Intel_Symbol_Table_Void_Program instead of in a kernel:
@@ -158,12 +159,21 @@ NO_SOURCE = "NA"
 # What a row with no tracked producers carries in the Dependency column.
 NO_DEPENDENCIES = "NA"
 
-# A .asm file's Defs section (WriteOutKernelAssembly): this heading, then either the
-# defs, DEFS_SKIPPED when --skip-def-analysis was given, or DEFS_NONE when the kernel
-# was not disassembled.
+# A .asm file's Assembly and Defs sections (WriteOutKernelAssembly): each heading, then
+# the listing or the defs. A kernel IGA did not disassemble has SECTION_NONE in both; with
+# --skip-def-analysis a disassembled kernel's Defs section is DEFS_SKIPPED.
+ASSEMBLY_HEADING = "// Assembly"
 DEFS_HEADING = "// Defs, by offset in the kernel:"
 DEFS_SKIPPED = "// Not computed: disabled with --skip-def-analysis"
-DEFS_NONE = "// None"
+SECTION_NONE = "// None"
+
+# What the Instruction column holds for a row whose kernel was not disassembled.
+UNKNOWN_INSTRUCTION = "unknown"
+
+# Exit status that test_vtune_lite.py reports as Skipped (as run_test.py), and the value a
+# check returns in place of True or False when this machine cannot run it.
+SKIPPED_RETURN_CODE = 77
+SKIP = None
 
 # Gen/Xe instructions are 16 bytes, or 8 when compacted, so every instruction
 # address in a kernel is a multiple of 8.
@@ -949,44 +959,64 @@ def check_asm_binaries(path):
     return True, f"{len(asm_files)} .asm file(s), each with its ELF .bin"
 
 
-def read_defs_note(asm_path):
-    """The first line of a .asm file's Defs section, or None if it has none."""
+def read_asm_notes(asm_path):
+    """The first line of a .asm file's Assembly and Defs sections, each None if absent."""
     with open(asm_path, encoding="utf-8", errors="replace") as handle:
         lines = handle.read().splitlines()
+    notes = {ASSEMBLY_HEADING: None, DEFS_HEADING: None}
     for index, line in enumerate(lines):
-        if line.startswith(DEFS_HEADING):
-            return lines[index + 1].strip() if index + 1 < len(lines) else ""
-    return None
+        if line.strip() in notes and notes[line.strip()] is None:
+            notes[line.strip()] = lines[index + 1].strip() if index + 1 < len(lines) else ""
+    return notes[ASSEMBLY_HEADING], notes[DEFS_HEADING]
 
 
 def check_skip_def_analysis(path):
-    """--skip-def-analysis: no dependencies reported, and the .asm files say why.
+    """--skip-def-analysis skips the defs of the disassembled kernels, and only with it.
 
-    With the flag, every Dependency cell is NA, and each .asm file's Defs section reads
-    DEFS_SKIPPED, or DEFS_NONE for a kernel IGA did not disassemble. Without it, no .asm
-    file reads DEFS_SKIPPED, whatever was sampled. Reads only that one line of the .asm.
+    With the flag: every Dependency cell is NA; every .asm of a disassembled kernel (its
+    Assembly section is not SECTION_NONE) reads DEFS_SKIPPED in its Defs section; and the
+    run must show that kernels were disassembled at all - at least one such .asm and at
+    least one row with a known Instruction. Without that evidence (no libiga64, or IGA
+    refused every kernel) the check cannot tell a skipped analysis from no disassembly, so
+    it reports SKIP rather than pass. Without the flag, no .asm reads DEFS_SKIPPED.
 
-    Returns (passed, message).
+    Reads only the first line of the Assembly and Defs sections of each .asm.
+
+    Returns (passed, message), passed being SKIP when this machine cannot run the check.
     """
     skipped = bool(_CMD) and "--skip-def-analysis" in _CMD
-    if skipped:
-        for block in kernel_blocks(path):
-            for fields in block.rows:
-                if fields[DEPENDS_ON_COLUMN] != NO_DEPENDENCIES:
-                    return False, (f"{block_label(block)} offset {fields[OFFSET_COLUMN]} has "
-                                   f"Dependency '{fields[DEPENDS_ON_COLUMN]}' although the "
-                                   f"analysis was skipped")
+    known_rows = 0
+    for block in kernel_blocks(path):
+        for fields in block.rows:
+            if fields[INSTRUCTION_COLUMN] != UNKNOWN_INSTRUCTION:
+                known_rows += 1
+            if skipped and fields[DEPENDS_ON_COLUMN] != NO_DEPENDENCIES:
+                return False, (f"{block_label(block)} offset {fields[OFFSET_COLUMN]} has "
+                               f"Dependency '{fields[DEPENDS_ON_COLUMN]}' although the "
+                               f"analysis was skipped")
 
     directory, _ = find_asm_dir(path)
     asm_files = sorted(glob.glob(os.path.join(directory, "*.asm"))) if directory else []
+    disassembled = 0
     for asm in asm_files:
-        note = read_defs_note(asm)
-        if skipped and note not in (DEFS_SKIPPED, DEFS_NONE):
-            return False, f"{os.path.basename(asm)} Defs section reads '{note}', not '{DEFS_SKIPPED}'"
-        if not skipped and note == DEFS_SKIPPED:
+        assembly, defs = read_asm_notes(asm)
+        if assembly is None or defs is None:
+            return False, f"{os.path.basename(asm)} has no Assembly or no Defs section"
+        if assembly == SECTION_NONE:
+            continue  # IGA did not disassemble it; its Defs section is SECTION_NONE.
+        disassembled += 1
+        if skipped and defs != DEFS_SKIPPED:
+            return False, (f"{os.path.basename(asm)} Defs section reads '{defs}', "
+                           f"not '{DEFS_SKIPPED}'")
+        if not skipped and defs == DEFS_SKIPPED:
             return False, f"{os.path.basename(asm)} says the analysis was skipped, without the flag"
+
+    counts = (f"{disassembled} disassembled .asm file(s) of {len(asm_files)}, "
+              f"{known_rows} row(s) with a known Instruction")
+    if skipped and (disassembled == 0 or known_rows == 0):
+        return SKIP, f"nothing was disassembled ({counts}); is libiga64 available?"
     mode = "skipped" if skipped else "not skipped"
-    return True, f"analysis {mode}; {len(asm_files)} .asm file(s) agree"
+    return True, f"analysis {mode}; {counts}, all consistent"
 
 
 # Checks run against every metrics file found. Each entry is (name, function),
@@ -998,7 +1028,10 @@ def check_skip_def_analysis(path):
 # (asm-binary) are checked: their layout is not settled yet, and a test pinning it
 # would have to be rewritten with every change. The exceptions are
 # shared-function-calls and shared-function-lines, which read only the sections they
-# need.
+# need, and skip-def-analysis, which reads the first line of the Assembly and Defs sections.
+#
+# A check returns SKIP instead of True when this machine cannot run it; the script then
+# exits SKIPPED_RETURN_CODE (reported as Skipped) unless another check failed.
 #
 # header and has-data-rows come first: they are the two that cannot pass when the
 # report is unreadable, so they diagnose it before the rest report "nothing to check".
@@ -1077,6 +1110,7 @@ def main():
         return 1
 
     failed = False
+    skipped = False
     for path in metrics_files:
         print(f"[INFO] Checking {path}")
         for name, check in CHECKS:
@@ -1084,7 +1118,10 @@ def main():
                 passed, message = check(path)
             except OSError as e:
                 passed, message = False, f"could not read file: {e}"
-            if passed:
+            if passed is SKIP:
+                print(f"[INFO]   {name}: SKIPPED ({message})")
+                skipped = True
+            elif passed:
                 print(f"[INFO]   {name}: OK ({message})")
             else:
                 print(f"[ERROR]  {name}: FAILED ({message})", file=sys.stderr)
@@ -1092,6 +1129,9 @@ def main():
 
     if failed:
         return 1
+    if skipped:
+        print("[INFO] A check cannot run on this machine; the test is skipped.")
+        return SKIPPED_RETURN_CODE
     print(f"[INFO] All checks passed on {len(metrics_files)} metrics file(s).")
     return 0
 

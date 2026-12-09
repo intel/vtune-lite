@@ -1057,15 +1057,11 @@ class ZeMetricProfiler {
       return;
     }
 
-    // IGA's dependency analysis, which fills the Dependency column, takes a long time for
-    // large and complex kernels, so --skip-def-analysis disables it. The rows then
-    // keep their Source and Instruction, with an NA Dependency.
-    const bool with_defs = utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") != "1";
-
     // Source locations, listing and defs (kernel_asm_writer.h), naming the kernel as it
     // goes; a kernel IGA refuses keeps its source locations, and its rows report source
-    // and counts only.
-    DisassembleKernel(binary, entry.first.second, props, with_defs);
+    // and counts only. With --skip-def-analysis there are no defs, so the rows keep their
+    // Source and Instruction, with an NA Dependency.
+    DisassembleKernel(binary, entry.first.second, props);
 
     // The shared functions it calls: its relocations into the void program, then the
     // calls among shared functions. Only for a module that has them. Needs no

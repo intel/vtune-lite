@@ -389,9 +389,9 @@ inline int HexDigit(char c) {
 //
 // with_defs says whether the listing was made with_defs (PRINT_DEFS), and is kept in
 // with_defs_. With it, every line whose prefix has a "#<id>" becomes a record, with its
-// defs; a line without one is skipped. Without it, every line with the prefix becomes a
-// record with its offset and text only: id 0, no defs, and a trailing "//" comment only
-// ends the instruction text.
+// defs; a line without one is skipped. Without it, a line becomes a record with its offset
+// and text only (id 0, no defs; a trailing "//" comment only ends the text) if its prefix is
+// exactly "/*", "[<hex>]", "*/" with blanks between, and an instruction follows.
 // The defs are "#<id>{<registers>}" or "IN{<registers>}", separated by ", "; a send's
 // commentary after ";" is dropped, as is anything unrecognised and a def naming the
 // instruction itself.
@@ -461,6 +461,19 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
     if (!offset_read) {
       continue;
     }
+    // Without the id, nothing tells an instruction's prefix from another "/* ... */" line,
+    // so only the exact PRINT_PC shape is taken: "/*", an optional "#<id>" (which is not
+    // read), the "[<hex>]", "*/", with nothing but blanks between.
+    if (!has_id) {
+      size_t before = line.find_first_not_of(" \t", prefix_begin + 2);
+      if (before != std::string::npos && line[before] == '#') {
+        before = line.find_first_not_of("0123456789", before + 1);
+        before = (before == std::string::npos) ? before : line.find_first_not_of(" \t", before);
+      }
+      if (before != offset_begin || line.find_first_not_of(" \t", offset_end + 1) != prefix_end) {
+        continue;
+      }
+    }
 
     UsedBy instruction;
     instruction.offset_ = offset;
@@ -483,6 +496,11 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
     }
     const size_t text_last = instruction.text_.find_last_not_of(' ');
     instruction.text_.resize((text_last == std::string::npos) ? 0 : text_last + 1);
+    // Without an id, a prefix with no instruction after it is no record: it must not take
+    // the offset's slot from the instruction itself.
+    if (!has_id && instruction.text_.empty()) {
+      continue;
+    }
 
     // Without an id the comment is not defs (e.g. a send's descriptor).
     if (has_id && comment != std::string::npos) {

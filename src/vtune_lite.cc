@@ -435,9 +435,9 @@ inline constexpr CliOption kCliOptions[] = {
         OnStallSampling)
       .Conflicts("--metric-query,--metric-sampling"),
   Opt::Bool("--skip-def-analysis", nullptr, "metrics",
-       "Skip the dependency analysis behind the stall report's Dependency column and the .asm files' defs, which can take long for large kernels. Needs --stall-sampling or --capture-assembly",
+       "Skip the dependency analysis behind the stall report's Dependency column and the .asm files' defs, which can take long for large kernels. Needs EU stall sampling (--stall-sampling, or -k -g EuStallSampling) or --capture-assembly",
        "VTUNE_LITE_SkipDefAnalysis")
-      .Requires("--stall-sampling,--capture-assembly"),
+      .Requires("--stall-sampling,--metric-sampling,--capture-assembly"),
   Opt::Bool("--capture-assembly", nullptr, "metrics",
        "Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling",
        "VTUNE_LITE_CaptureAssembly")
@@ -691,12 +691,12 @@ static int FinalizeParse(ArgParseState& st) {
     return kParseErrorReported;
   }
 
-  // The dependency analysis runs only where kernels are disassembled: stall sampling
-  // (--stall-sampling or -k -g EuStallSampling) and --capture-assembly. Checked before MPI
-  // rank gating, so all ranks agree.
+  // The dependency analysis runs only where kernels are disassembled: EU stall sampling
+  // (--stall-sampling, or -k -g EuStallSampling, whichever sets the mode IsStallSampling() tests)
+  // and --capture-assembly. Checked before MPI rank gating, so all ranks agree.
   if (utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") == "1" && !IsStallSampling() &&
       utils::GetEnv("VTUNE_LITE_CaptureAssembly") != "1") {
-    std::cerr << "[ERROR] --skip-def-analysis requires --stall-sampling or --capture-assembly" << std::endl;
+    std::cerr << "[ERROR] Option --skip-def-analysis requires EU stall sampling (--stall-sampling, or -k -g EuStallSampling) or --capture-assembly" << std::endl;
     return kParseErrorReported;
   }
 
@@ -777,12 +777,13 @@ static int FinalizeParse(ArgParseState& st) {
     utils::SetEnv("VTUNE_LITE_CaptureAssembly", "");
   }
 
-  // Likewise --skip-def-analysis, once no kernel is disassembled (sampling turned off on this
-  // MPI rank or for lack of devices), so that a vtune-lite the application starts does not
-  // inherit it and reject it. Validated above, before the rank gating.
-  if (!IsStallSampling() && utils::GetEnv("VTUNE_LITE_CaptureAssembly") != "1") {
-    utils::SetEnv("VTUNE_LITE_SkipDefAnalysis", "");
-  }
+  // --skip-def-analysis is read only here, in the launcher, where the kernels are disassembled
+  // after the run. Validated above, before the rank gating; it applies only while kernels are
+  // still disassembled on this rank. Then it is taken out of the environment, so that a
+  // vtune-lite the application starts does not inherit it and reject its own command line.
+  SkipDefAnalysis() = utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") == "1" &&
+                      (IsStallSampling() || utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1");
+  utils::SetEnv("VTUNE_LITE_SkipDefAnalysis", "");
 
   if ((utils::GetEnv("VTUNE_LITE_MetricQuery") == "1") || (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1")) {
     if (NeedsImplicitDeviceTiming()) {
@@ -1905,8 +1906,7 @@ int main(int argc, char *argv[]) {
       }
       if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1") {
         // Keyed to the child, as its other output (LoggerFactory::Create is a singleton).
-        DumpKernelAssembly(LoggerFactory::Create(child), data_dir,
-                           utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") != "1");
+        DumpKernelAssembly(LoggerFactory::Create(child), data_dir);
       }
 
       if (session_stopped) {
@@ -2104,8 +2104,7 @@ int main(int argc, char *argv[]) {
           ZeMetricProfiler::ComputeMetricsQueried(app_pid);
         }
         if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1") {
-          DumpKernelAssembly(LoggerFactory::Create(app_pid), data_dir,
-                             utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") != "1");
+          DumpKernelAssembly(LoggerFactory::Create(app_pid), data_dir);
         }
         if (session_stopped) {
           // wait for the application to complete

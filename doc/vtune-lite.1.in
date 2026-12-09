@@ -216,12 +216,16 @@ the defs of the
 files, which can take long for large kernels. The report rows keep their
 source and instruction, and their Dependency is
 .BR NA ;
-the defs section of each
+the defs section of the
 .I .asm
-file reads
-.RB \(lq "// Not computed: disabled with \-\-skip\-def\-analysis" \(rq.
-Valid with
-.B \-\-stall\-sampling
+file of each disassembled kernel reads
+.RB \(lq "// Not computed: disabled with \-\-skip\-def\-analysis" \(rq
+(a kernel IGA could not disassemble reads
+.RB \(lq "// None" \(rq).
+Valid with EU stall sampling
+.RB ( \-\-stall\-sampling ,
+or
+.B \-k \-g EuStallSampling )
 or
 .BR \-\-capture\-assembly .
 .TP
