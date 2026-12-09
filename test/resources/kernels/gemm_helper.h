@@ -10,7 +10,7 @@
 // multi-file-kernel check looks for.
 //
 // Every statement sits on the line and column the checked-in gemm_multi.spv's line
-// table records, so a rebuild reproduces it; see README.md.
+// table records, so a rebuild keeps those locations; see README.md.
 
 #ifndef GEMM_HELPER_H
 #define GEMM_HELPER_H
