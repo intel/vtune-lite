@@ -22,7 +22,9 @@ from vtune_lite_tools import metrics_access as access
 
 class PrivatePagesTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(dir=Path.cwd())
+        # CI checkouts may have a shared writable ancestor (for example /__w).
+        # Create the mock home outside the checkout, under the system temp root.
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name).resolve()
         mock_home = patch.object(Path, "home", return_value=self.home)
@@ -106,6 +108,19 @@ class PrivatePagesTest(unittest.TestCase):
                 self.assertEqual(directory.parent, self.home)
                 with access.unlock_link(self.key, 8123, directory=directory):
                     self.assertTrue((directory / "unlock.html").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shared workspace")
+    def test_shared_checkout_is_not_used_for_private_pages(self):
+        workspace = self.home / "shared"
+        workspace.mkdir()
+        workspace.chmod(0o777)
+        checkout = workspace / "checkout"
+        checkout.mkdir()
+        with patch.object(Path, "home", return_value=checkout), \
+                patch.object(tempfile, "gettempdir", return_value=str(self.home)):
+            with access.private_directory() as directory:
+                self.assertEqual(directory.parent, self.home)
+                self.assertEqual(list(checkout.iterdir()), [])
 
     @unittest.skipUnless(os.name == "nt", "Windows DACL")
     def test_windows_grant_file_does_not_inherit_public_access(self):
