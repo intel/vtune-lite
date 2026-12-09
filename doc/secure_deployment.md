@@ -97,7 +97,13 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   interactive dashboard sessions). The viewer follows the recorded scheme;
   older HTTP links still work. Supply `--certificate` and `--key` for a
   browser-trusted localhost certificate or expect a browser trust warning
-  with the temporary self-signed certificate. Trace delivery on port 9001
+  with the temporary self-signed certificate. Its key is generated in a new
+  private directory under the user's home, never in the system temp directory.
+  On POSIX the directory is `0700` and the key is `0600`; on Windows the
+  directory uses the protected ACL described above. If a private home
+  directory cannot be created, generation fails rather than falling back.
+  The generated files are removed after the TLS context loads them.
+  Trace delivery on port 9001
   and its Perfetto CORS policy are unchanged. Keep both services on loopback.
 * The scripts process only files produced by vtune-lite from applications you
   profiled. They are not designed to parse untrusted input from third parties.
