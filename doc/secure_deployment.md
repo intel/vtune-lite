@@ -98,7 +98,7 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   older HTTP links still work. Supply `--certificate` and `--key` for a
   browser-trusted localhost certificate or expect a browser trust warning
   with the temporary self-signed certificate. Its key is generated in a new
-  private directory under the user's home, never in the system temp directory.
+  private `~/.vtune_lite/tls-<random>/` directory, never in the system temp directory.
   On POSIX the directory is `0700` and the key is `0600`; on Windows the
   directory uses the protected ACL described above. If a private home
   directory cannot be created, generation fails rather than falling back.

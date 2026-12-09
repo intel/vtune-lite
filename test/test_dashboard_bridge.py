@@ -182,13 +182,17 @@ class BridgeTest(unittest.TestCase):
             try:
                 with analyzeperfmetrics.metrics_certificate() as (cert, key):
                     key = Path(key)
-                    self.assertEqual(key.parent.parent, Path(home).resolve())
+                    self.assertEqual(key.parent.parent, Path(home).resolve() / ".vtune_lite")
+                    self.assertEqual(stat.S_IMODE(key.parent.parent.stat().st_mode), 0o700)
                     self.assertEqual(stat.S_IMODE(key.parent.stat().st_mode), 0o700)
                     self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
                     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
                 self.assertFalse(key.parent.exists())
             finally:
                 os.umask(previous)
+            (Path(home) / ".vtune_lite").chmod(0o755)
+            with self.assertRaises(PermissionError), analyzeperfmetrics.metrics_certificate():
+                self.fail("used an insecure existing TLS parent")
             with patch.object(Path, "home", return_value=Path(home) / "missing"), \
                     patch.object(analyzeperfmetrics, "GenerateSelfSignedCertificate") as generate:
                 with self.assertRaises(OSError), analyzeperfmetrics.metrics_certificate():
