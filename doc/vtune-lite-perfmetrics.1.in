@@ -152,11 +152,12 @@ file printed at startup and click the unlock link in your metrics browser.
 Do this once per launch; writing a PDF directly does not require it.
 .TP
 .BR \-p ", " \-\-https
-Start the same server over HTTPS (for links recorded by older versions);
-needs
+Start the same server over HTTPS for per-kernel links in new recordings.
+Supply
 .B \-c
 and
-.BR \-e .
+.BR \-e
+for a trusted localhost certificate; otherwise a temporary self-signed certificate is generated.
 .TP
 .BI \-c " file" ", " \-\-certificate " file"
 The certificate of the HTTPS server.

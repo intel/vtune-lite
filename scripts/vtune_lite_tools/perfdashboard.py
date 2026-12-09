@@ -1203,6 +1203,7 @@ import os
 import socket
 import subprocess
 import secrets
+import ssl
 import time
 import warnings
 from urllib.parse import urlencode
@@ -1307,7 +1308,7 @@ class DashboardAuth(AuthProvider):
         return "viewer"
 
 
-def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key):
+def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key, certfile=None, keyfile=None):
     warnings.filterwarnings(
         "ignore", message=r"^reference already known '[^']+'$", category=BokehUserWarning,
     )
@@ -1334,6 +1335,8 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key):
         io_loop=io_loop,
         address="localhost",
         port=port,
+        ssl_certfile=certfile,
+        ssl_keyfile=keyfile,
         session_token_expiration=3600,
         allow_websocket_origin=[f"localhost:{port}", f"127.0.0.1:{port}"],
         extra_patterns=[
@@ -1350,14 +1353,21 @@ def run_server(args, port=DEFAULT_PORT):
     server = None
     try:
         key = metrics_access.new_key()
-        server = create_server(args, io_loop=loop, port=port, key=key)
+        client_tls = None
+        if args.https:
+            with apm.metrics_certificate(args.certificate, args.key) as (cert, tls_key):
+                server = create_server(args, io_loop=loop, port=port, key=key, certfile=cert, keyfile=tls_key)
+                client_tls = ssl.create_default_context()
+                client_tls.load_verify_locations(cafile=cert)
+        else:
+            server = create_server(args, io_loop=loop, port=port, key=key)
         server.start()
-        print(f"Server ready at {dashboard_url(port)}", flush=True)
+        print(f"Server ready at {dashboard_url(port, https=args.https)}", flush=True)
         print("Press Ctrl+C to exit.", flush=True)
-        with metrics_access.unlock_link(key, port, trace_path=os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None),
+        with metrics_access.unlock_link(key, port, https=args.https, trace_path=os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None),
                                         directory=os.environ.pop("VTUNE_LITE_VIEW_PRIVATE_DIR", None)):
             if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
-                loop.run_in_executor(None, lambda: prewarm_session(port, key=key))
+                loop.run_in_executor(None, lambda: prewarm_session(port, key=key, tls_context=client_tls))
             loop.start()
     except KeyboardInterrupt:
         pass
@@ -1374,13 +1384,14 @@ def run_server(args, port=DEFAULT_PORT):
 # dashboard as a child process of its own, started and awaited below, instead of
 # calling run_server() and giving up its own control flow.
 
-def dashboard_url(port=DEFAULT_PORT):
+def dashboard_url(port=DEFAULT_PORT, *, https=False):
     """Return the URL a kernel link of an event trace redirects to."""
-    return f"http://localhost:{port}{ROUTE}"
+    return f"{'https' if https else 'http'}://localhost:{port}{ROUTE}"
 
 
 def start_server_process(metrics, trace=None, eustall=False,
-                         port=DEFAULT_PORT, timeout=30, prewarm=True, trace_route=None, directory=None):
+                         port=DEFAULT_PORT, timeout=30, prewarm=True, trace_route=None, directory=None,
+                         https=False, certificate=None, tls_key=None):
     """Serve metrics in a child process and return its handle, None if it fails.
 
     The child is this file, run as the program of the command line parse_arguments()
@@ -1392,6 +1403,10 @@ def start_server_process(metrics, trace=None, eustall=False,
         command.extend(["--trace", os.path.abspath(trace)])
     if eustall:
         command.append("--eustall")
+    if https:
+        command.append("--https")
+        if certificate and tls_key:
+            command.extend(["--certificate", certificate, "--key", tls_key])
 
     env = {**os.environ, "VTUNE_LITE_DASHBOARD_PREWARM": str(int(prewarm))}
     if trace_route is not None:
@@ -1407,7 +1422,7 @@ def start_server_process(metrics, trace=None, eustall=False,
         time.sleep(0.5)
         try:
             with socket.create_connection(("localhost", port), timeout=1):
-                print(f"Server ready at {dashboard_url(port)}")
+                print(f"Server ready at {dashboard_url(port, https=https)}")
                 return proc
         except OSError:
             pass
@@ -1417,13 +1432,15 @@ def start_server_process(metrics, trace=None, eustall=False,
     return None
 
 
-def prewarm_session(port=DEFAULT_PORT, timeout=60, *, key):
+def prewarm_session(port=DEFAULT_PORT, timeout=60, *, key, tls_context=None):
     """Best-effort background warm-up; opening the trace does not wait for it."""
     try:
         # Connect directly: never forward the private route to a proxy or redirect.
-        from http.client import HTTPConnection
+        from http.client import HTTPConnection, HTTPSConnection
         from contextlib import closing
-        with closing(HTTPConnection("127.0.0.1", port, timeout=timeout)) as conn:
+        connection = (HTTPSConnection("localhost", port, timeout=timeout, context=tls_context)
+                      if tls_context else HTTPConnection("127.0.0.1", port, timeout=timeout))
+        with closing(connection) as conn:
             conn.request("GET", metrics_access.private_route(key) + ROUTE)
             conn.getresponse().read()
     # best-effort cache pre-warm of our own server
@@ -1444,6 +1461,9 @@ def parse_arguments(argv=None):
                    help="event trace in JSON format, used to resolve EU stall kernel selections")
     p.add_argument("--eustall", action="store_true",
                    help="treat the input file as EU stall sampling data (detected from the file if not specified)")
+    p.add_argument("--https", action="store_true", help="serve HTTPS metrics links")
+    p.add_argument("--certificate", help="localhost certificate for HTTPS metrics")
+    p.add_argument("--key", help="private key for the HTTPS metrics certificate")
     p.add_argument("input",
                    help="hardware performance metric data file in .csv format generated by vtune-lite -k/-q/--stall-sampling")
     return p.parse_args(argv)
