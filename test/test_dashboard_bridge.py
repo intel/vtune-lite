@@ -9,6 +9,8 @@ import threading
 import unittest
 import warnings
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +27,28 @@ from vtune_lite_tools.perfdashboard import (check_port_available, create_server,
 
 
 class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.key = perfdashboard.metrics_access.new_key()
+        self.prefix = perfdashboard.metrics_access.private_route(self.key)
+
+    def test_view_starts_browser_with_private_file_not_capabilities(self):
+        access = perfdashboard.metrics_access
+        route = f"/{access.new_key()}/trace.pftrace"
+        with patch.object(access.webbrowser, "open_new_tab") as browser, contextlib.redirect_stderr(io.StringIO()):
+            with access.unlock_link(self.key, 8123, trace_path=route):
+                uri = browser.call_args.args[0]
+                self.assertEqual(urlsplit(uri).scheme, "file")
+                self.assertNotIn(self.key, uri)
+                self.assertNotIn(route, uri)
+                page = Path(url2pathname(urlsplit(uri).path))
+                start = page.read_text(encoding="utf-8")
+                self.assertIn(f"/_unlock#{self.key}:{route}", start)
+                self.assertTrue(page.with_name("unlock.html").is_file())
+            self.assertFalse(page.exists())
+            browser.reset_mock()
+            with access.unlock_link(self.key, 8123):
+                browser.assert_not_called()
+
     def test_dashboard_listener_is_loopback_only(self):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
         addresses = []
@@ -38,7 +62,7 @@ class BridgeTest(unittest.TestCase):
         server = None
         try:
             with patch.object(socket.socket, "bind", record_bind):
-                server = create_server(args, loop, port=0)
+                server = create_server(args, loop, port=0, key=self.key)
             self.assertTrue(addresses, "server did not bind any sockets")
             self.assertTrue(all(ipaddress.ip_address(a).is_loopback for a in addresses), addresses)
         finally:
@@ -48,18 +72,45 @@ class BridgeTest(unittest.TestCase):
 
     def test_metrics_listener_is_loopback_only(self):
         addresses = []
+        requests = [("/host/0/7/3/9", 403), ("/_unlock", 200),
+                    (self.prefix + "/host/0/7/3/9", 200)]
+        responses = []
 
         class ProbeServer(analyzeperfmetrics.HTTPServer):
             def __init__(self, address, handler):
                 # Preserve the production bind address, but let the OS choose a free port.
                 super().__init__((address[0], 0), handler)
+                self.timeout = 5
 
             def serve_forever(self):
                 addresses.append(self.socket.getsockname()[0])
-                self.server_close()
+                def serve_requests():
+                    for _ in requests:
+                        self.handle_request()
+                worker = threading.Thread(target=serve_requests)
+                worker.start()
+                try:
+                    for path, code in requests:
+                        with contextlib.closing(http.client.HTTPConnection(
+                                "localhost", self.server_port, timeout=5)) as client:
+                            client.request("GET", path)
+                            resp = client.getresponse()
+                            responses.append((resp.status, code, resp.read()))
+                finally:
+                    worker.join(timeout=5)
 
-        with patch.object(analyzeperfmetrics, "HTTPServer", ProbeServer):
-            analyzeperfmetrics.PerfMetricsHTTPServer(SimpleNamespace(https=False), None)
+        metrics = MagicMock(is_eustall=False)
+        metrics.get_device.return_value.get_device_data.return_value.shape = (1, 1)
+        with patch.object(analyzeperfmetrics, "HTTPServer", ProbeServer), patch.object(
+            perfdashboard.metrics_access, "new_key", return_value=self.key
+        ), patch.object(analyzeperfmetrics, "HttpAnalyzePerfMetrics",
+                        return_value=(None, io.BytesIO(b"test report"))) as render:
+            analyzeperfmetrics.PerfMetricsHTTPServer(SimpleNamespace(https=False), metrics)
+        render.assert_called_once()
+        for status, expected, body in responses[:2]:
+            self.assertEqual(status, expected)
+            self.assertIn(b"private unlock link", body)
+        self.assertEqual(responses[2], (200, 200, b"test report"))
         self.assertTrue(addresses, "server did not bind any sockets")
         self.assertTrue(all(ipaddress.ip_address(a).is_loopback for a in addresses), addresses)
 
@@ -68,7 +119,7 @@ class BridgeTest(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with patch("vtune_lite_tools.perfdashboard.Server"), patch("vtune_lite_tools.perfdashboard.ScriptHandler"):
-                create_server(args)
+                create_server(args, key=self.key)
             for reference in ("p1358", "p1540", "p1722"):
                 warnings.warn(f"reference already known '{reference}'", BokehUserWarning)
             warnings.warn("Other Bokeh warning", BokehUserWarning)
@@ -98,8 +149,8 @@ class BridgeTest(unittest.TestCase):
 
     def test_prewarm_is_quiet(self):
         output = io.StringIO()
-        with patch("urllib.request.urlopen", return_value=MagicMock()), contextlib.redirect_stdout(output):
-            prewarm_session()
+        with patch("http.client.HTTPConnection"), contextlib.redirect_stdout(output):
+            prewarm_session(key=self.key)
         self.assertEqual(output.getvalue(), "")
 
     def test_server_process_command(self):
@@ -113,7 +164,8 @@ class BridgeTest(unittest.TestCase):
             started = start_server_process("metrics.csv", trace="trace.json", eustall=True)
         self.assertIs(started, proc)
         check.assert_called_once_with(8000)
-        prewarm.assert_called_once_with(8000)
+        prewarm.assert_not_called()
+        self.assertEqual(spawn.call_args.kwargs["env"]["VTUNE_LITE_DASHBOARD_PREWARM"], "1")
         command = spawn.call_args[0][0]
         self.assertEqual(command[1], str(Path(perfdashboard.__file__).resolve()))
         self.assertEqual(command[2:], [str(Path("metrics.csv").resolve()),
@@ -129,7 +181,7 @@ class BridgeTest(unittest.TestCase):
             )
             args = SimpleNamespace(input=str(metrics), trace=None, eustall=False)
             loop = IOLoop()
-            server = create_server(args, loop, port=0)
+            server = create_server(args, loop, port=0, key=self.key)
             server.start()
             worker = threading.Thread(target=loop.start)
             worker.start()
@@ -144,16 +196,26 @@ class BridgeTest(unittest.TestCase):
                     with self.subTest(path=path):
                         client = http.client.HTTPConnection("localhost", server.port, timeout=10)
                         try:
-                            client.request("GET", path)
+                            client.request("GET", path if path == "/favicon.ico" else self.prefix + path)
                             response = client.getresponse()
                             self.assertEqual(response.status, expected)
                             if expected == 302:
                                 self.assertEqual(response.getheader("Location"),
-                                                 "/perfdashboard?gid=9&pid=7&kernel_id=3")
+                                                 self.prefix + "/perfdashboard?gid=9&pid=7&kernel_id=3")
                             response.read()
                         finally:
                             client.close()
-                session = pull_session(url=f"http://localhost:{server.port}/perfdashboard",
+                client = http.client.HTTPConnection("localhost", server.port, timeout=10)
+                try:
+                    client.request("GET", "/perfdashboard?gid=9")
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 403)
+                    page = response.read()
+                    self.assertIn(b"private unlock link", page)
+                    self.assertNotIn(self.key.encode(), page)
+                finally:
+                    client.close()
+                session = pull_session(url=f"http://localhost:{server.port}{self.prefix}/perfdashboard",
                                        arguments={"gid": "9"})
                 try:
                     messages = [model.text for model in session.document.select({"type": Div})]
@@ -161,7 +223,7 @@ class BridgeTest(unittest.TestCase):
                     self.assertFalse(any("Kernel 9:" in text for text in messages), messages)
                 finally:
                     session.close()
-                session = pull_session(url=f"http://localhost:{server.port}/perfdashboard",
+                session = pull_session(url=f"http://localhost:{server.port}{self.prefix}/perfdashboard",
                                        arguments={"gid": "2"})
                 try:
                     messages = [model.text for model in session.document.select({"type": Div})]

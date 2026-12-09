@@ -72,7 +72,15 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
 * The metrics server (`vtune-lite-perfmetrics` with a web view) and the Bokeh
   dashboard bind to **`localhost`** only and never to all interfaces. To view
   from another machine, tunnel the port (e.g. `ssh -L 8000:localhost:8000`)
-  rather than changing the bind address.
+  rather than changing the bind address. `vtune-lite-view` authorizes the
+  default browser automatically before opening Perfetto. For a headless viewer,
+  forward the trace port (9001) as well as the metrics port (8000) and copy
+  the printed private `start.html` file securely to the browser machine.
+  For a standalone metrics server or a different browser profile, open
+  `unlock.html` there and click its unlock link instead. Existing `localhost`
+  kernel links then work for the lifetime of the service. Do not
+  share either file or an unlocked dashboard or PDF URL: it grants access to
+  that run's metrics. Restart the service to invalidate access.
 * `--https` is provided for backward compatibility only; the generated
   certificate is self-signed for `localhost`. Do not expose either server to
   an untrusted network.
