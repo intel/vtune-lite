@@ -283,6 +283,11 @@ platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario4 gemm_stall_sampling --scenario 4 --size 256 --iterations 2
 scenario = --stall-sampling
 
+[gemm_stall_sampling_skip_def_analysis]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_skip_def_analysis gemm_stall_sampling --scenario 1 --size 256 --iterations 2
+scenario = --stall-sampling --skip-def-analysis
+
 [gemm_stall_sampling_scenario5]
 platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario5 gemm_stall_sampling --scenario 5 --size 512 --iterations 4

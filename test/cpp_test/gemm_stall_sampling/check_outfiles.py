@@ -158,6 +158,13 @@ NO_SOURCE = "NA"
 # What a row with no tracked producers carries in the Dependency column.
 NO_DEPENDENCIES = "NA"
 
+# A .asm file's Defs section (WriteOutKernelAssembly): this heading, then either the
+# defs, DEFS_SKIPPED when --skip-def-analysis was given, or DEFS_NONE when the kernel
+# was not disassembled.
+DEFS_HEADING = "// Defs, by offset in the kernel:"
+DEFS_SKIPPED = "// Not computed: disabled with --skip-def-analysis"
+DEFS_NONE = "// None"
+
 # Gen/Xe instructions are 16 bytes, or 8 when compacted, so every instruction
 # address in a kernel is a multiple of 8.
 INSTRUCTION_ALIGNMENT = 8
@@ -942,6 +949,46 @@ def check_asm_binaries(path):
     return True, f"{len(asm_files)} .asm file(s), each with its ELF .bin"
 
 
+def read_defs_note(asm_path):
+    """The first line of a .asm file's Defs section, or None if it has none."""
+    with open(asm_path, encoding="utf-8", errors="replace") as handle:
+        lines = handle.read().splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith(DEFS_HEADING):
+            return lines[index + 1].strip() if index + 1 < len(lines) else ""
+    return None
+
+
+def check_skip_def_analysis(path):
+    """--skip-def-analysis: no dependencies reported, and the .asm files say why.
+
+    With the flag, every Dependency cell is NA, and each .asm file's Defs section reads
+    DEFS_SKIPPED, or DEFS_NONE for a kernel IGA did not disassemble. Without it, no .asm
+    file reads DEFS_SKIPPED, whatever was sampled. Reads only that one line of the .asm.
+
+    Returns (passed, message).
+    """
+    skipped = bool(_CMD) and "--skip-def-analysis" in _CMD
+    if skipped:
+        for block in kernel_blocks(path):
+            for fields in block.rows:
+                if fields[DEPENDS_ON_COLUMN] != NO_DEPENDENCIES:
+                    return False, (f"{block_label(block)} offset {fields[OFFSET_COLUMN]} has "
+                                   f"Dependency '{fields[DEPENDS_ON_COLUMN]}' although the "
+                                   f"analysis was skipped")
+
+    directory, _ = find_asm_dir(path)
+    asm_files = sorted(glob.glob(os.path.join(directory, "*.asm"))) if directory else []
+    for asm in asm_files:
+        note = read_defs_note(asm)
+        if skipped and note not in (DEFS_SKIPPED, DEFS_NONE):
+            return False, f"{os.path.basename(asm)} Defs section reads '{note}', not '{DEFS_SKIPPED}'"
+        if not skipped and note == DEFS_SKIPPED:
+            return False, f"{os.path.basename(asm)} says the analysis was skipped, without the flag"
+    mode = "skipped" if skipped else "not skipped"
+    return True, f"analysis {mode}; {len(asm_files)} .asm file(s) agree"
+
+
 # Checks run against every metrics file found. Each entry is (name, function),
 # where the function takes a path and returns (passed, message). Add new checks
 # here.
@@ -968,6 +1015,7 @@ CHECKS = [
     ("shared-function-calls", check_shared_function_calls),
     ("shared-function-lines", check_shared_function_lines),
     ("asm-binary", check_asm_binaries),
+    ("skip-def-analysis", check_skip_def_analysis),
 ]
 
 
