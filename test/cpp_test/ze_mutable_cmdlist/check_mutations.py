@@ -5,10 +5,11 @@
 # =============================================================
 
 # Checks the chrome trace of a ze_mutable_cmdlist run. One command is appended to a mutable
-# command list and executed three times, with an update before the second and the third:
-#   1. add_one      group count 32
-#   2. add_one      group count 64   (group count updated)
-#   3. multiply_two group count 64   (kernel switched)
+# command list and executed four times, with an update before each run after the first:
+#   1. add_one      group count 32, group size 1
+#   2. add_one      group count 64, group size 1   (group count updated)
+#   3. multiply_two group count 64, group size 1   (kernel switched)
+#   4. multiply_two group count 32, group size 2   (group count and group size updated)
 # A shadow command list that does not follow the updates reports the first launch three times.
 # Usage (from run_test.py -e): check_mutations.py <output files>
 # (a run where the sample exits 77, no mutable command list support, is skipped by
@@ -20,11 +21,13 @@ import os
 import re
 import sys
 
-EXPECTED = [("add_one", 32), ("add_one", 64), ("multiply_two", 64)]
+EXPECTED = [("add_one", 32, 1), ("add_one", 64, 1), ("multiply_two", 64, 1),
+            ("multiply_two", 32, 2)]
 KERNELS = ("add_one", "multiply_two")
 
-# Chrome names carry the shapes: "add_one[SIMD32 {64; 1; 1} {1; 1; 1}]", group count first.
-NAME = re.compile(r"^([^\[]+)\[(?:SIMD\w+ )?\{(\d+); *(\d+); *(\d+)\}")
+# Chrome names carry the shapes: "add_one[SIMD32 {64; 1; 1} {1; 1; 1}]", group count, then
+# group size.
+NAME = re.compile(r"^([^\[]+)\[(?:SIMD\w+ )?\{(\d+); *\d+; *\d+\} *\{(\d+); *\d+; *\d+\}")
 
 
 def launches(filename):
@@ -37,7 +40,7 @@ def launches(filename):
   for e in ops:
     match = NAME.match(e["name"])
     if match and match.group(1) in KERNELS:
-      result.append((match.group(1), int(match.group(2))))
+      result.append((match.group(1), int(match.group(2)), int(match.group(3))))
   return result
 
 
@@ -70,7 +73,7 @@ def main():
     checked += 1
     found = launches(trace)
     if found != EXPECTED:
-      print(f"[ERROR] {trace}: kernel launches (name, group count) {found}, expected {EXPECTED}")
+      print(f"[ERROR] {trace}: kernel launches (name, group count, group size) {found}, expected {EXPECTED}")
       return 1
   if checked == 0:
     print(f"[ERROR] No chrome trace found in the output files: {args.output_files}")

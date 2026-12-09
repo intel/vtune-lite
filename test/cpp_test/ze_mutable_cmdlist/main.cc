@@ -6,12 +6,12 @@
 
 // Mutable command list: the tool keeps a shadow of every non-immediate command list, and
 // every mutation must reach it. One kernel is appended with a command id and executed
-// three times:
-//   1. add_one,      DATA_SIZE / 2 groups
-//   2. add_one,      DATA_SIZE groups     (group count updated)
-//   3. multiply_two, DATA_SIZE groups     (kernel switched)
-// The tool's report must show the updated group count and the new kernel name for runs 2
-// and 3. Exit status 77 means the driver does not support the extension.
+// four times:
+//   1. add_one,      DATA_SIZE / 2 groups of 1
+//   2. add_one,      DATA_SIZE groups of 1      (group count updated)
+//   3. multiply_two, DATA_SIZE groups of 1      (kernel switched)
+//   4. multiply_two, DATA_SIZE / 2 groups of 2  (group count and group size updated)
+// The tool's report must show the updated group count, kernel name and group size. Exit status 77 means the driver does not support the extension.
 
 #include <level_zero/ze_api.h>
 
@@ -126,7 +126,8 @@ int main() {
   // The command id is requested right before the command is appended
   ze_mutable_command_id_exp_desc_t id_desc = {
       ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC, nullptr,
-      ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_INSTRUCTION};
+      ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_SIZE |
+          ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_INSTRUCTION};
   ze_kernel_handle_t kernels[2] = {add_one, multiply_two};
   uint64_t command_id = 0;
   ZE_CHECK(zeCommandListGetNextCommandIdWithKernelsExp(list, &id_desc, 2, kernels, &command_id));
@@ -160,6 +161,18 @@ int main() {
   ZE_CHECK(zeCommandListUpdateMutableCommandKernelsExp(list, 1, &command_id, &multiply_two));
   ZE_CHECK(zeCommandListClose(list));
   if (!execute("3. multiply_two, group count 64")) return 1;
+
+  // Same work items, in groups of 2: the reported group size must follow
+  ze_group_count_t half_groups = {DATA_SIZE / 2, 1, 1};
+  ze_mutable_group_size_exp_desc_t size_desc = {ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC,
+                                                nullptr, command_id, 2, 1, 1};
+  ze_mutable_group_count_exp_desc_t half_desc = {ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC,
+                                                 &size_desc, command_id, &half_groups};
+  ze_mutable_commands_exp_desc_t resize = {ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC,
+                                           &half_desc, 0};
+  ZE_CHECK(zeCommandListUpdateMutableCommandsExp(list, &resize));
+  ZE_CHECK(zeCommandListClose(list));
+  if (!execute("4. multiply_two, group count 32, group size 2")) return 1;
 
   zeCommandQueueDestroy(queue);
   zeCommandListDestroy(list);
