@@ -1,8 +1,10 @@
 import contextlib
+import asyncio
 import http.client
 import io
 import ipaddress
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -18,6 +20,9 @@ from bokeh.client import pull_session
 from bokeh.models import Div
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
+from tornado.httpclient import HTTPClientError
+from tornado.websocket import websocket_connect
+from bokeh.util.token import generate_jwt_token, generate_session_id
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vtune_lite_tools import perfdashboard
@@ -114,6 +119,46 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(addresses, "server did not bind any sockets")
         self.assertTrue(all(ipaddress.ip_address(a).is_loopback for a in addresses), addresses)
 
+    def test_https_unlock_uses_launch_grant_not_certificate_key(self):
+        requests = []
+        access = perfdashboard.metrics_access
+        real_generate = analyzeperfmetrics.GenerateSelfSignedCertificate
+        with tempfile.TemporaryDirectory() as tmp:
+            trust = Path(tmp) / "server.crt"
+            def generate(cert, key):
+                real_generate(cert, key)
+                trust.write_bytes(Path(cert).read_bytes())
+
+            class LocalServer(analyzeperfmetrics.HTTPServer):
+                def __init__(self, address, handler):
+                    super().__init__((address[0], 0), handler)
+                    self.timeout = 3
+
+                def serve_forever(server):
+                    for candidate in (access.new_key(), self.key):
+                        worker = threading.Thread(target=server.handle_request)
+                        worker.start()
+                        try:
+                            with contextlib.closing(http.client.HTTPSConnection(
+                                    "localhost", server.server_port, timeout=5,
+                                    context=ssl.create_default_context(cafile=str(trust)))) as client:
+                                client.request("POST", "/_unlock", headers={"X-VTune-Grant": candidate})
+                                response = client.getresponse()
+                                requests.append((response.status, response.getheader("Referrer-Policy")))
+                                response.read()
+                        finally:
+                            worker.join(timeout=5)
+
+            stale = access.new_key()
+            with patch.object(analyzeperfmetrics, "HTTPServer", LocalServer), patch.object(
+                analyzeperfmetrics, "GenerateSelfSignedCertificate", side_effect=generate
+            ), patch.object(access, "new_key", side_effect=[self.key, stale]), patch.object(
+                access, "unlock_link", return_value=contextlib.nullcontext()) as launch:
+                analyzeperfmetrics.PerfMetricsHTTPServer(
+                    SimpleNamespace(https=True, certificate=None, key=None), None)
+            launch.assert_called_once_with(self.key, 8000, https=True, trace_path=None)
+            self.assertEqual(requests, [(403, "no-referrer"), (204, "no-referrer")])
+
     def test_duplicate_reference_warning_filter(self):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
         with warnings.catch_warnings(record=True) as caught:
@@ -200,12 +245,35 @@ class BridgeTest(unittest.TestCase):
                             client.request("GET", path if path == "/favicon.ico" else self.prefix + path)
                             response = client.getresponse()
                             self.assertEqual(response.status, expected)
+                            if expected in (200, 302) and path != "/favicon.ico":
+                                self.assertEqual(response.getheader("Referrer-Policy"), "no-referrer")
                             if expected == 302:
                                 self.assertEqual(response.getheader("Location"),
                                                  self.prefix + "/perfdashboard?gid=9&pid=7&kernel_id=3")
                             response.read()
                         finally:
                             client.close()
+                        old_prefix = perfdashboard.metrics_access.private_route(perfdashboard.metrics_access.new_key())
+                        for prefix in ("", old_prefix):
+                            with contextlib.closing(http.client.HTTPConnection("localhost", server.port, timeout=5)) as client:
+                                client.request("GET", prefix + "/perfdashboard")
+                                response = client.getresponse()
+                                self.assertIn(response.status, (403, 404))
+                                response.read()
+
+                            async def denied_socket():
+                                with self.assertRaises(HTTPClientError) as error:
+                                    await websocket_connect(
+                                        f"ws://localhost:{server.port}{prefix}/perfdashboard/ws",
+                                        subprotocols=["bokeh", generate_jwt_token(generate_session_id())])
+                                self.assertIn(error.exception.code, (403, 404))
+                            asyncio.run(denied_socket())
+                        for candidate, status in ((self.key, 204), (old_prefix.split("/")[-1], 403)):
+                            with contextlib.closing(http.client.HTTPConnection("localhost", server.port, timeout=5)) as client:
+                                client.request("POST", "/_unlock", headers={"X-VTune-Grant": candidate})
+                                response = client.getresponse()
+                                self.assertEqual(response.status, status)
+                                response.read()
                 client = http.client.HTTPConnection("localhost", server.port, timeout=10)
                 try:
                     client.request("GET", "/perfdashboard?gid=9")
