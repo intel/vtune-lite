@@ -17,8 +17,7 @@ import shlex
 import subprocess
 import argparse
 import tempfile
-import secrets
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 # pandas and matplotlib are needed for the analysis, not for importing this module
 # or for --help: a missing one is reported when the analysis starts
@@ -1473,7 +1472,6 @@ def ParseMetricsRequest(path):
 
 def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
     from vtune_lite_tools import metrics_access
-    grant = metrics_access.new_key()
     try:
         class PerfMetricsRequestHandler(BaseHTTPRequestHandler):
             # A browser can preconnect without sending headers. Do not let an
@@ -1481,19 +1479,13 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
             timeout = 5
 
             def log_request(self, code="-", size="-"):
-                # The private route is a bearer credential.
+                # Do not log request paths containing profiling metadata.
                 pass
 
             def end_headers(self):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 super().end_headers()
-
-            def do_POST(self):
-                candidate = self.headers.get("X-VTune-Grant", "").encode()
-                valid = self.path == "/_unlock" and secrets.compare_digest(candidate, grant.encode())
-                self.send_response(204 if valid else 403)
-                self.end_headers()
 
             def _send_invalid(self):
                 self.send_header('Content-type', 'text/plain')
@@ -1503,19 +1495,7 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
             def do_GET(self):
                 if (self.client_address[0] != "127.0.0.1"):
                     return
-                parts = self.path.split("/", 3)
-                if not (len(parts) == 4 and parts[1] == "_vtl"
-                        and secrets.compare_digest(parts[2].encode(), grant.encode())):
-                    if self.path.startswith("/_vtl/"):
-                        self.send_error(403)
-                        return
-                    body = metrics_access.BRIDGE.encode("utf-8")
-                    self.send_response(200 if self.path == "/_unlock" else 403)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                status, request = ParseMetricsRequest("/" + parts[3])
+                status, request = ParseMetricsRequest(self.path)
                 if (status == "ignore"):
                     self.send_response(204)
                     self.end_headers()
@@ -1584,7 +1564,7 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                     context.load_cert_chain(cert, tls_key)
                     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
-            with metrics_access.unlock_link(grant, 8000, https=args.https, trace_path=trace_route):
+            with metrics_access.open_trace_page(trace_route) if trace_route else nullcontext():
                 httpd.serve_forever()
 
     except KeyboardInterrupt:
