@@ -201,6 +201,13 @@ defaults-scenario = False
 # (-DVTUNE_LITE_INSTALL_MAN_PAGE=ON, the packaging builds): present, for this
 # version, documenting every option of -h. Skipped (77) from a build tree and
 # for an install without the page; --expect-man-page makes both a failure.
+# --skip-def-analysis is rejected without stall sampling or --capture-assembly. GPU-free:
+# the command line is rejected before the application starts. The option is L0-only.
+[skip_def_analysis_cli]
+command           = skip_def_analysis_cli_test.py {vtune_lite}
+requires          = L0
+defaults-scenario = False
+
 [installed_man_page]
 command           = installed_man_page_test.py --vtune-lite {vtune_lite}
 requires          = none
@@ -282,6 +289,11 @@ scenario = --stall-sampling
 platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario4 gemm_stall_sampling --scenario 4 --size 256 --iterations 2
 scenario = --stall-sampling
+
+[gemm_stall_sampling_skip_def_analysis]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_skip_def_analysis gemm_stall_sampling --scenario 1 --size 256 --iterations 2
+scenario = --stall-sampling --skip-def-analysis
 
 [gemm_stall_sampling_scenario5]
 platform = Linux

@@ -1057,8 +1057,10 @@ class ZeMetricProfiler {
       return;
     }
 
-    // Source locations, listing and defs (kernel_asm_writer.h); a kernel IGA refuses keeps
-    // its source locations, and its rows report source and counts only.
+    // Source locations, listing and defs (kernel_asm_writer.h), naming the kernel as it
+    // goes; a kernel IGA refuses keeps its source locations, and its rows report source
+    // and counts only. With --skip-def-analysis there are no defs, so the rows keep their
+    // Source and Instruction, with an NA Dependency.
     DisassembleKernel(binary, entry.first.second, props);
 
     // The shared functions it calls: its relocations into the void program, then the
@@ -1183,6 +1185,8 @@ class ZeMetricProfiler {
   std::string FormatDependencies(const DefsAndUses& defs,
                                  const std::vector<SourceLocation>& locations,
                                  const UsedBy* instruction) const {
+    // NA when the kernel was not disassembled. With --skip-def-analysis the instruction
+    // is there but its defs_ is empty, so the cell is NA too.
     if (instruction == nullptr) {
       return "NA";
     }

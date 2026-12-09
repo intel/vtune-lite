@@ -508,6 +508,12 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
                 cmd += ['--cmd'] + command[1:]
             
             rc = subprocess.run(cmd, text=True)
+            if rc.returncode == SKIPPED_RETURN_CODE:
+                # The checker cannot run on this machine; its log says why. Printed last, as
+                # the reason the Skipped result shows.
+                checker = os.path.basename(extra_test_prog)
+                print(f"[INFO] {checker} cannot run on this machine; skipped")
+                return SKIPPED_RETURN_CODE
             if rc.returncode != 0:
                 return 1  # extra test prog failed
             else:

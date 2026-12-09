@@ -209,6 +209,26 @@ GPUs. Excludes
 and
 .BR \-\-metric\-sampling .
 .TP
+.B \-\-skip\-def\-analysis
+Skip the dependency analysis behind the stall report's Dependency column and
+the defs of the
+.I .asm
+files, which can take long for large kernels. The report rows keep their
+source and instruction, and their Dependency is
+.BR NA ;
+the defs section of the
+.I .asm
+file of each disassembled kernel reads
+.RB \(lq "// Not computed: disabled with \-\-skip\-def\-analysis" \(rq
+(a kernel IGA could not disassemble reads
+.RB \(lq "// None" \(rq).
+Valid with EU stall sampling
+.RB ( \-\-stall\-sampling ,
+or
+.B \-k \-g EuStallSampling )
+or
+.BR \-\-capture\-assembly .
+.TP
 .B \-\-capture\-assembly
 Write the assembly of every Level Zero kernel the application creates, one
 .I <device_id>.<pid>.<kernel_id>.asm

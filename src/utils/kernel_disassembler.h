@@ -8,7 +8,8 @@
 //
 // DisassembleKernelInstructions() turns a kernel's Gen ISA into IGA's whole-kernel
 // listing, the same as "iga64 -d" prints. ConstructDefsAndUses() reads the listing's
-// defs back as records. HexOffset() prints the stall report's offsets.
+// instructions, and their defs if asked, back as records. HexOffset() prints the
+// stall report's offsets.
 //
 // The padding after a kernel's code decodes as "illegal", so it is cut off first
 // (GenCodeSize(), kernel_extractor.h).
@@ -348,6 +349,9 @@ struct DefsAndUses {
   std::vector<UsedBy> instructions_;
   std::map<uint32_t, size_t> index_by_id_;
   std::map<uint64_t, size_t> index_by_offset_;
+  // The defs were asked for (ConstructDefsAndUses()'s with_defs): the instructions have
+  // ids and defs. Without (--skip-def-analysis), each has its offset and text only.
+  bool with_defs_ = false;
 
   // The instruction with this id, or nullptr.
   const UsedBy* FindById(uint32_t id) const {
@@ -383,17 +387,21 @@ inline int HexDigit(char c) {
 //   /*  #78 [0390]  */ (W)  send.gtwy (1|M0) ... {EOT,I@1,$7} //  #77{r127}; wr:1+0
 //   \______ PRINT_PC ______/                                  \_ PRINT_DEFS _/
 //
-// Every line with the prefix becomes a record, defs or not; other lines are skipped.
-// The prefix has a "#<id>" only with PRINT_DEFS, so a listing made without with_defs
-// gives no records.
+// with_defs says whether the listing was made with_defs (PRINT_DEFS), and is kept in
+// with_defs_. With it, every line whose prefix has a "#<id>" becomes a record, with its
+// defs; a line without one is skipped. Without it, a line becomes a record with its offset
+// and text only (id 0, no defs; a trailing "//" comment only ends the text) if its prefix is
+// exactly "/*", "[<hex>]", "*/" with blanks between, and an instruction follows.
 // The defs are "#<id>{<registers>}" or "IN{<registers>}", separated by ", "; a send's
 // commentary after ";" is dropped, as is anything unrecognised and a def naming the
 // instruction itself.
 //
 // Returns true and fills out_defs if the listing has at least one instruction;
 // otherwise warns and returns false.
-inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_defs) {
+inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_defs,
+                                 bool with_defs) {
   out_defs = DefsAndUses();
+  out_defs.with_defs_ = with_defs;
 
   size_t line_begin = 0;
   while (line_begin < listing.size()) {
@@ -414,18 +422,20 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
       continue;
     }
 
-    // The id, in decimal after "#".
-    const size_t id_begin = line.find('#', prefix_begin);
-    if (id_begin == std::string::npos || id_begin > prefix_end) {
+    // The id, in decimal after "#", only if defs were asked for.
+    const size_t id_begin = with_defs ? line.find('#', prefix_begin) : std::string::npos;
+    const bool has_id = id_begin != std::string::npos && id_begin < prefix_end;
+    // With defs, a line without an id is not an instruction record.
+    if (with_defs && !has_id) {
       continue;
     }
-    size_t at = id_begin + 1;
+    size_t at = has_id ? id_begin + 1 : prefix_begin + 2;
     uint32_t id = 0;
-    while (at < line.size() && line[at] >= '0' && line[at] <= '9') {
+    while (has_id && at < line.size() && line[at] >= '0' && line[at] <= '9') {
       id = id * 10 + static_cast<uint32_t>(line[at] - '0');
       ++at;
     }
-    if (at == id_begin + 1) {
+    if (has_id && at == id_begin + 1) {
       continue;
     }
 
@@ -451,6 +461,19 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
     if (!offset_read) {
       continue;
     }
+    // Without the id, nothing tells an instruction's prefix from another "/* ... */" line,
+    // so only the exact PRINT_PC shape is taken: "/*", an optional "#<id>" (which is not
+    // read), the "[<hex>]", "*/", with nothing but blanks between.
+    if (!has_id) {
+      size_t before = line.find_first_not_of(" \t", prefix_begin + 2);
+      if (before != std::string::npos && line[before] == '#') {
+        before = line.find_first_not_of("0123456789", before + 1);
+        before = (before == std::string::npos) ? before : line.find_first_not_of(" \t", before);
+      }
+      if (before != offset_begin || line.find_first_not_of(" \t", offset_end + 1) != prefix_end) {
+        continue;
+      }
+    }
 
     UsedBy instruction;
     instruction.offset_ = offset;
@@ -473,8 +496,14 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
     }
     const size_t text_last = instruction.text_.find_last_not_of(' ');
     instruction.text_.resize((text_last == std::string::npos) ? 0 : text_last + 1);
+    // Without an id, a prefix with no instruction after it is no record: it must not take
+    // the offset's slot from the instruction itself.
+    if (!has_id && instruction.text_.empty()) {
+      continue;
+    }
 
-    if (comment != std::string::npos) {
+    // Without an id the comment is not defs (e.g. a send's descriptor).
+    if (has_id && comment != std::string::npos) {
       std::string defs = line.substr(comment + 2);
       // Drop a send's commentary, after the first ";".
       const size_t descriptor = defs.find(';');
@@ -535,15 +564,19 @@ inline bool ConstructDefsAndUses(const std::string& listing, DefsAndUses& out_de
     const size_t index = out_defs.instructions_.size();
     out_defs.instructions_.push_back(std::move(instruction));
     // insert(): if an id or offset repeats, the first line wins.
-    out_defs.index_by_id_.insert({id, index});
+    if (has_id) {
+      out_defs.index_by_id_.insert({id, index});
+    }
     out_defs.index_by_offset_.insert({offset, index});
   }
 
   if (out_defs.instructions_.empty()) {
-    std::cerr << "[WARNING] Unable to read the defs of a kernel: the listing names no "
-                 "instruction"
-              << std::endl;
+    std::cerr << "[WARNING] Unable to read the " << (with_defs ? "defs" : "instructions")
+              << " of a kernel: the listing names no instruction" << std::endl;
     return false;
+  }
+  if (!out_defs.with_defs_) {
+    return true;
   }
 
   // Fill the producers' offsets now: a def can name a later instruction (a loop's
