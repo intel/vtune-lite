@@ -445,7 +445,7 @@ scenario = --chrome-kernel-logging --output-format json
 [ze_mutable_cmdlist]
 platform = Linux
 requires = L0
-command  = run_test.py ze_mutable_cmdlist
+command  = run_test.py -e cpp_test/ze_mutable_cmdlist/check_mutations.py ze_mutable_cmdlist
 scenario = --chrome-kernel-logging --output-format json
 
 [ze_counterbased_events]

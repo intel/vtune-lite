@@ -4353,7 +4353,19 @@ class ZeCollector {
     }
 
     ze_result_t status;
-    if (collector->options_.metric_query && iskernel) {
+    // The driver binds the id requested for the next command to the next append it sees.
+    // MetricQueryBegin is a command of its own and goes in before the application's kernel,
+    // so with an id pending it could take the id and leave the kernel unmutable. Do not
+    // instrument such a kernel with a metric query (it is still timed).
+    bool skip_metric_query = false;
+    if (collector->options_.metric_query && iskernel && collector->HasPendingMutableCommandId(command_list)) {
+      static std::atomic<bool> reported(false);
+      if (!reported.exchange(true)) {
+        std::cerr << "[INFO] Metric query is not collected for kernels of mutable command lists" << std::endl;
+      }
+      skip_metric_query = true;
+    }
+    if (collector->options_.metric_query && iskernel && !skip_metric_query) {
       devices_mutex_.lock_shared();
 
       auto it2 = devices_->find(device);
@@ -5650,7 +5662,6 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
-      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5694,7 +5705,6 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
-      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5731,7 +5741,6 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
-      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5765,7 +5774,6 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
-      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -5799,7 +5807,6 @@ class ZeCollector {
     else {
       collector->query_pools_.PutQuery(ze_instance_data.query_);
       collector->event_cache_.ReleaseEvent(*(params->phSignalEvent));
-      collector->DropPendingMutableCommandId(*(params->phCommandList));  // this append left no shadow command
     }
   }
 
@@ -7071,15 +7078,34 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     command_lists_mutex_.unlock();
   }
 
-  // An append that is skipped or fails records no shadow command, so the id requested for it
-  // must not be left pending: it would bind to the next command recorded on the list.
+  // Every command list append consumes the id the application requested for "the next
+  // command" (zeCommandListGetNextCommandIdExp), whether or not the tool recorded a shadow
+  // command for it: the append may be skipped, fail, be captured into a graph or not be a
+  // kernel at all. The generated exit callback of every zeCommandListAppend* calls this after
+  // the collector's own handler (which binds the id in RecordCommand), so an id that is still
+  // pending then belongs to a command with no shadow and must not bind to a later one.
   void DropPendingMutableCommandId(ze_command_list_handle_t command_list) {
-    command_lists_mutex_.lock();
+    command_lists_mutex_.lock_shared();
     auto it = command_lists_.find(command_list);
+    bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
+    command_lists_mutex_.unlock_shared();
+    if (!pending) {
+      return;  // the common case: no lock upgrade on the append path
+    }
+    command_lists_mutex_.lock();
+    it = command_lists_.find(command_list);
     if (it != command_lists_.end()) {
       it->second->has_next_command_id_ = false;
     }
     command_lists_mutex_.unlock();
+  }
+
+  bool HasPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    command_lists_mutex_.lock_shared();
+    auto it = command_lists_.find(command_list);
+    bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
+    command_lists_mutex_.unlock_shared();
+    return pending;
   }
 
   // Applies fn to the shadow command of command_id; false if there is none (the command was

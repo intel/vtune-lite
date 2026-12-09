@@ -726,6 +726,11 @@ def gen_exit_callback(f, func, return_type, submission_func_list, synchronize_fu
       f.write("    " + cb + "(params, result, global_user_data, instance_user_data);\n")
     f.write("  }\n")
 
+  # An append consumes the mutable command id requested for it, recorded or not
+  if func.startswith("zeCommandListAppend") and any(n == "hCommandList" for n, t in params):
+    f.write("\n")
+    f.write("  collector->DropPendingMutableCommandId(*(params->phCommandList));\n")
+
   # Intercept extension API function pointers regardless of collection state,
   # so that extension functions are always intercepted even if collection is
   # enabled later.
