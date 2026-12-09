@@ -99,28 +99,6 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
 * The scripts process only files produced by vtune-lite from applications you
   profiled. They are not designed to parse untrusted input from third parties.
 
-## Agent skill
-
-The agent skill (`skills/vtune-lite/`, see `skills/README.md`) is text only.
-It tells an AI agent how to profile with vtune-lite and how to read the result
-files.
-
-* **The client's approval prompt is the only control.** The agent runs
-  vtune-lite (and therefore your application) and reads the results through
-  its own shell, with your privileges. A model may follow instructions injected
-  into a file, a web page or the application's output. Keep per-command
-  approval on, and read each command before you approve it.
-* **Results are untrusted text and may leave the host.** Kernel names, paths
-  and the host name go into the model's context and, with a cloud-hosted
-  model, off the host.
-* **Run the agent as yourself, not as root or with administrator rights.** On
-  Windows, an ssh login to an administrator account is elevated, so give the
-  agent a standard account. To collect GPU counters on Linux, use the sysctl
-  described under "Settings that widen the attack surface" instead. On
-  Windows, if a counter run needs elevation, start it yourself from an
-  elevated prompt, and stop and end it there too: `--stop` from another
-  account does not reach it.
-
 ## Installation layout
 
 | Path (relative to the install prefix) | Contents |
@@ -130,8 +108,6 @@ files.
 | `bin/*.py` | analysis scripts |
 | `etc/vtune-lite/metrics/` | metric group definitions |
 | `share/doc/vtune-lite/` | `LICENSE`, `SECURITY.md`, this document, `third-party-programs.txt` and the bundled third-party licenses |
-| `share/vtune-lite/skills/vtune-lite/` | the agent skill: `SKILL.md` and `references/` |
-| `share/doc/vtune-lite/skills/README.md` | how to install and use the agent skill |
 
 Install under a prefix writable only by an administrator so the collector
 the tool injects cannot be replaced by another user. Nothing in the layout
