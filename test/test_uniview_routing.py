@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vtune_lite_tools import perfmetrics
@@ -15,12 +15,34 @@ from vtune_lite_tools import view as uniview
 class RoutingTest(unittest.TestCase):
     def test_trace_access_logging_keeps_errors(self):
         handler = object.__new__(uniview.TraceLoadingHttpHandler)
-        with patch.object(uniview.http.server.SimpleHTTPRequestHandler, "log_request") as log:
+        with patch.object(uniview.http.server.BaseHTTPRequestHandler, "log_request") as log:
             handler.log_request(200, 100)
             handler.log_request(304)
             log.assert_not_called()
             handler.log_request(404)
             log.assert_called_once_with(404, '-')
+
+    def test_only_selected_trace_completes_the_request(self):
+        handler = object.__new__(uniview.TraceLoadingHttpHandler)
+        handler.send_error = Mock()
+        handler.send_response = handler.send_header = handler.end_headers = Mock()
+        handler.wfile = io.BytesIO()
+        with tempfile.TemporaryFile() as trace:
+            trace.write(b"selected trace")
+            trace.flush()
+            handler.server = Mock(trace=trace, trace_path="/ticket/trace.json",
+                                  trace_type="application/json", done=False)
+            handler.path = "/"
+            handler.do_GET()
+            handler.send_error.assert_called_once_with(404)
+            self.assertFalse(handler.server.done)
+            self.assertEqual(handler.wfile.getvalue(), b"")
+            handler.path = handler.server.trace_path
+            handler.do_HEAD()
+            self.assertFalse(handler.server.done)
+            handler.do_GET()
+            self.assertTrue(handler.server.done)
+            self.assertEqual(handler.wfile.getvalue(), b"selected trace")
 
     def test_dashboard_is_opt_in(self):
         base = ["vtune-lite-view", "-t", "trace.json", "-m", "metrics.csv"]
@@ -40,11 +62,14 @@ class RoutingTest(unittest.TestCase):
         metrics = root / "metrics.csv"
         metrics.write_text(metrics_header + "\nkernel,100,1\n")
         argv = ["vtune-lite-view", "-t", str(trace), "-m", str(metrics)] + options
-        with patch.object(sys, "argv", argv), patch.object(uniview, "LoadTrace"), patch.object(
+        route = "/test-route/trace.json"
+        with patch.object(sys, "argv", argv), patch.object(
+            uniview, "serve_trace", return_value=contextlib.nullcontext((route, None))
+        ), patch.object(
             perfmetrics, "require_dependencies"
         ), patch.object(perfmetrics, "main") as run, patch.object(perfmetrics, "ParseArguments") as parse:
             self.assertIsNone(uniview.main())
-        run.assert_called_once_with(parse.return_value)
+        run.assert_called_once_with(parse.return_value, trace_route=route)
         return parse.call_args[0][0], str(metrics)
 
     def test_pdf_mode_forwards_stall_options(self):

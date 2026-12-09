@@ -53,8 +53,13 @@ it analyzes it with
 stall sampling data gets a stall report; query and time-based data a metric
 chart according to a view configuration
 .RB ( \-f ).
-When the trace was recorded together with the metrics, the per-kernel links
-in the Perfetto UI lead to the metrics of that kernel instance.
+The viewer authorizes the default browser and opens Perfetto automatically;
+follow the per-kernel metrics links as usual. If the browser does not open,
+use the private start.html link printed in the terminal. To authorize another
+browser profile, open the printed
+.I unlock.html
+file and click its unlock link in that profile. Viewing a trace
+without metrics does not require unlocking.
 .SH OPTIONS
 .TP
 .BI \-t " trace" ", " \-\-trace " trace"

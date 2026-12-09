@@ -1448,9 +1448,20 @@ def ParseMetricsRequest(path):
 
     return "invalid", None
 
-def PerfMetricsHTTPServer(args, metrics_info):
+def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
+    from vtune_lite_tools import metrics_access
+    key = metrics_access.new_key()
+    prefix = metrics_access.private_route(key) + "/"
     try:
         class PerfMetricsRequestHandler(BaseHTTPRequestHandler):
+            # A browser can preconnect without sending headers. Do not let an
+            # idle loopback socket monopolize the single-threaded PDF renderer.
+            timeout = 5
+
+            def log_request(self, code="-", size="-"):
+                # The private route is a bearer credential.
+                pass
+
             def _send_invalid(self):
                 self.send_header('Content-type', 'text/plain')
                 self.end_headers()
@@ -1459,8 +1470,22 @@ def PerfMetricsHTTPServer(args, metrics_info):
             def do_GET(self):
                 if (self.client_address[0] != "127.0.0.1"):
                     return
-                status, request = ParseMetricsRequest(self.path)
+                if not self.path.startswith(prefix):
+                    if self.path.startswith("/_vtl/"):
+                        self.send_error(403)
+                        return
+                    body = metrics_access.BRIDGE.encode("utf-8")
+                    self.send_response(200 if self.path == "/_unlock" else 403)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                status, request = ParseMetricsRequest("/" + self.path[len(prefix):])
                 if (status == "ignore"):
+                    self.send_response(204)
+                    self.end_headers()
                     return
 
                 self.send_response(200)
@@ -1554,13 +1579,14 @@ def PerfMetricsHTTPServer(args, metrics_info):
             if (tmpdir is not None):
                 tmpdir.cleanup()
 
-        httpd.serve_forever()
+        with httpd, metrics_access.unlock_link(key, 8000, https=args.https, trace_path=trace_route):
+            httpd.serve_forever()
 
     except KeyboardInterrupt:
         print("Goodbye!")
         return
 
-def main(args):
+def main(args, *, trace_route=None):
     try:
         metrics_info = MetricsInfo(input_path=args.input,
                                    is_result_directory=args.result_dir)
@@ -1590,7 +1616,7 @@ def main(args):
     if ((args.https == True) or (args.http == True)):
         print("No output to file")
         print("Options -o/--output, -r/--report, -k/--kernel, -i/--instance and -d/--device are ignored if they are present")
-        PerfMetricsHTTPServer(args, metrics_info)
+        PerfMetricsHTTPServer(args, metrics_info, trace_route=trace_route)
         return
 
     if (args.output is None):

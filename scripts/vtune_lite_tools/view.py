@@ -7,7 +7,10 @@
 import argparse
 import http.server
 import os
-import socketserver
+import secrets
+import shutil
+import threading
+from contextlib import contextmanager, ExitStack
 import sys
 import webbrowser
 import json
@@ -61,40 +64,72 @@ def ParseArguments():
          
     return args
 
-class TraceLoadingHttpHandler(http.server.SimpleHTTPRequestHandler):
+class TraceLoadingHttpHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 5
+
     def log_request(self, code='-', size='-'):
         if isinstance(code, int) and code >= 400:
             super().log_request(code, size)
 
     def end_headers(self):
         self.send_header('Access-Control-Allow-Origin',  'https://ui.perfetto.dev')
-        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Cache-Control', 'no-store')
         super().end_headers()
 
-    def do_GET(self):
-      super().do_GET()
-      self.server.done = True
+    def _trace_headers(self):
+        if self.path != self.server.trace_path:
+            self.send_error(404)
+            return False
+        self.send_response(200)
+        self.send_header('Content-Type', self.server.trace_type)
+        self.send_header('Content-Length', str(os.fstat(self.server.trace.fileno()).st_size))
+        self.end_headers()
+        return True
 
-    def do_POST(self):
-        pass    # do nothing
+    def do_HEAD(self):
+        self._trace_headers()
+
+    def do_GET(self):
+        if self._trace_headers():
+            self.server.trace.seek(0)
+            shutil.copyfileobj(self.server.trace, self.wfile)
+            self.server.done = True
+
+@contextmanager
+def serve_trace(tracefile):
+    port = 9001    # perfetto likes 9001
+    with open(tracefile, 'rb') as trace, http.server.HTTPServer(
+        ('127.0.0.1', port), TraceLoadingHttpHandler
+    ) as httpd:
+        is_json = Path(tracefile).suffix.lower() == '.json'
+        httpd.trace = trace
+        httpd.trace_type = 'application/json' if is_json else 'application/octet-stream'
+        httpd.trace_path = f"/{secrets.token_urlsafe(32)}/trace.{'json' if is_json else 'pftrace'}"
+        httpd.done = False
+        httpd.timeout = 0.25
+        stop = threading.Event()
+
+        def deliver():
+            try:
+                while not httpd.done and not stop.is_set():
+                    httpd.handle_request()
+            finally:
+                httpd.server_close()
+                trace.close()
+
+        worker = threading.Thread(target=deliver)
+        worker.start()
+        try:
+            yield httpd.trace_path, worker
+        finally:
+            stop.set()
+            worker.join()
+
 
 def LoadTrace(tracefile):
-    port = 9001    # perfetto likes 9001
-    path = os.path.abspath(tracefile)
-    fname = os.path.basename(path)
-    cwd = os.getcwd()     # save current working directory
-    try:
-        os.chdir(os.path.dirname(path))
-        socketserver.TCPServer.allow_reuse_address = True
-        with socketserver.TCPServer(('127.0.0.1', port), TraceLoadingHttpHandler) as httpd:
-            address = f'https://ui.perfetto.dev/#!/?url=http://127.0.0.1:{port}/{fname}'
-            webbrowser.open_new_tab(address)
-        
-            httpd.done = None
-            while httpd.done is None:
-                httpd.handle_request()
-    finally:
-        os.chdir(cwd)    # restore current working directory
+    with serve_trace(tracefile) as (path, worker):
+        webbrowser.open_new_tab(f'https://ui.perfetto.dev/#!/?url=http://127.0.0.1:9001{path}')
+        worker.join()
 
 def get_trace_file_path(args):
     if args.result_dir:
@@ -294,18 +329,21 @@ def main():
 
     dbs = None
     perfdashboard = None
+    servers = ExitStack()
     try:
+        if not metrics_files_paths:
+            LoadTrace(trace_file_path)
+            return
+        trace_route, _ = servers.enter_context(serve_trace(trace_file_path))
         if args.dashboard and metrics_files_paths:
             if len(metrics_files_paths) > 1:
                 print("--dashboard option is not supported with multi metrics files in a result directory")
                 return 1
             from vtune_lite_tools import perfdashboard
             dbs = perfdashboard.start_server_process(
-                first_metrics_file, trace = trace_file_path, eustall = eustall)
+                first_metrics_file, trace=trace_file_path, eustall=eustall, trace_route=trace_route)
             if dbs is None:
                 return 1
-
-        LoadTrace(trace_file_path)
 
         if dbs is not None and perfdashboard is not None:
             return perfdashboard.wait_for_exit(dbs)
@@ -341,7 +379,7 @@ def main():
             else:
                 options.append(str(metrics_files_paths[0]))
 
-            apm.main(apm.ParseArguments(options))
+            apm.main(apm.ParseArguments(options), trace_route=trace_route)
     except (OSError, ValueError) as error:
         print(f"Error: {error}")
         return 1
@@ -351,6 +389,7 @@ def main():
     finally:
         if perfdashboard is not None and dbs is not None:
             perfdashboard.stop_owned_process(dbs)
+        servers.close()
 
 if __name__ == '__main__':
     sys.exit(main())
