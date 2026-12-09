@@ -394,7 +394,7 @@ def init_eustall_from_csv_path(csv_path):
             pid=session_argument("pid"), kernel_id=session_argument("kernel_id"),
         )
     except Exception as exc:
-        print(f'Error loading EU stall CSV from {csv_path}: {exc}')
+        print(f'Error loading EU stall CSV from {csv_path}: {exc}', file=sys.stderr)
         eustall_status.text = "Could not load EU stall samples for this selection. See the server log for details."
         return False
 
@@ -1154,6 +1154,7 @@ import logging
 import os
 import socket
 import subprocess
+import secrets
 import time
 import warnings
 from urllib.parse import urlencode
@@ -1163,9 +1164,10 @@ from bokeh.application.handlers.script import ScriptHandler
 from bokeh.core.validation import silence
 from bokeh.core.validation.warnings import EMPTY_LAYOUT
 from bokeh.server.server import Server
+from bokeh.server.auth_provider import AuthProvider
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
-from tornado.web import RequestHandler
+from tornado.web import HTTPError, RequestHandler
 
 
 APP = "perfdashboard"           # name of the dashboard application
@@ -1195,7 +1197,13 @@ def stop_owned_process(proc):
             proc.wait(timeout=5)
 
 
-class KernelLinkHandler(RequestHandler):
+class MetricsHandler(RequestHandler):
+    def set_default_headers(self):
+        self.set_header("Cache-Control", "no-store")
+        self.set_header("Referrer-Policy", "no-referrer")
+
+
+class KernelLinkHandler(MetricsHandler):
     # Redirects a kernel's metrics link, /<host>/<device>/<pid>/<kernel id>/<global instance id>
     # (MetricsLink in src/chromelogger.h), to the dashboard. Host and device are not
     # forwarded: the dashboard serves one process's metrics file.
@@ -1209,7 +1217,7 @@ class KernelLinkHandler(RequestHandler):
         self.redirect(self.settings["metrics_route"] + "?" + query)
 
 
-class LegacyKernelLinkHandler(RequestHandler):
+class LegacyKernelLinkHandler(MetricsHandler):
     # A link written before the ids (UNITRACEI-203), /<kernel name>/<instance>[/<device>]:
     # the dashboard then finds the kernel by name, as it did.
     def get(self, kernel_name, instance, device=None):
@@ -1221,13 +1229,34 @@ class LegacyKernelLinkHandler(RequestHandler):
         self.redirect(self.settings["metrics_route"] + "?" + query)
 
 
-class MetricsUnlockHandler(RequestHandler):
+class MetricsUnlockHandler(MetricsHandler):
     def get(self):
         if self.request.path != "/_unlock":
             self.set_status(403)
-        self.set_header("Cache-Control", "no-store")
-        self.set_header("Referrer-Policy", "no-referrer")
         self.write(metrics_access.BRIDGE)
+
+    def post(self):
+        supplied = self.request.headers.get("X-VTune-Grant", "").encode()
+        if self.request.path != "/_unlock" or not secrets.compare_digest(supplied, self.settings["metrics_grant"]):
+            raise HTTPError(403)
+        self.set_status(204)
+
+
+class DashboardAuth(AuthProvider):
+    login_url = "/_unlock"
+
+    @property
+    def get_user_async(self):
+        return self.authorize
+
+    async def authorize(self, handler):
+        handler.set_header("Referrer-Policy", "no-referrer")
+        handler.set_header("Cache-Control", "no-store")
+        parts = handler.request.path.split("/", 3)
+        if not (len(parts) == 4 and parts[1] == "_vtl"
+                and secrets.compare_digest(parts[2].encode(), handler.settings["metrics_grant"])):
+            raise HTTPError(403)
+        return "viewer"
 
 
 def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key):
@@ -1248,6 +1277,8 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key):
     return Server(
         {prefix + ROUTE: Application(handler)},
         metrics_route=prefix + ROUTE,
+        metrics_grant=key.encode(),
+        auth_provider=DashboardAuth(),
         # Access logs must not include the per-launch capability in the URL.
         log_function=lambda h: logging.getLogger(__name__).debug(
             "%s %s", h.request.method, h.get_status()),
@@ -1260,7 +1291,7 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key):
         extra_patterns=[
             (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
             (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
-            (r"/(?!_vtl/|static/).*", MetricsUnlockHandler),
+            (r"/(?!_vtl/|static/|favicon\.ico$).*", MetricsUnlockHandler),
         ],
     )
 
@@ -1275,7 +1306,8 @@ def run_server(args, port=DEFAULT_PORT):
         server.start()
         print(f"Server ready at {dashboard_url(port)}", flush=True)
         print("Press Ctrl+C to exit.", flush=True)
-        with metrics_access.unlock_link(key, port, trace_path=os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None)):
+        with metrics_access.unlock_link(key, port, trace_path=os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None),
+                                        directory=os.environ.pop("VTUNE_LITE_VIEW_PRIVATE_DIR", None)):
             if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
                 loop.run_in_executor(None, lambda: prewarm_session(port, key=key))
             loop.start()
@@ -1300,7 +1332,7 @@ def dashboard_url(port=DEFAULT_PORT):
 
 
 def start_server_process(metrics, trace=None, eustall=False,
-                         port=DEFAULT_PORT, timeout=30, prewarm=True, trace_route=None):
+                         port=DEFAULT_PORT, timeout=30, prewarm=True, trace_route=None, directory=None):
     """Serve metrics in a child process and return its handle, None if it fails.
 
     The child is this file, run as the program of the command line parse_arguments()
@@ -1316,6 +1348,8 @@ def start_server_process(metrics, trace=None, eustall=False,
     env = {**os.environ, "VTUNE_LITE_DASHBOARD_PREWARM": str(int(prewarm))}
     if trace_route is not None:
         env["VTUNE_LITE_VIEW_TRACE_ROUTE"] = trace_route
+    if directory is not None:
+        env["VTUNE_LITE_VIEW_PRIVATE_DIR"] = os.fspath(directory)
     proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, env=env)
 
     for _ in range(2 * timeout):        # wait in steps of half a second
@@ -1336,11 +1370,7 @@ def start_server_process(metrics, trace=None, eustall=False,
 
 
 def prewarm_session(port=DEFAULT_PORT, timeout=60, *, key):
-    """Block until the server has built its first session.
-
-    This loads the metric data and populates the widgets before the viewer of the
-    event trace opens, so that the first kernel a user clicks renders at once.
-    """
+    """Best-effort background warm-up; opening the trace does not wait for it."""
     try:
         # Connect directly: never forward the private route to a proxy or redirect.
         from http.client import HTTPConnection

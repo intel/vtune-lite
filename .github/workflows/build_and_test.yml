@@ -129,7 +129,7 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           source fuzz_venv/bin/activate
           python ./security_runtime_test.py
-          python -m unittest test_dashboard_bridge test_mergetrace_cli
+          python -m unittest test_dashboard_bridge test_dashboard_data test_uniview_routing test_metrics_access test_mergetrace_cli
           python ./result_dir_layout_test.py
           python ./installed_readme_test.py --install-dir ../install_dir
           python ./installed_layout_test.py --install-dir ../install_dir
@@ -248,6 +248,7 @@ jobs:
           @echo off
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           rem cmd reports only the last command's status, so fail on each suite.
+          python -m unittest test_metrics_access || exit /b 1
           python ./security_runtime_test.py || exit /b 1
           python ./result_dir_layout_test.py || exit /b 1
           python ./installed_readme_test.py --install-dir ..\install_dir || exit /b 1
