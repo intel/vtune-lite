@@ -20,12 +20,50 @@ permissions:
 
 jobs:
 
+  changes:
+    # Decides whether a PR touches anything that affects the build or the tests.
+    # Docs, security/SDL documents, bot workflows and repo metadata skip the
+    # (GPU) build matrix; pushes to master and manual runs always build.
+    name: Build needed?
+    runs-on: ${{ vars.AI_REVIEW_RUNNER }}
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.filter.outputs.build }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "not a pull request: build"; exit 0
+          fi
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Files that do not influence the build or the test results.
+          skip='^(doc/|.*\.md$|LICENSE$|CODE_OF_CONDUCT\.md$|SECURITY\.md$|CONTRIBUTING\.md$|third-party-programs\.txt$|\.gitignore$|bandit\.yaml$|\.github/dependabot\.yml$|\.github/CODEOWNERS$|\.github/workflows/ai_review\.yml$|\.github/workflows/dco\.yml$|\.github/workflows/security_validation_nightly\.yml$|\.github/workflows/dependency_submission\.yml$|\.github/workflows/coverity\.yml$|\.github/workflows/binary_scan\.yml$)'
+          changed=$(git diff --name-only "$BASE...$HEAD")
+          echo "changed files:"; echo "$changed" | sed 's/^/  /'
+          need=$(echo "$changed" | grep -Ev "$skip" || true)
+          if [ -n "$need" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "build-relevant:"; echo "$need" | sed 's/^/  /'
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "only non-build files changed: skipping the build matrix"
+          fi
+
   vtune-lite-build-and-test:
     name: Test vtune-lite ${{ matrix.os_id }} ${{ matrix.tags }}
 
     timeout-minutes: 20
 
-    if: vars.VTUNE_LITE_RUN_TESTS == 1
+    needs: changes
+    if: vars.VTUNE_LITE_RUN_TESTS == 1 && needs.changes.outputs.build == 'true'
 
     runs-on: ${{ fromJSON(matrix.tags) }}
 
@@ -167,7 +205,8 @@ jobs:
 
     timeout-minutes: 20
 
-    if: vars.VTUNE_LITE_RUN_TESTS == 1
+    needs: changes
+    if: vars.VTUNE_LITE_RUN_TESTS == 1 && needs.changes.outputs.build == 'true'
 
     runs-on: [self-hosted, Windows, pti, ARC]
 

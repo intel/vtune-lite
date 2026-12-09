@@ -98,6 +98,11 @@ Several tickets can be listed, separated by commas:
 [ABC-123, ABC-124] <short description of the change>
 ```
 
+Pull requests that only touch documentation, security/SDL documents, bot
+workflows or repository metadata (see the `changes` job in
+`.github/workflows/build_and_test.yml`) skip the build-and-test matrix; the
+`Build needed?` check still reports success so the pull request can be merged.
+
 See the README for how to build and run the tests. 
 ## Branches, tags and releases
 
