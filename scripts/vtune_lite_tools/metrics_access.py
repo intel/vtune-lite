@@ -172,8 +172,8 @@ def _posix_mkdir(parent, name):
 
 
 @contextmanager
-def private_directory():
-    """Own a fresh browser-visible directory, optionally on behalf of a child."""
+def private_directory(*, home_only=False):
+    """Own a fresh private directory; TLS keys must stay under the user's home."""
     # A non-hidden directory under home is also visible to typical snap
     # browser home interfaces (unlike /tmp or a hidden ~/.cache directory).
     name = _DIR_PREFIX + secrets.token_hex(16)
@@ -184,6 +184,8 @@ def private_directory():
         try:
             directory = _posix_mkdir(Path.home(), name)
         except OSError as error:
+            if home_only:
+                raise
             if not isinstance(error, PermissionError) and error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EROFS):
                 raise
             directory = _posix_mkdir(Path(tempfile.gettempdir()), name)

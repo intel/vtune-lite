@@ -1288,10 +1288,17 @@ def GenerateSelfSignedCertificate(cert, key):
 @contextmanager
 def metrics_certificate(cert=None, key=None):
     if cert is None and key is None:
-        with tempfile.TemporaryDirectory() as directory:
+        from vtune_lite_tools.metrics_access import private_directory
+        with private_directory(home_only=True) as directory:
             cert = os.path.join(directory, "selfsigned.crt")
             key = os.path.join(directory, "private.key")
+            # Set permissions before OpenSSL writes any key material.
+            with os.fdopen(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o600)
             GenerateSelfSignedCertificate(cert, key)
+            if os.name == "posix":
+                os.chmod(cert, 0o600)
             yield cert, key
     elif cert and key:
         yield cert, key

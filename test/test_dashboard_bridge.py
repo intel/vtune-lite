@@ -3,6 +3,8 @@ import asyncio
 import http.client
 import io
 import ipaddress
+import os
+import stat
 import socket
 import ssl
 import sys
@@ -172,6 +174,26 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([str(item.message) for item in caught], [
             "Other Bokeh warning", "reference already known 'p1358'",
         ])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX key permissions")
+    def test_generated_tls_key_is_private_and_never_falls_back_to_tmp(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
+            previous = os.umask(0)
+            try:
+                with analyzeperfmetrics.metrics_certificate() as (cert, key):
+                    key = Path(key)
+                    self.assertEqual(key.parent.parent, Path(home).resolve())
+                    self.assertEqual(stat.S_IMODE(key.parent.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+                    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+                self.assertFalse(key.parent.exists())
+            finally:
+                os.umask(previous)
+            with patch.object(Path, "home", return_value=Path(home) / "missing"), \
+                    patch.object(analyzeperfmetrics, "GenerateSelfSignedCertificate") as generate:
+                with self.assertRaises(OSError), analyzeperfmetrics.metrics_certificate():
+                    self.fail("TLS key generated outside the user home")
+                generate.assert_not_called()
 
     def test_dashboard_https_unlock_and_secure_websocket(self):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
