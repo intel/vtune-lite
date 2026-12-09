@@ -146,6 +146,10 @@ and process the metrics files in it.
 .BR \-q ", " \-\-http
 Start the HTTP server on localhost:8000 that answers the per-kernel metrics
 links of a trace opened in the Perfetto UI.
+For HTTP or HTTPS, open the private
+.I unlock.html
+file printed at startup and click the unlock link in your metrics browser.
+Do this once per launch; writing a PDF directly does not require it.
 .TP
 .BR \-p ", " \-\-https
 Start the same server over HTTPS (for links recorded by older versions);

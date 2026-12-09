@@ -376,7 +376,11 @@ If metric query (**--metric-query [-q]**) or metric sampling (**--metric-samplin
     
 ![Performance Metrics Through Event Trace!](/doc/images/perfmetricstrace.png)
     
-Once you click the link next to **metrics:** in the **"Arguments"**, another browser window is opened:
+**No separate sign-in is needed in the default browser.** `vtune-lite-view` authorizes that browser for the current run and opens Perfetto. Select a kernel and follow **Arguments → metrics** to open its PDF report or interactive dashboard (`--dashboard`).
+
+If the browser does not open automatically, open the private `start.html` link printed in the terminal. To unlock another browser profile or a standalone metrics server, open the printed `unlock.html` link there and click **Unlock VTune Lite metrics for this browser**. Keep the files and unlocked URLs private; they grant access only for that run.
+
+Viewing a trace without metrics (`vtune-lite-view -t …`) and generating a PDF directly with `vtune-lite-perfmetrics -o …` do not require this step.
 
 ![Performance Metrics Browser Window!](/doc/images/perfmetricsbrowser.png)
 

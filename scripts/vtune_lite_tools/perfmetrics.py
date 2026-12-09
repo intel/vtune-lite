@@ -17,6 +17,8 @@ import shlex
 import subprocess
 import argparse
 import tempfile
+import secrets
+from contextlib import ExitStack
 
 # pandas and matplotlib are needed for the analysis, not for importing this module
 # or for --help: a missing one is reported when the analysis starts
@@ -1448,9 +1450,30 @@ def ParseMetricsRequest(path):
 
     return "invalid", None
 
-def PerfMetricsHTTPServer(args, metrics_info):
+def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
+    from vtune_lite_tools import metrics_access
+    grant = metrics_access.new_key()
     try:
         class PerfMetricsRequestHandler(BaseHTTPRequestHandler):
+            # A browser can preconnect without sending headers. Do not let an
+            # idle loopback socket monopolize the single-threaded PDF renderer.
+            timeout = 5
+
+            def log_request(self, code="-", size="-"):
+                # The private route is a bearer credential.
+                pass
+
+            def end_headers(self):
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                super().end_headers()
+
+            def do_POST(self):
+                candidate = self.headers.get("X-VTune-Grant", "").encode()
+                valid = self.path == "/_unlock" and secrets.compare_digest(candidate, grant.encode())
+                self.send_response(204 if valid else 403)
+                self.end_headers()
+
             def _send_invalid(self):
                 self.send_header('Content-type', 'text/plain')
                 self.end_headers()
@@ -1459,8 +1482,22 @@ def PerfMetricsHTTPServer(args, metrics_info):
             def do_GET(self):
                 if (self.client_address[0] != "127.0.0.1"):
                     return
-                status, request = ParseMetricsRequest(self.path)
+                parts = self.path.split("/", 3)
+                if not (len(parts) == 4 and parts[1] == "_vtl"
+                        and secrets.compare_digest(parts[2].encode(), grant.encode())):
+                    if self.path.startswith("/_vtl/"):
+                        self.send_error(403)
+                        return
+                    body = metrics_access.BRIDGE.encode("utf-8")
+                    self.send_response(200 if self.path == "/_unlock" else 403)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                status, request = ParseMetricsRequest("/" + parts[3])
                 if (status == "ignore"):
+                    self.send_response(204)
+                    self.end_headers()
                     return
 
                 self.send_response(200)
@@ -1502,6 +1539,7 @@ def PerfMetricsHTTPServer(args, metrics_info):
                         try:
                             self.send_header('Content-type', 'application/pdf')
                             self.end_headers()
+                            self.connection.settimeout(None)
                             self.wfile.write(buf.read())
                         except BrokenPipeError:
                             print("Try again please")
@@ -1519,54 +1557,36 @@ def PerfMetricsHTTPServer(args, metrics_info):
                     self.wfile.write(b'No metric data collected or no metrics specified')
 
         # matplotlib does not like ThreadingHTTPServer
-        httpd = HTTPServer(('localhost', 8000), PerfMetricsRequestHandler)
-
-        if (args.https == True):
-            cert = args.certificate
-            key = args.key
-            tmpdir = None
-            if ((cert == None) and (key == None)):
-                # generate a self signed certificate
-                print("No certificate or private key is provided.")
-                print("Generating a self-signed certificate...")
-                tmpdir = tempfile.TemporaryDirectory()
-                cert = os.path.join(tmpdir.name, "selfsigned.crt")
-                key = os.path.join(tmpdir.name, "private.key")
-                GenerateSelfSignedCertificate(cert, key)
-            else:
-                if (cert is None):
-                    print("Certificate file is missing")
-                    return
-                if (key is None):
-                    print("Private key file is missing")
-                    return
-
-                if (os.path.isfile(cert) == False):
-                    print("Certificate file " + cert + " does not exist")
-                    return
-                if (os.path.isfile(key) == False):
-                    print("Private key file " + key + " does not exist")
-                    return
-
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(cert, key)
-            httpd.socket = context.wrap_socket(httpd.socket, server_side = True)
-            if (tmpdir is not None):
-                tmpdir.cleanup()
-
-        httpd.serve_forever()
+        with HTTPServer(('localhost', 8000), PerfMetricsRequestHandler) as httpd:
+            if args.https:
+                cert, tls_key = args.certificate, args.key
+                with ExitStack() as files:
+                    if cert is None and tls_key is None:
+                        print("Generating a self-signed certificate...")
+                        directory = files.enter_context(tempfile.TemporaryDirectory())
+                        cert = os.path.join(directory, "selfsigned.crt")
+                        tls_key = os.path.join(directory, "private.key")
+                        GenerateSelfSignedCertificate(cert, tls_key)
+                    elif not cert or not tls_key:
+                        print("HTTPS requires both a certificate and a private key", file=sys.stderr)
+                        return 1
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    context.load_cert_chain(cert, tls_key)
+                    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+            with metrics_access.unlock_link(grant, 8000, https=args.https, trace_path=trace_route):
+                httpd.serve_forever()
 
     except KeyboardInterrupt:
         print("Goodbye!")
         return
 
-def main(args):
+def main(args, *, trace_route=None):
     try:
         metrics_info = MetricsInfo(input_path=args.input,
                                    is_result_directory=args.result_dir)
     except Exception as e:
         print(f"Error: {e}")
-        return
+        return 1 if trace_route else None
 
     if (args.list == True):
         metrics_info.print_data(args.output)
@@ -1581,7 +1601,7 @@ def main(args):
 
     if (metric_ylabel_match == False):
         print("Number of metric sets does not match number of Y labels")
-        return
+        return 1 if trace_route else None
 
     if ((args.https == True) and (args.http == True)):
         print("Options -p and -q cannot be used at the same time")
@@ -1590,8 +1610,7 @@ def main(args):
     if ((args.https == True) or (args.http == True)):
         print("No output to file")
         print("Options -o/--output, -r/--report, -k/--kernel, -i/--instance and -d/--device are ignored if they are present")
-        PerfMetricsHTTPServer(args, metrics_info)
-        return
+        return PerfMetricsHTTPServer(args, metrics_info, trace_route=trace_route)
 
     if (args.output is None):
         print("Error: -o/--output is missing")

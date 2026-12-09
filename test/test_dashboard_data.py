@@ -10,6 +10,13 @@ from vtune_lite_tools import perfdashboard as app
 
 
 class DataTest(unittest.TestCase):
+    def test_eustall_error_does_not_echo_input(self):
+        with patch.object(app, "read_metrics", side_effect=ValueError("private query detail")), \
+             patch.object(app, "eustall_status") as status, patch("builtins.print"):
+            self.assertFalse(app.init_eustall_from_csv_path("metrics.csv"))
+            self.assertIn("Could not load", status.text)
+            self.assertNotIn("private query detail", status.text)
+
     def test_counter_columns_require_units(self):
         frame = app.pd.DataFrame({
             "ContextID": [1], "SourceID": [2], "ReportReason": [3],
