@@ -102,10 +102,18 @@ macro(FindHeadersPath TARGET L0_GEN_SCRIPT GEN_FILE_NAME custom_target)
   if (NOT _ext_l0_inc)
     set(_ext_l0_inc "${CMAKE_BINARY_DIR}")
   endif()
+  # Regenerate when the parsed headers change (vendored OpenCL tracing headers,
+  # installed or staged extension headers, loader headers); the staged copies
+  # do not exist yet at the first configure, so only existing files are listed.
+  file(GLOB _gen_inputs "${OCL_DIR_PATH}/*.h" "${_ext_l0_inc}/level_zero/*.h"
+       "${_ext_l0_inc}/level_zero/driver_experimental/zex_*.h"
+       "${L0_INC_PATH}/level_zero/*.h" "${L0_INC_PATH}/level_zero/layers/*.h")
   add_custom_target(${custom_target} ALL
                     DEPENDS ${L0_GEN_INC_PATH}/${GEN_FILE_NAME})
   add_custom_command(OUTPUT ${L0_GEN_INC_PATH}/${GEN_FILE_NAME}
-                     COMMAND "${Python_EXECUTABLE}" ${L0_GEN_SCRIPT} ${L0_GEN_INC_PATH} "${L0_INC_PATH}/level_zero" "${OCL_DIR_PATH}" "${_ext_l0_inc}/level_zero")
+                     COMMAND "${Python_EXECUTABLE}" ${L0_GEN_SCRIPT} ${L0_GEN_INC_PATH} "${L0_INC_PATH}/level_zero" "${OCL_DIR_PATH}" "${_ext_l0_inc}/level_zero"
+                     DEPENDS ${L0_GEN_SCRIPT} "${PROJECT_SOURCE_DIR}/scripts/parse_l0_headers.py" ${_gen_inputs}
+                     VERBATIM)
   target_include_directories(${TARGET}
     PUBLIC "${L0_GEN_INC_PATH}")
   add_dependencies(${TARGET}
@@ -331,7 +339,7 @@ FindHeadersPath(vtune_lite_tool "${PROJECT_SOURCE_DIR}/scripts/gen_l0_loader.py"
 add_dependencies(gen_l0_loader_header vtune_lite_compute_runtime_headers)
 # gen_tracing_header needs extensions from vtune_lite_compute_runtime_headers for extension API tracing
 add_dependencies(gen_tracing_header vtune_lite_compute_runtime_headers)
-# gen_common_header needs CL tracing headers from vtune_lite_compute_runtime_headers
+# gen_common_header needs the Level Zero extension headers staged by vtune_lite_compute_runtime_headers
 add_dependencies(gen_common_header vtune_lite_compute_runtime_headers)
 
 target_include_directories(vtune_lite_tool PRIVATE "${L0_INC_PATH}")
@@ -626,7 +634,8 @@ install(FILES ${PROJECT_SOURCE_DIR}/third-party-programs.txt
         COMPONENT VtuneLite_Runtime)
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/
         DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/third_party
-        COMPONENT VtuneLite_Runtime)
+        COMPONENT VtuneLite_Runtime
+        PATTERN "include" EXCLUDE)  # license and version records only, not the vendored headers
 # README.md, generated into the build tree so that the open-source release can
 # install it without the text marked for removal, and the images, the ITT guide
 # and the example files it refers to, under the same paths as in the

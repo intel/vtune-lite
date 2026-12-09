@@ -202,12 +202,9 @@ def main():
 
   l0_path = sys.argv[2]
 
-  # Where the Level Zero driver extension headers (driver_experimental/zex_*.h)
-
-  # are when the loader headers in l0_path do not carry them: the installed
-
-  # driver package or the copies staged in the build tree.
-
+  # The Level Zero driver extension headers (driver_experimental/zex_*.h): the
+  # installed driver package or the copies staged in the build tree. They take
+  # precedence over any in l0_path (see find_extension_headers).
   ext_l0_path = sys.argv[4] if len(sys.argv) > 4 else os.path.join(dst_path, "level_zero")
   if not os.path.exists(l0_path):
     print(f"Error: Level Zero include path does not exist: {l0_path}")

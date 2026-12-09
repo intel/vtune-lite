@@ -18,22 +18,21 @@
 #   -DVTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR=<path>
 #                                      compute-runtime source tree to take the
 #                                      Level Zero driver extension headers from
-#                                      when they are not installed, instead of
-#                                      cloning it.
+#                                      (wins over installed headers and cloning).
 
 # Pinned and minimum versions of every third-party dependency.
 include("${CMAKE_CURRENT_LIST_DIR}/ThirdPartyVersions.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/FetchGit.cmake")
 
 set(VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR "" CACHE PATH
-  "compute-runtime source tree to take headers from instead of cloning it")
+  "compute-runtime source tree to take the Level Zero driver extension headers from, instead of installed ones or a clone")
 
 # Set <out_var> to the include directory that provides <header> and declares
 # <symbol>, or to "" if there is none. The symbol tells a new enough header from
 # an older installed one.
 function(VtuneLiteFindSystemHeader out_var header symbol)
   set(${out_var} "" PARENT_SCOPE)
-  find_path(_inc_dir NAMES ${header} PATHS ENV CPATH NO_CACHE)
+  find_path(_inc_dir NAMES ${header} HINTS ENV CPATH NO_CACHE)
   if (_inc_dir)
     file(STRINGS "${_inc_dir}/${header}" _found REGEX "${symbol}" LIMIT_COUNT 1)
     if (_found)
@@ -205,12 +204,12 @@ endmacro()
 # Level Zero and OpenCL packages do not provide.
 #
 # Level Zero driver extensions (ze_intel_gpu.h, ze_stypes.h, ze_intel_results.h,
-# zet_intel_gpu_metric.h, driver_experimental/zex_*.h): the installed ones are
-# used when the driver's development package (libze-intel-gpu-dev on deb,
-# intel-level-zero-gpu-devel on rpm) is on the include path and new enough
-# (declares zetIntelMetricTypeIpBitsExp). Otherwise they are copied into the
-# build tree from the source tree given by VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR if
-# set, else from a clone of the revision COMPUTE_RUNTIME_COMMIT
+# zet_intel_gpu_metric.h, driver_experimental/zex_*.h): taken from the source
+# tree given by VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR if set; else the installed
+# ones when the driver's development package (libze-intel-gpu-dev on deb,
+# intel-level-zero-gpu-devel on rpm) is on the include path, complete, and new
+# enough (declares zetIntelMetricTypeIpBitsExp); else copied into the build tree
+# from a clone of the revision COMPUTE_RUNTIME_COMMIT
 # (cmake/ThirdPartyVersions.cmake).
 #
 # OpenCL tracing headers (CL/tracing_api.h, CL/tracing_types.h,
@@ -225,23 +224,54 @@ macro(VtuneLiteGetComputeRuntimeHeaders TARGET)
   # Resolve the Level Zero extension headers once; the macro may be called for
   # several targets.
   if (NOT TARGET vtune_lite_compute_runtime_headers)
+    # ze_loader.h includes driver_experimental/zex_api.h, so a package without it
+    # is incomplete.
     set(_cr_l0_headers ze_stypes.h ze_intel_gpu.h ze_intel_results.h zet_intel_gpu_metric.h
-                       driver_experimental/zex_graph.h)
-    VtuneLiteFindSystemHeader(_cr_sys_inc level_zero/zet_intel_gpu_metric.h
-      "zetIntelMetricTypeIpBitsExp")
-    foreach(_header ${_cr_l0_headers})
-      if (_cr_sys_inc AND NOT EXISTS "${_cr_sys_inc}/level_zero/${_header}")
-        set(_cr_sys_inc "")
+                       driver_experimental/zex_api.h driver_experimental/zex_graph.h)
+    # The copies an earlier configure of this build tree staged. Removed when the
+    # installed headers are used: ${CMAKE_BINARY_DIR} is an explicit include
+    # directory and would shadow them. The OpenCL tracing headers are vendored
+    # now, so their copies always go.
+    file(GLOB _cr_stale "${COMPUTE_RUNTIME_INC_PATH}/CL/tracing_api.h"
+      "${COMPUTE_RUNTIME_INC_PATH}/CL/tracing_types.h"
+      "${COMPUTE_RUNTIME_INC_PATH}/CL/cl_ext_private.h")
+    file(GLOB _cr_stale_l0 "${COMPUTE_RUNTIME_INC_PATH}/level_zero/ze_stypes.h"
+      "${COMPUTE_RUNTIME_INC_PATH}/level_zero/ze_intel_gpu.h"
+      "${COMPUTE_RUNTIME_INC_PATH}/level_zero/ze_intel_results.h"
+      "${COMPUTE_RUNTIME_INC_PATH}/level_zero/zet_intel_gpu_metric.h"
+      "${COMPUTE_RUNTIME_INC_PATH}/level_zero/driver_experimental/zex_*.h")
+    if (_cr_stale)
+      file(REMOVE ${_cr_stale})
+    endif()
+
+    # An explicit source tree wins over installed headers; otherwise installed
+    # headers that declare zetIntelMetricTypeIpBitsExp and are complete win over
+    # fetching.
+    set(_cr_sys_inc "")
+    if (NOT VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR)
+      VtuneLiteFindSystemHeader(_cr_sys_inc level_zero/zet_intel_gpu_metric.h
+        "zetIntelMetricTypeIpBitsExp")
+      if (_cr_sys_inc)
+        foreach(_header ${_cr_l0_headers})
+          if (_cr_sys_inc AND NOT EXISTS "${_cr_sys_inc}/level_zero/${_header}")
+            message(STATUS "Installed Level Zero driver extension headers in ${_cr_sys_inc} "
+                           "are incomplete (no level_zero/${_header}); not using them")
+            set(_cr_sys_inc "")
+          endif()
+        endforeach()
       endif()
-    endforeach()
+    endif()
     if (_cr_sys_inc)
       message(STATUS "Using installed Level Zero driver extension headers from ${_cr_sys_inc}")
+      if (_cr_stale_l0)
+        file(REMOVE ${_cr_stale_l0})
+      endif()
       set_property(GLOBAL PROPERTY VTUNE_LITE_CR_SYSTEM_INC "${_cr_sys_inc}")
     else()
       if (NOT VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR AND NOT VTUNE_LITE_FETCH_THIRD_PARTY
           AND NOT EXISTS "${CMAKE_BINARY_DIR}/compute-runtime/.git")
-        VtuneLiteFetchDisabled("Level Zero driver extension headers"
-          "Install the driver's development package (libze-intel-gpu-dev / intel-level-zero-gpu-devel), set -DVTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR=<compute-runtime source tree>, or use -DVTUNE_LITE_FETCH_THIRD_PARTY=ON.")
+        VtuneLiteFetchDisabled("Level Zero driver extension headers (driver development package declaring zetIntelMetricTypeIpBitsExp, with ${_cr_l0_headers})"
+          "Install a recent libze-intel-gpu-dev / intel-level-zero-gpu-devel, set -DVTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR=<compute-runtime source tree>, or use -DVTUNE_LITE_FETCH_THIRD_PARTY=ON.")
       endif()
       if (VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR)
         foreach(_header ${_cr_l0_headers})
