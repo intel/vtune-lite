@@ -688,3 +688,12 @@ if (VTUNE_LITE_INSTALL_MAN_PAGE)
             COMPONENT VtuneLite_Scripts)
   endforeach()
 endif()
+
+# Markdown only: a source tree can hold other files there, such as Python bytecode.
+install(DIRECTORY ${PROJECT_SOURCE_DIR}/skills/vtune-lite
+        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/vtune-lite/skills
+        COMPONENT VtuneLite_Runtime
+        FILES_MATCHING PATTERN "*.md")
+install(FILES ${PROJECT_SOURCE_DIR}/skills/README.md
+        DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/skills
+        COMPONENT VtuneLite_Runtime)

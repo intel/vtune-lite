@@ -267,7 +267,8 @@ void OnSessionStopped(void) {
     // separate parent process that waits and reports on stop: the in-process tool
     // runs inside the application process itself (launched via execvp), so the
     // metric data is flushed here and this message must be emitted here too.
-    std::cerr << "[INFO] Flush profile data as the session is stopped" << std::endl;
+    std::cerr << ("[INFO] Flush profile data as the session is stopped (process " + std::to_string(utils::GetPid()) + ")\n")
+              << std::flush;
 
     // Metric data flush handshake is only active for time-based metric sampling
     // (VTUNE_LITE_KernelMetrics) and per-kernel metric query (VTUNE_LITE_MetricQuery).
@@ -293,6 +294,7 @@ void OnSessionStopped(void) {
     // the data is durable even if the process is later killed. Metric files are
     // finalized by the parent via the handshake above and left untouched.
     tracer->CloseResultFiles();
+    std::cerr << ("[INFO] Result files are closed (process " + std::to_string(utils::GetPid()) + ")\n") << std::flush;
   }
 }
 
