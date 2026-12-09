@@ -515,6 +515,11 @@ inline constexpr CliOption kCliOptions[] = {
   Opt::Bool("--demangle", nullptr, "misc",
        "Demangle kernel names. For OpenCL backend only. Kernel names are always demangled for Level Zero backend",
        "VTUNE_LITE_Demangle"),
+  Opt::Bool("--no-kernel-signature", nullptr, "misc",
+       "Show kernel names without their signatures, e.g. allreduce_small_impl() instead of "
+       "allreduce_small_impl(void const**, ...)::{lambda...}. Kernel shapes are kept. "
+       "Full signatures are shown by default",
+       "VTUNE_LITE_NoKernelSignature"),
 #if BUILD_WITH_L0 || BUILD_WITH_OPENCL
   Opt::Bool("--separate-tiles", nullptr, "misc",
        "Trace each tile separately in case of implicit scaling", "VTUNE_LITE_KernelOnSeparateTiles"),

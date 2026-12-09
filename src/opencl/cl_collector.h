@@ -25,6 +25,7 @@
 
 #include "utils/cl_api_tracer.h"
 #include "utils/cl_utils.h"
+#include "utils/kernel_signature.h"
 #include "collector_options.h"
 #include "utils/unilogger.h"
 #include "utils/metric_reporter.h"
@@ -54,7 +55,12 @@ struct ClEnqueueData {
 };
 
 struct ClKernelProps {
+  // The name that identifies the kernel: kernel info ids, .kprops and the summary
+  // tables are keyed by it.
   std::string name;
+  // The name to show with --no-kernel-signature (without the signature); empty when
+  // name is shown as it is.
+  std::string display_name;
   // Never demangled: the .kprops reader matches it against .text.<mangled name>.
   std::string mangled_name;
   size_t simd_width;
@@ -321,11 +327,13 @@ inline std::string FormatFloat(float value, int precision = 2) {
   return result;
 }
 
-inline std::string GetVerboseName(const ClKernelProps* props) {
+// The name with the kernel's shape. display selects the name to show (see
+// ClKernelProps::display_name) instead of the one that identifies the kernel.
+inline std::string GetVerboseName(const ClKernelProps* props, bool display = false) {
   VTUNE_LITE_ASSERT(props != nullptr);
   VTUNE_LITE_ASSERT(!props->name.empty());
 
-  std::string result = props->name;
+  std::string result = (display && !props->display_name.empty()) ? props->display_name : props->name;
   if (props->simd_width > 0) {
     result += "[SIMD";
     if (props->simd_width == 1) {
@@ -347,8 +355,9 @@ inline std::string GetVerboseName(const ClKernelProps* props) {
   return result;
 }
 
+// The name shown in the timeline.
 inline std::string GetClKernelCommandName(uint64_t id) {
-  return GetVerboseName(&cl_kernel_command_properties_[id]);
+  return GetVerboseName(&cl_kernel_command_properties_[id], true);
 }
 
 // The kernel id behind a kernel instance; 0 when none was assigned (no stall sampling).
@@ -489,6 +498,12 @@ class ClCollector {
     }
   }
 
+  // The name to print for a key of kernel_info_map_.
+  const std::string& DisplayName(const std::string& name) const {
+    auto it = kernel_display_names_.find(name);
+    return (it != kernel_display_names_.end()) ? it->second : name;
+  }
+
   const ClKernelInfoMap& GetKernelInfoMap() const {
     return kernel_info_map_;
   }
@@ -509,8 +524,8 @@ class ClCollector {
     size_t max_name_length = kKernelLength;
     for (auto& value : sorted_list) {
       total_duration += value.second.execute_time;
-      if (value.first.size() > max_name_length) {
-        max_name_length = value.first.size();
+      if (DisplayName(value.first).size() > max_name_length) {
+        max_name_length = DisplayName(value.first).size();
       }
     }
 
@@ -528,7 +543,7 @@ class ClCollector {
               PadLeft("Max (ns)", kTimeLength) + '\n';
 
     for (auto& value : sorted_list) {
-      const std::string& function = value.first;
+      const std::string& function = DisplayName(value.first);
       uint64_t call_count = value.second.call_count;
       uint64_t duration = value.second.execute_time;
       uint64_t avg_duration = duration / call_count;
@@ -560,8 +575,8 @@ class ClCollector {
       total_queued_duration += value.second.queued_time;
       total_submit_duration += value.second.submit_time;
       total_execute_duration += value.second.execute_time;
-      if (value.first.size() > max_name_length) {
-        max_name_length = value.first.size();
+      if (DisplayName(value.first).size() > max_name_length) {
+        max_name_length = DisplayName(value.first).size();
       }
     }
 
@@ -580,7 +595,7 @@ class ClCollector {
               PadLeft("Execute (%)", kPercentLength) + '\n';
 
     for (auto& value : sorted_list) {
-      const std::string& function = value.first;
+      const std::string& function = DisplayName(value.first);
       uint64_t call_count = value.second.call_count;
       uint64_t queued_duration = value.second.queued_time;
       float queued_percent =
@@ -1107,11 +1122,16 @@ class ClCollector {
       if (options_.verbose) {
         name = GetVerboseName(&(instance->props));
       }
+      // What is shown: name, or without its signature under --no-kernel-signature.
+      std::string shown = name;
+      if (!instance->props.display_name.empty()) {
+        shown = options_.verbose ? GetVerboseName(&(instance->props), true) : instance->props.display_name;
+      }
 
       uint64_t host_queued = 0, host_submitted = 0;
       uint64_t host_started = 0, host_ended = 0;
       ComputeHostTimestamps(instance, started, ended, host_queued, host_submitted, host_started, host_ended);
-      AddKernelInfo(name, host_submitted - host_queued, host_started - host_submitted, host_ended - host_started);
+      AddKernelInfo(name, shown, host_submitted - host_queued, host_started - host_submitted, host_ended - host_started);
 
       bool implicit = false;
 
@@ -1126,7 +1146,7 @@ class ClCollector {
       }
 
       if (options_.device_timeline) {
-        PrintOutOffloadedCommand(name, device, host_queued, host_submitted, host_started, host_ended);
+        PrintOutOffloadedCommand(shown, device, host_queued, host_submitted, host_started, host_ended);
       }
 
       auto it = cl_kernel_command_properties_.find(instance->kernel_id);
@@ -1217,8 +1237,14 @@ class ClCollector {
     }
   }
 
-  void AddKernelInfo(std::string name, uint64_t queued_time, uint64_t submit_time, uint64_t execute_time) {
+  // name identifies the kernel in kernel_info_map_; shown is what the tables print for it.
+  void AddKernelInfo(std::string name, const std::string& shown, uint64_t queued_time, uint64_t submit_time,
+                     uint64_t execute_time) {
     VTUNE_LITE_ASSERT(!name.empty());
+
+    if (shown != name) {
+      kernel_display_names_[name] = shown;
+    }
 
     if (kernel_info_map_.count(name) == 0) {
       ClKernelInfo info;
@@ -1405,6 +1431,14 @@ class ClCollector {
       instance->props.name = collector->options_.demangle
                                  ? utils::Demangle(instance->props.mangled_name.c_str())
                                  : instance->props.mangled_name;
+      if (utils::NoKernelSignature()) {
+        // Shown without the signature. The name stays the full one: it keys the kernel info
+        // ids and .kprops, and two kernels such as ns::Kernel<int> and ns::Kernel<float>
+        // must stay two. Demangle for it even without --demangle.
+        instance->props.display_name = utils::StripKernelSignature(
+            collector->options_.demangle ? instance->props.name
+                                         : utils::Demangle(instance->props.mangled_name.c_str()));
+      }
 
       cl_command_queue queue = *(params->commandQueue);
       VTUNE_LITE_ASSERT(queue != nullptr);
@@ -2239,6 +2273,8 @@ class ClCollector {
 
   std::mutex lock_;
   ClKernelInfoMap kernel_info_map_;
+  // The names the tables print instead of the keys of kernel_info_map_, where they differ.
+  std::map<std::string, std::string> kernel_display_names_;
   ClKernelInstanceList kernel_instance_list_;
 
   bool kernel_tracing_points_enabled[CL_FUNCTION_COUNT];

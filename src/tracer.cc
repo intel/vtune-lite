@@ -18,6 +18,7 @@
 #include "unitimer.h"
 #include "unicontrol.h"
 #include "utils_host.h"
+#include "utils/kernel_signature.h"
 
 #include "version.h"
 #include "vtune_lite_tool_commit_hash.h"
@@ -120,6 +121,13 @@ static CollectorOptions ReadArgs() {
   value = utils::GetEnv("VTUNE_LITE_Demangle");
   if (!value.empty() && value == "1") {
     options.demangle = 1;
+  }
+
+  value = utils::GetEnv("VTUNE_LITE_NoKernelSignature");
+  if (!value.empty() && value == "1") {
+    // A display option, not a collector flag: it must not count as a flag set, or it
+    // would switch off the default timing report.
+    utils::SetNoKernelSignature(true);
   }
 
   value = utils::GetEnv("VTUNE_LITE_KernelOnSeparateTiles");
