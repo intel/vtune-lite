@@ -306,11 +306,13 @@ class ChildFollower {
       creation.inject = false;
     }
 
-    // An explicit environment block does not inherit the tool's variables.
+    // An explicit environment block does not inherit the tool's variables. Only a
+    // child that is going to be injected gets them; the others (debuggee, token,
+    // impersonation, launcher) get the caller's block untouched.
     std::vector<wchar_t> wenv;
     std::vector<char> aenv;
     LPVOID use_env = env;
-    if (env != nullptr) {
+    if (env != nullptr && creation.inject) {
       if (flags & kCreateUnicodeEnvironment) {
         LPWCH cur = GetEnvironmentStringsW();
         wenv = MergeEnvironment<wchar_t>(static_cast<const wchar_t*>(env), ToolVariables<wchar_t>(cur));
