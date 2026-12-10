@@ -92,7 +92,12 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   and metrics service have stopped.
 * New recordings use HTTPS kernel metrics links on `localhost:8000` (WSS for
   interactive dashboard sessions). The viewer follows the recorded scheme;
-  older HTTP links still work. Provision a browser-trusted localhost certificate
+  older HTTP metrics links get an empty temporary redirect to HTTPS on the same
+  `localhost:8000` path and query. The original request URL is still plaintext;
+  no report or dashboard content is served over that HTTP connection. The viewer
+  uses this compatibility mode for all recordings, forwarding TLS to a loopback-only
+  backend on an ephemeral port. Standalone `--https` is TLS-only and does not
+  accept HTTP redirects. The trace listener on 9001 is unchanged. Provision a browser-trusted localhost certificate
   and matching key as `~/.vtune_lite/localhost.crt` and `localhost.key`, or
   override both paths with `--certificate` and `--key`. If either default file is missing,
   the viewer generates a self-signed localhost certificate and key at those paths.

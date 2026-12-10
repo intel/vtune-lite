@@ -375,7 +375,7 @@ If metric query (**--metric-query [-q]**) or metric sampling (**--metric-samplin
     
 `vtune-lite-view` opens Perfetto. Select a kernel and follow **Arguments → metrics** to open its PDF report or interactive dashboard (`--dashboard`) directly. Metrics are not authenticated: use an isolated or trusted host when the profiling data is sensitive.
 
-New kernel metrics links use HTTPS on `localhost:8000`. On first HTTPS use, if neither file exists, the viewer generates `~/.vtune_lite/localhost.crt` and `~/.vtune_lite/localhost.key`. It registers **only the public localhost server certificate** for the current user: Windows uses `CurrentUser\Root`, macOS uses the login Keychain with an SSL policy for `localhost`, and Linux Chrome/Chromium uses NSS `certutil` (`libnss3-tools` on Ubuntu). Your OS may ask for approval. The certificate is not a CA and no machine-wide store is changed. If registration is unavailable or your browser uses another trust store, trust the public certificate manually. You can instead supply a trusted pair with `--certificate FILE --key FILE`. Never share the private key. Older HTTP recordings still use HTTP.
+New kernel metrics links use HTTPS on `localhost:8000`. When viewing an older recording, an `http://localhost:8000/` metrics link redirects to the same path and query on `https://localhost:8000/`; the recording is not rewritten. On first HTTPS use, if neither file exists, the viewer generates `~/.vtune_lite/localhost.crt` and `~/.vtune_lite/localhost.key`. It registers **only the public localhost server certificate** for the current user: Windows uses `CurrentUser\Root`, macOS uses the login Keychain with an SSL policy for `localhost`, and Linux Chrome/Chromium uses NSS `certutil` (`libnss3-tools` on Ubuntu). Your OS may ask for approval. The certificate is not a CA and no machine-wide store is changed. If registration is unavailable or your browser uses another trust store, trust the public certificate manually. You can instead supply a trusted pair with `--certificate FILE --key FILE`. Never share the private key.
 
 If just one default file is missing, the viewer backs up the remaining regular file in `~/.vtune_lite/` and generates a fresh key and certificate. On HTTPS startup, both viewers renew a complete managed certificate when 30 days or less remain, including after expiry. For renewal they keep the private key and switch certificates only after registering the replacement. If registration fails, they keep the original and retry on the next launch. New viewer-generated certificates are managed automatically. To enroll an older self-signed localhost test pair, run `vtune-lite-view --enable-cert-renewal` once. Explicitly supplied certificates are never renewed.
 
@@ -1143,9 +1143,9 @@ Run **vtune-lite-perfmetrics** in a shell window with **-q** option, for example
      XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Stall and Utilizations" -t "Stall and Utilizations" ./perf.metrics.1092768.csv
     ```
 
-The **-q** option starts a http server.
+The **-q** (`--http`) option keeps old HTTP links working by redirecting them to HTTPS on the same `localhost:8000` port. Only the redirect is sent over HTTP; the report is served over TLS.
 
-For recordings with HTTPS metrics links, use **-p** instead of **-q** when starting the metrics server directly. Certificate selection follows the same order as in [View](#view): explicit files, the configured localhost pair, then a temporary self-signed pair.
+Use **-p** (`--https`) for HTTPS only. Both modes use the same [localhost certificate](#view), and neither is needed for file-only reports.
     
 Now load the event trace .pftrace file into https://ui.perfetto.dev:
 

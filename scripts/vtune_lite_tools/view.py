@@ -265,35 +265,17 @@ def get_metrics_files_paths(args):
     else:
         return [Path(args.metrics)] if args.metrics else []
 
-def _metrics_https(trace_file_path):
-    # Both the JSON event and the protobuf annotation contain the emitted URL
-    # as contiguous bytes. Carry the overlap for a URL split across reads.
-    pattern = re.compile(rb"https?://localhost:8000/")
-    tail = b""
-    with open(trace_file_path, "rb") as trace:
-        for chunk in iter(lambda: trace.read(256 * 1024), b""):
-            data = tail + chunk
-            match = pattern.search(data)
-            if match:
-                return match.group().startswith(b"https:")
-            tail = data[-(len(b"https://localhost:8000/") - 1):]
-    return False
-
-
 def _run_metrics(args, apm, metrics_file, trace_file_path, trace_route, eustall):
     apm.require_dependencies()
-    https = _metrics_https(trace_file_path)
     if bool(args.certificate) != bool(args.key):
         raise ValueError("Supply both --certificate and --key for HTTPS metrics")
-    if args.certificate and not https:
-        raise ValueError("The recorded metrics links are not HTTPS")
     if args.dashboard:
         from vtune_lite_tools import perfdashboard
         with ExitStack() as servers:
             directory = servers.enter_context(metrics_access.private_directory())
             proc = perfdashboard.start_server_process(
                 metrics_file, trace=trace_file_path, eustall=eustall, trace_route=trace_route,
-                directory=directory, https=https, certificate=args.certificate, tls_key=args.key)
+                directory=directory, certificate=args.certificate, tls_key=args.key)
             if proc is None:
                 return 1
             servers.callback(perfdashboard.stop_owned_process, proc)
@@ -301,7 +283,7 @@ def _run_metrics(args, apm, metrics_file, trace_file_path, trace_route, eustall)
             return 0 if status in (-signal.SIGINT, 128 + signal.SIGINT) else status
 
     options = ['-n', str(args.numtopstalls)] if eustall else ['-f', str(args.config)]
-    options.append('-p' if https else '-q')
+    options.append('-q')  # HTTPS metrics, with same-port redirects for legacy HTTP links.
     if args.certificate:
         options.extend(['--certificate', args.certificate, '--key', args.key])
     if args.result_dir:

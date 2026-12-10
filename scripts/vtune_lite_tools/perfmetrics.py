@@ -268,7 +268,8 @@ def ParseArguments(argv):
     argparser.add_argument('-b', '--throughput', action = 'append', help = "list of comma-separated metric names for throughput")
     argparser.add_argument('-o', '--output', help = "output file in text format if -l is present, PDF format regardless of file extension if -k is not present or if instance < 1")
     argparser.add_argument('-p', '--https', action = 'store_true', help = "start the HTTPS server for per-kernel metrics links")
-    argparser.add_argument('-q', '--http', action = 'store_true', help = "start http server")
+    argparser.add_argument('-q', '--http', action='store_true',
+                           help="redirect HTTP links to HTTPS on the same localhost port")
     argparser.add_argument('-c', '--certificate', help = "certificate file for https server")
     argparser.add_argument('-e', '--key', help = "private key file for https server")
     argparser.add_argument('-n', '--numtopstalls', type = int, default = 10, help = "number of top most expensive stalls of each type to report for stall analysis(10 default, -1 unlimited)")
@@ -1635,14 +1636,16 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
                     self.wfile.write(b'No metric data collected or no metrics specified')
 
         # matplotlib does not like ThreadingHTTPServer
-        with HTTPServer(('localhost', 8000), PerfMetricsRequestHandler) as httpd:
-            if args.https:
-                with metrics_certificate(args.certificate, args.key) as (cert, tls_key):
-                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                    context.load_cert_chain(cert, tls_key)
-                    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
-            with metrics_access.open_trace_page(trace_route) if trace_route else nullcontext():
-                httpd.serve_forever()
+        redirect = args.http
+        with HTTPServer(('localhost', 0 if redirect else 8000), PerfMetricsRequestHandler) as httpd:
+            with metrics_certificate(args.certificate, args.key) as (cert, tls_key):
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(cert, tls_key)
+                httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+            from vtune_lite_tools.metrics_redirect import metrics_redirect
+            with metrics_redirect(httpd.server_port, 8000) if redirect else nullcontext():
+                with metrics_access.open_trace_page(trace_route) if trace_route else nullcontext():
+                    httpd.serve_forever()
 
     except KeyboardInterrupt:
         print("Goodbye!")

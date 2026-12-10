@@ -122,7 +122,8 @@ pair there for reuse. On Linux, NSS certutil registers only the newly generated
 server certificate in the current user's Chrome/Chromium trust database.
 Windows uses the current user's Root store; macOS uses the login Keychain for localhost SSL.
 If registration is unavailable, trust the public certificate manually.
-Older HTTP recordings still use HTTP.
+Older HTTP metrics links redirect to HTTPS on the same localhost port (8000),
+without modifying the recording.
 .TP
 .B \-\-enable\-cert\-renewal
 Enroll an existing self-signed localhost test certificate and exit. New viewer-generated
