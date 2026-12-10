@@ -92,14 +92,29 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   and metrics service have stopped.
 * New recordings use HTTPS kernel metrics links on `localhost:8000` (WSS for
   interactive dashboard sessions). The viewer follows the recorded scheme;
-  older HTTP links still work. Supply `--certificate` and `--key` for a
-  browser-trusted localhost certificate or expect a browser trust warning
-  with the temporary self-signed certificate. Its key is generated in a new
-  private `~/.vtune_lite/tls-<random>/` directory, never in the system temp directory.
+  older HTTP links still work. Provision a browser-trusted localhost certificate
+  and matching key as `~/.vtune_lite/localhost.crt` and `localhost.key`, or
+  override both paths with `--certificate` and `--key`. If either default file is missing,
+  the viewer generates a self-signed localhost certificate and key at those paths.
+  On Linux, NSS `certutil` registers only that newly generated public leaf in
+  the current user's Chrome/Chromium NSS database with server-peer trust (`P,,`).
+  Windows uses the current user's Trusted Root Certification Authorities store
+  (not Local Machine); macOS uses the login Keychain with SSL trust limited to
+  `localhost`. Both import only the generated public end-entity certificate
+  (`CA:FALSE`, server authentication, no certificate-signing key usage).
+  Existing pairs and explicit overrides are never imported. If registration fails
+  or a browser uses another trust store, trust the public certificate manually.
+  Renewal checks run on HTTPS startup, not in the background. At 30 days or less
+  before expiry, the viewer registers a replacement leaf before switching to it.
+  Removing the matching `renew-<SHA256 of certificate file>` marker under
+  `~/.vtune_lite/` disables renewal for that certificate. To revoke trust,
+  disable renewal and remove the exact certificate(s) from the user store.
+  No system trust store is changed.
   On POSIX the directory is `0700` and the key is `0600`; on Windows the
   directory uses the protected ACL described above. If a private home
   directory cannot be created, generation fails rather than falling back.
-  The generated files are removed after the TLS context loads them.
+  The files persist across launches. Before replacing a partial default pair, the viewer
+  saves its remaining regular file as a `.bak` in the same private directory.
   Trace delivery on port 9001
   and its Perfetto CORS policy are unchanged. Keep both services on loopback.
 * The scripts process only files produced by vtune-lite from applications you

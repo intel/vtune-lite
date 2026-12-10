@@ -6,7 +6,9 @@ import ipaddress
 import os
 import stat
 import socket
+import shutil
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -31,7 +33,68 @@ from vtune_lite_tools.perfdashboard import (check_port_available, create_server,
                            start_server_process, stop_owned_process)
 
 
+class CertificateRegistrationTest(unittest.TestCase):
+    def test_old_pair_requires_enrollment_then_renews_only_after_trust(self):
+        from datetime import timedelta
+        from cryptography import x509
+        from vtune_lite_tools.metrics_access import tls_directory
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch.object(analyzeperfmetrics, "_register_generated_certificate") as register:
+            parent = tls_directory()
+            cert, key = parent / "localhost.crt", parent / "localhost.key"
+            analyzeperfmetrics.GenerateSelfSignedCertificate(cert, key)
+            if os.name == "posix":
+                key.chmod(0o600)
+            original = cert.read_bytes()
+            expiration = x509.load_pem_x509_certificate(original).not_valid_after_utc
+            with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiration), \
+                    analyzeperfmetrics.metrics_certificate():
+                register.assert_not_called()
+            with analyzeperfmetrics.metrics_certificate(enroll=True):
+                register.assert_not_called()
+            with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiration - timedelta(days=30, seconds=1)), \
+                    analyzeperfmetrics.metrics_certificate():
+                register.assert_not_called()
+            register.return_value = False
+            with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiration - timedelta(days=30)), \
+                    analyzeperfmetrics.metrics_certificate():
+                register.assert_called_once()
+                self.assertEqual(cert.read_bytes(), original)
+            register.return_value = True
+            with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiration + timedelta(days=1)), \
+                    analyzeperfmetrics.metrics_certificate():
+                self.assertEqual(register.call_count, 2)
+                renewed = x509.load_pem_x509_certificate(cert.read_bytes())
+                self.assertGreater(renewed.not_valid_after_utc, expiration)
+                self.assertNotEqual(cert.read_bytes(), original)
+                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+            with analyzeperfmetrics.metrics_certificate():
+                self.assertEqual(register.call_count, 2)
+
+    def test_windows_import_uses_only_public_leaf_and_current_user(self):
+        cert = Path("localhost.crt")
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, SystemRoot="Windows"), \
+                patch.object(subprocess, "run") as run:
+            analyzeperfmetrics._register_generated_certificate(cert)
+        run.assert_called_once_with([Path("Windows/System32/certutil.exe"), "-user", "-addstore",
+                                     "Root", cert], check=True)
+
+    def test_mac_import_is_scoped_to_ssl_localhost_and_login_keychain(self):
+        cert = Path("localhost.crt")
+        with patch.object(sys, "platform", "darwin"), patch.object(subprocess, "check_output",
+                return_value='  "/user/login.keychain-db"\n'), patch.object(subprocess, "run") as run:
+            analyzeperfmetrics._register_generated_certificate(cert)
+        run.assert_called_once_with(["/usr/bin/security", "add-trusted-cert", "-r", "trustRoot",
+                                     "-p", "ssl", "-s", "localhost", "-k", "/user/login.keychain-db", cert], check=True)
+
+
 class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        if sys.platform in ("win32", "darwin"):
+            registration = patch.object(analyzeperfmetrics, "_register_generated_certificate")
+            registration.start()
+            self.addCleanup(registration.stop)
+
     def test_dashboard_listener_is_loopback_only(self):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
         addresses = []
@@ -95,7 +158,7 @@ class BridgeTest(unittest.TestCase):
     def test_https_serves_direct_kernel_link(self):
         requests = []
         real_generate = analyzeperfmetrics.GenerateSelfSignedCertificate
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
             trust = Path(tmp) / "server.crt"
             def generate(cert, key):
                 real_generate(cert, key)
@@ -149,12 +212,17 @@ class BridgeTest(unittest.TestCase):
             try:
                 with analyzeperfmetrics.metrics_certificate() as (cert, key):
                     key = Path(key)
-                    self.assertEqual(key.parent.parent, Path(home).resolve() / ".vtune_lite")
-                    self.assertEqual(stat.S_IMODE(key.parent.parent.stat().st_mode), 0o700)
+                    self.assertEqual(key, Path(home).resolve() / ".vtune_lite" / "localhost.key")
                     self.assertEqual(stat.S_IMODE(key.parent.stat().st_mode), 0o700)
                     self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
                     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
-                self.assertFalse(key.parent.exists())
+                original = Path(cert).read_bytes()
+                with patch.object(analyzeperfmetrics, "GenerateSelfSignedCertificate") as generate, \
+                        analyzeperfmetrics.metrics_certificate() as reused:
+                    generate.assert_not_called()
+                    self.assertEqual(reused, (cert, str(key)))
+                    self.assertEqual(Path(cert).read_bytes(), original)
+                    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*reused)
             finally:
                 os.umask(previous)
             (Path(home) / ".vtune_lite").chmod(0o755)
@@ -166,10 +234,32 @@ class BridgeTest(unittest.TestCase):
                     self.fail("TLS key generated outside the user home")
                 generate.assert_not_called()
 
+    def test_incomplete_default_pair_is_preserved_and_replaced(self):
+        from cryptography import x509
+        for missing in ("localhost.crt", "localhost.key"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(Path, "home", return_value=Path(tmp)), \
+                    patch.object(analyzeperfmetrics, "_register_generated_certificate", return_value=True) as register:
+                with analyzeperfmetrics.metrics_certificate() as pair:
+                    cert, key = map(Path, pair)
+                    original = x509.load_pem_x509_certificate(cert.read_bytes()).public_key()
+                survivor = key if missing == cert.name else cert
+                original_stat = survivor.stat()
+                (cert.parent / missing).unlink()
+                with analyzeperfmetrics.metrics_certificate() as repaired:
+                    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*repaired)
+                    self.assertNotEqual(original.public_numbers(),
+                                        x509.load_pem_x509_certificate(cert.read_bytes()).public_key().public_numbers())
+                    backup, = cert.parent.glob(survivor.name + ".*.bak")
+                    self.assertTrue(os.path.samestat(original_stat, backup.stat()))
+                with analyzeperfmetrics.metrics_certificate():
+                    self.assertEqual(register.call_count, 2)
+
     def test_dashboard_direct_https_and_secure_websocket(self):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
         loop = IOLoop()
-        with analyzeperfmetrics.metrics_certificate() as (cert, tls_key):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                analyzeperfmetrics.metrics_certificate() as (cert, tls_key):
             context = ssl.create_default_context(cafile=cert)
             server = create_server(args, loop, port=0, certfile=cert, keyfile=tls_key)
             server.start()
@@ -195,6 +285,22 @@ class BridgeTest(unittest.TestCase):
                 loop.add_callback(loop.stop)
                 worker.join(timeout=5)
                 loop.close(all_fds=True)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("certutil"), "Linux NSS certutil required")
+    def test_first_https_trusts_only_generated_leaf_and_respects_revocation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            db = ["-d", f"sql:{tmp}/.pki/nssdb"]
+            with analyzeperfmetrics.metrics_certificate() as (cert, key):
+                entries = subprocess.check_output(["certutil", "-L", *db], text=True)
+                entry, = [line for line in entries.splitlines() if line.startswith("VTune Lite localhost ")]
+                nickname, flags = entry.rsplit(None, 1)
+                self.assertEqual(flags, "P,,")
+                stored = subprocess.check_output(["certutil", "-L", *db, "-n", nickname, "-r"])
+                self.assertEqual(stored, ssl.PEM_cert_to_DER_cert(Path(cert).read_text()))
+                subprocess.run(["certutil", "-D", *db, "-n", nickname], check=True)
+            for args in ((), (cert, key)):
+                with analyzeperfmetrics.metrics_certificate(*args):
+                    self.assertNotIn(nickname, subprocess.check_output(["certutil", "-L", *db], text=True))
 
     def test_occupied_port_is_not_killed(self):
         with patch("vtune_lite_tools.perfdashboard.socket.create_connection") as connection, patch(

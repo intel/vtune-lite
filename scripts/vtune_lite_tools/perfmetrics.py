@@ -9,15 +9,19 @@ from __future__ import annotations
 import os
 import io
 import csv
+import hashlib
 import socket
 import ssl
+import stat
 import sys
 import re
 import shlex
+import shutil
 import subprocess
 import argparse
 import tempfile
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 
 # pandas and matplotlib are needed for the analysis, not for importing this module
 # or for --help: a missing one is reported when the analysis starts
@@ -1378,31 +1382,208 @@ def HttpAnalyzePerfMetrics(args, device_data_df, instance):
     return None, buf
 
 
-def GenerateSelfSignedCertificate(cert, key):
-    # construct command to generate a self-signed certificate and private key
-    command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert, "-days", "365", "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"]
+def _utc_now():
+    return datetime.now(timezone.utc)
 
+
+def GenerateSelfSignedCertificate(cert, key, *, reuse_key=False):
+    from ipaddress import ip_address
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    private = (serialization.load_pem_private_key(Path(key).read_bytes(), password=None) if reuse_key
+               else rsa.generate_private_key(public_exponent=65537, key_size=2048))
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = _utc_now()
+    leaf = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(private.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=365))
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
+                                         key_encipherment=True, data_encipherment=False, key_agreement=False,
+                                         key_cert_sign=False, crl_sign=False, encipher_only=False,
+                                         decipher_only=False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(private, hashes.SHA256()))
+    if not reuse_key:
+        Path(key).write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                    serialization.NoEncryption()))
+    Path(cert).write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+
+
+def _register_generated_certificate(cert):
+    """Trust only the freshly generated server leaf, never a supplied certificate."""
+    if sys.platform in ("win32", "darwin"):
+        try:
+            if sys.platform == "win32":
+                # Chrome does not consult CurrentUser\TrustedPeople for TLS server trust.
+                tool = Path(os.environ["SystemRoot"]) / "System32" / "certutil.exe"
+                cmd = [tool, "-user", "-addstore", "Root", cert]
+                store = r"CurrentUser\Root"
+            else:
+                tool = "/usr/bin/security"
+                store = subprocess.check_output([tool, "login-keychain", "-d", "user"], text=True).strip().strip('"')
+                if not store:
+                    raise OSError("No login keychain configured")
+                cmd = [tool, "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-s", "localhost",
+                       "-k", store, cert]
+            print(f"Registering the public localhost certificate in {store}; your OS may ask for approval.",
+                  file=sys.stderr, flush=True)
+            subprocess.run(cmd, check=True)
+        except (OSError, KeyError, subprocess.CalledProcessError) as error:
+            print(f"Certificate registration failed: {error}. Trust {cert} manually.", file=sys.stderr)
+            return False
+        return True
+    if not sys.platform.startswith("linux"):
+        print(f"To avoid browser warnings, trust the public certificate {cert}.", file=sys.stderr)
+        return False
+    tool = shutil.which("certutil")
+    if not tool:
+        print(f"NSS certutil not found (Ubuntu: libnss3-tools). Trust {cert} manually.", file=sys.stderr)
+        return False
+    home = Path.home()
+    legacy = home / ".pki/nssdb"
+    modern = home / ".local/share/pki/nssdb"
+    database = modern if modern.is_dir() and not legacy.is_dir() else legacy
+    der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
+    nickname = "VTune Lite localhost " + hashlib.sha256(der).hexdigest()[:12]
     try:
-        subprocess.run(command, check = True)
-        print(f"Self-signed certificate and private key have been generated.")
-    except subprocess.CalledProcessError as e:
-        print(f"Error occurred while generating self-signed certificate: {e}", file = sys.stderr)
+        from vtune_lite_tools.metrics_access import _check_posix_parent
+        if database.resolve() != home.resolve() / database.relative_to(home):
+            raise PermissionError("NSS database path contains a symbolic link")
+        directory = home.resolve()
+        _check_posix_parent(directory)
+        for part in database.relative_to(home).parts:
+            directory = directory / part
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _check_posix_parent(directory)
+        if database.stat().st_uid != os.geteuid() or any(p.is_symlink() for p in database.iterdir()):
+            raise PermissionError("Expected an NSS database belonging to the current user without symbolic links")
+        db = ["-d", f"sql:{database}"]
+        if not (database / "cert9.db").exists():
+            subprocess.run([tool, "-N", *db, "--empty-password"], check=True, stdin=subprocess.DEVNULL)
+        subprocess.run([tool, "-A", *db, "-n", nickname, "-t", "P,,", "-i", cert],
+                       check=True, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"Could not register the certificate in {database}: {error}. Trust {cert} manually.", file=sys.stderr)
+        return False
+    else:
+        print(f"Trusted {nickname} in your NSS database ({database}).", file=sys.stderr)
+        return True
+
+
+def _renewal_marker(parent, pem):
+    return parent / ("renew-" + hashlib.sha256(pem).hexdigest())
+
+
+def _manage_localhost_certificate(cert, key, enroll):
+    from cryptography import x509
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    from vtune_lite_tools.metrics_access import private_directory
+
+    pem = cert.read_bytes()
+    marker = _renewal_marker(cert.parent, pem)
+    if not enroll and not marker.is_file():
+        return
+    leaf = x509.load_pem_x509_certificate(pem)
+    if enroll:
+        from ipaddress import ip_address
+        san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        if (leaf.subject != leaf.issuer or leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                or set(san) != {x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))}
+                or list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) !=
+                [ExtendedKeyUsageOID.SERVER_AUTH]):
+            raise ValueError("Only a self-signed localhost server certificate can be enrolled")
+        leaf.verify_directly_issued_by(leaf)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+        marker.touch(mode=0o600, exist_ok=True)
+    if leaf.not_valid_after_utc > _utc_now() + timedelta(days=30):
+        return
+    with private_directory(for_tls=True) as directory:
+        replacement = directory / "localhost.crt"
+        GenerateSelfSignedCertificate(replacement, key, reuse_key=True)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(replacement, key)
+        if not _register_generated_certificate(replacement):
+            print(f"Renewal deferred: keeping {cert}; will retry at next HTTPS startup.", file=sys.stderr)
+            return
+        if cert.read_bytes() != pem:
+            return  # Another launch already renewed this certificate.
+        if os.name == "posix":
+            replacement.chmod(0o600)
+        _renewal_marker(cert.parent, replacement.read_bytes()).touch(mode=0o600)
+        os.replace(replacement, cert)
+        marker.unlink(missing_ok=True)
+        print(f"Renewed {cert}.", file=sys.stderr)
+
 
 @contextmanager
-def metrics_certificate(cert=None, key=None):
-    if cert is None and key is None:
-        from vtune_lite_tools.metrics_access import private_directory
-        with private_directory(for_tls=True) as directory:
-            cert = os.path.join(directory, "selfsigned.crt")
-            key = os.path.join(directory, "private.key")
-            # Set permissions before OpenSSL writes any key material.
-            with os.fdopen(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
-                if os.name == "posix":
-                    os.fchmod(stream.fileno(), 0o600)
-            GenerateSelfSignedCertificate(cert, key)
+def _identity_lock(parent):
+    # Do not mistake a second launch partway through publication for a missing file.
+    # OS locks are released even if the viewer crashes.
+    with (parent / ".localhost.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _prepare_default_pair(parent, cert, key, enroll):
+    from vtune_lite_tools.metrics_access import private_directory
+    existing = [path for path in (cert, key) if os.path.lexists(path)]
+    for path in existing:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Expected a regular file for HTTPS metrics: {path}")
+        if path == key and os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise PermissionError(f"HTTPS metrics key must be owner-only: {key}")
+    if len(existing) == 2:
+        _manage_localhost_certificate(cert, key, enroll)
+        return
+    if not existing and enroll:
+        raise ValueError("No existing localhost certificate to enroll")
+    with private_directory(for_tls=True) as directory:
+        new_cert, new_key = directory / cert.name, directory / key.name
+        with os.fdopen(os.open(new_key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
             if os.name == "posix":
-                os.chmod(cert, 0o600)
-            yield cert, key
+                os.fchmod(stream.fileno(), 0o600)
+        GenerateSelfSignedCertificate(new_cert, new_key)
+        if os.name == "posix":
+            new_cert.chmod(0o600)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(new_cert, new_key)
+        if existing:
+            survivor, = existing
+            backup = parent / f"{survivor.name}.{directory.name}.bak"
+            os.link(survivor, backup)
+            survivor.unlink()
+            print(f"Saved incomplete TLS identity file as {backup}.", file=sys.stderr)
+        os.link(new_key, key)
+        try:
+            os.link(new_cert, cert)
+        except OSError:
+            key.unlink()
+            raise
+        _renewal_marker(parent, cert.read_bytes()).touch(mode=0o600)
+        print(f"Created {cert}.", file=sys.stderr)
+        _register_generated_certificate(cert)
+
+
+@contextmanager
+def metrics_certificate(cert=None, key=None, *, enroll=False):
+    if cert is None and key is None:
+        from vtune_lite_tools.metrics_access import tls_directory
+        parent = tls_directory()
+        configured_cert, configured_key = parent / "localhost.crt", parent / "localhost.key"
+        with _identity_lock(parent):
+            _prepare_default_pair(parent, configured_cert, configured_key, enroll)
+        yield str(configured_cert), str(configured_key)
     elif cert and key:
         yield cert, key
     else:
