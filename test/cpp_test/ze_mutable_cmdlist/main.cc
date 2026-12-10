@@ -11,6 +11,12 @@
 //   2. add_one,      DATA_SIZE groups of 1      (group count updated)
 //   3. multiply_two, DATA_SIZE groups of 1      (kernel switched)
 //   4. multiply_two, DATA_SIZE / 2 groups of 2  (group count and group size updated)
+// A second list then covers the signal event of the command (SIGNAL_EVENT requested), one
+// execution each, always with exactly one profiling record:
+//   5. add_one,      16 groups, application event A signals
+//   6. add_one,       8 groups, event updated to application event B, waited on B
+//   7. add_one,       4 groups, event updated to nullptr
+//   8. add_one,       2 groups, after a rejected update (invalid command id)
 // The tool's report must show the updated group count, kernel name and group size. Exit status 77 means the driver does not support the extension.
 
 #include <level_zero/ze_api.h>
@@ -174,6 +180,89 @@ int main() {
   ZE_CHECK(zeCommandListClose(list));
   if (!execute("4. multiply_two, group count 32, group size 2")) return 1;
 
+  // ---- Signal event mutation, on a list of its own ----
+  ze_command_list_handle_t list2 = nullptr;
+  ZE_CHECK(zeCommandListCreate(context, device, &list_desc, &list2));
+
+  ze_event_pool_desc_t pool_desc = {ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr,
+                                    ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 2};
+  ze_event_pool_handle_t pool = nullptr;
+  ZE_CHECK(zeEventPoolCreate(context, &pool_desc, 0, nullptr, &pool));
+  ze_event_handle_t events[2] = {nullptr, nullptr};
+  for (uint32_t i = 0; i < 2; i++) {
+    ze_event_desc_t event_desc = {ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, i,
+                                  ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
+    ZE_CHECK(zeEventCreate(pool, &event_desc, &events[i]));
+  }
+
+  // GROUP_COUNT tells the runs apart in the report; SIGNAL_EVENT is what is under test
+  ze_mutable_command_id_exp_desc_t id_desc2 = {
+      ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC, nullptr,
+      ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_SIGNAL_EVENT};
+  uint64_t command_id2 = 0;
+  ZE_CHECK(zeCommandListGetNextCommandIdExp(list2, &id_desc2, &command_id2));
+  ze_group_count_t groups2 = {16, 1, 1};
+  ZE_CHECK(zeCommandListAppendLaunchKernel(list2, add_one, &groups2, events[0], 0, nullptr));
+  ZE_CHECK(zeCommandListClose(list2));
+
+  // Runs list2 and waits for the application event when there is one
+  auto execute2 = [&](const char* what, ze_event_handle_t event) {
+    ze_result_t result = ZE_RESULT_SUCCESS;
+    if (event != nullptr) {
+      result = zeEventHostReset(event);
+    }
+    if (result == ZE_RESULT_SUCCESS) {
+      result = zeCommandQueueExecuteCommandLists(queue, 1, &list2, nullptr);
+    }
+    if (result == ZE_RESULT_SUCCESS && event != nullptr) {
+      result = zeEventHostSynchronize(event, UINT64_MAX);
+    }
+    if (result == ZE_RESULT_SUCCESS) {
+      result = zeCommandQueueSynchronize(queue, UINT64_MAX);
+    }
+    std::cout << what << (result == ZE_RESULT_SUCCESS ? " done" : " FAILED") << std::endl;
+    return result == ZE_RESULT_SUCCESS;
+  };
+  auto update_count = [&](uint32_t x) {
+    ze_group_count_t gc = {x, 1, 1};
+    ze_mutable_group_count_exp_desc_t gc_desc = {ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC,
+                                                 nullptr, command_id2, &gc};
+    ze_mutable_commands_exp_desc_t up = {ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC, &gc_desc, 0};
+    return zeCommandListUpdateMutableCommandsExp(list2, &up);
+  };
+  auto set_signal = [&](ze_event_handle_t event) {
+    return zeCommandListUpdateMutableCommandSignalEventExp(list2, command_id2, event);
+  };
+
+  if (!execute2("5. add_one, group count 16, event A", events[0])) return 1;
+
+  ZE_CHECK(set_signal(events[1]));
+  ZE_CHECK(update_count(8));
+  ZE_CHECK(zeCommandListClose(list2));
+  if (!execute2("6. add_one, group count 8, event B", events[1])) return 1;
+
+  ZE_CHECK(set_signal(nullptr));
+  ZE_CHECK(update_count(4));
+  ZE_CHECK(zeCommandListClose(list2));
+  if (!execute2("7. add_one, group count 4, no event", nullptr)) return 1;
+
+  // An update the driver rejects must neither break the list nor change what is reported
+  ze_result_t rejected =
+      zeCommandListUpdateMutableCommandSignalEventExp(list2, command_id2 + 1000, events[0]);
+  if (rejected == ZE_RESULT_SUCCESS) {
+    std::cerr << "ERROR: update of an invalid command id was accepted" << std::endl;
+    return 1;
+  }
+  std::cout << "rejected update returned 0x" << std::hex << rejected << std::dec << std::endl;
+  ZE_CHECK(set_signal(nullptr));
+  ZE_CHECK(update_count(2));
+  ZE_CHECK(zeCommandListClose(list2));
+  if (!execute2("8. add_one, group count 2, after a rejected update", nullptr)) return 1;
+
+  zeCommandListDestroy(list2);
+  zeEventDestroy(events[1]);
+  zeEventDestroy(events[0]);
+  zeEventPoolDestroy(pool);
   zeCommandQueueDestroy(queue);
   zeCommandListDestroy(list);
   zeMemFree(context, buf);

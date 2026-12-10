@@ -10,6 +10,12 @@
 #   2. add_one      group count 64, group size 1   (group count updated)
 #   3. multiply_two group count 64, group size 1   (kernel switched)
 #   4. multiply_two group count 32, group size 2   (group count and group size updated)
+# A second list, whose command has a mutable signal event (application event A, then B, then
+# none, then a rejected update), runs four more times, one record each:
+#   5. add_one      group count 16
+#   6. add_one      group count 8    (signal event updated to B)
+#   7. add_one      group count 4    (signal event removed)
+#   8. add_one      group count 2    (after a rejected update)
 # A shadow command list that does not follow the updates reports the first launch three times.
 # Usage (from run_test.py -e): check_mutations.py <output files>
 # (a run where the sample exits 77, no mutable command list support, is skipped by
@@ -22,7 +28,8 @@ import re
 import sys
 
 EXPECTED = [("add_one", 32, 1), ("add_one", 64, 1), ("multiply_two", 64, 1),
-            ("multiply_two", 32, 2)]
+            ("multiply_two", 32, 2), ("add_one", 16, 1), ("add_one", 8, 1), ("add_one", 4, 1),
+            ("add_one", 2, 1)]
 KERNELS = ("add_one", "multiply_two")
 
 # Chrome names carry the shapes: "add_one[SIMD32 {64; 1; 1} {1; 1; 1}]", group count, then
