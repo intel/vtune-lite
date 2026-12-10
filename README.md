@@ -47,7 +47,7 @@ The command-line options are unchanged. The earlier history of the tool, under t
 - CMake 3.22 or above (CMake versions prior to 3.22 are not fully tested or validated)
 - C++ compiler with C++17 support
 - Intel® oneAPI Base Toolkits
-- Python 3.11 or later
+- Python 3.11 or later for running the tools (CMake accepts Python 3.10 or later for building)
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
