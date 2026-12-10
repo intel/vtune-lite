@@ -447,6 +447,9 @@ platform = Linux
 requires = L0
 command  = run_test.py -e cpp_test/ze_mutable_cmdlist/check_mutations.py ze_mutable_cmdlist
 scenario = --chrome-kernel-logging --output-format json
+# The metric query path (-q) skips the filtered-out commands of a mutable list: the same
+# eight launches must still be reported. The chrome trace is kept for the checker.
+scenario = -q --chrome-kernel-logging --output-format json
 
 [ze_counterbased_events]
 platform = Linux

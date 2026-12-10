@@ -5,7 +5,8 @@
 # =============================================================
 
 # Checks the chrome trace of a ze_mutable_cmdlist run. One command is appended to a mutable
-# command list and executed four times, with an update before each run after the first:
+# command list and executed four times, with an update before each run after the first
+# (the sample then runs four more times on a second list, listed after these):
 #   1. add_one      group count 32, group size 1
 #   2. add_one      group count 64, group size 1   (group count updated)
 #   3. multiply_two group count 64, group size 1   (kernel switched)
