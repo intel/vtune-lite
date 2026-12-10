@@ -92,7 +92,7 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   and metrics service have stopped.
 * New recordings use HTTPS kernel metrics links on `localhost:8000` (WSS for
   interactive dashboard sessions). Both the PDF server and dashboard require
-  TLS 1.3. Clients limited to TLS 1.2 or earlier cannot connect.
+  TLS 1.3 or later. Clients limited to TLS 1.2 or earlier cannot connect.
   Older HTTP metrics links get an empty temporary redirect to HTTPS on the same
   `localhost:8000` path and query. The original request URL is still plaintext;
   no report or dashboard content is served over that HTTP connection. The viewer
