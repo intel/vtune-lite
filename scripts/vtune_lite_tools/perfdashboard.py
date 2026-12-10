@@ -1284,7 +1284,7 @@ class MetricsResponseHeaders(OutputTransform):
         return status_code, headers, chunk
 
 
-def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfile=None):
+def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfile=None, public_port=None):
     warnings.filterwarnings(
         "ignore", message=r"^reference already known '[^']+'$", category=BokehUserWarning,
     )
@@ -1310,7 +1310,7 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfi
         ssl_certfile=certfile,
         ssl_keyfile=keyfile,
         session_token_expiration=3600,
-        allow_websocket_origin=[f"localhost:{port}", f"127.0.0.1:{port}"],
+        allow_websocket_origin=[f"localhost:{public_port or port}", f"127.0.0.1:{public_port or port}"],
         extra_patterns=[
             (rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
             (rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
@@ -1319,27 +1319,27 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfi
 
 
 def run_server(args, port=DEFAULT_PORT):
+    from vtune_lite_tools.metrics_redirect import metrics_redirect
     check_port_available(port)
     loop = IOLoop()
     server = None
     try:
-        client_tls = None
-        if args.https:
-            with apm.metrics_certificate(args.certificate, args.key) as (cert, tls_key):
-                server = create_server(args, io_loop=loop, port=port, certfile=cert, keyfile=tls_key)
-                client_tls = ssl.create_default_context()
-                client_tls.load_verify_locations(cafile=cert)
-        else:
-            server = create_server(args, io_loop=loop, port=port)
+        redirect = not args.https
+        with apm.metrics_certificate(args.certificate, args.key) as (cert, tls_key):
+            server = create_server(args, io_loop=loop, port=0 if redirect else port,
+                                   certfile=cert, keyfile=tls_key, public_port=port)
+            client_tls = ssl.create_default_context()
+            client_tls.load_verify_locations(cafile=cert)
         server.start()
-        print(f"Server ready at {dashboard_url(port, https=args.https)}", flush=True)
         print("Press Ctrl+C to exit.", flush=True)
         route = os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None)
         directory = os.environ.pop("VTUNE_LITE_VIEW_PRIVATE_DIR", None)
-        with metrics_access.open_trace_page(route, directory=directory) if route else nullcontext():
-            if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
-                loop.run_in_executor(None, lambda: prewarm_session(port, tls_context=client_tls))
-            loop.start()
+        with metrics_redirect(server.port, port) if redirect else nullcontext():
+            print(f"Server ready at {dashboard_url(port, https=True)}", flush=True)
+            with metrics_access.open_trace_page(route, directory=directory) if route else nullcontext():
+                if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
+                    loop.run_in_executor(None, lambda: prewarm_session(port, tls_context=client_tls))
+                loop.start()
     except KeyboardInterrupt:
         pass
     finally:
@@ -1376,8 +1376,8 @@ def start_server_process(metrics, trace=None, eustall=False,
         command.append("--eustall")
     if https:
         command.append("--https")
-        if certificate and tls_key:
-            command.extend(["--certificate", certificate, "--key", tls_key])
+    if certificate and tls_key:
+        command.extend(["--certificate", certificate, "--key", tls_key])
 
     env = {**os.environ, "VTUNE_LITE_DASHBOARD_PREWARM": str(int(prewarm))}
     if trace_route is not None:
@@ -1393,7 +1393,7 @@ def start_server_process(metrics, trace=None, eustall=False,
         time.sleep(0.5)
         try:
             with socket.create_connection(("localhost", port), timeout=1):
-                print(f"Server ready at {dashboard_url(port, https=https)}")
+                print(f"Server ready at {dashboard_url(port, https=True)}")
                 return proc
         except OSError:
             pass
@@ -1432,7 +1432,11 @@ def parse_arguments(argv=None):
                    help="event trace in JSON format, used to resolve EU stall kernel selections")
     p.add_argument("--eustall", action="store_true",
                    help="treat the input file as EU stall sampling data (detected from the file if not specified)")
-    p.add_argument("--https", action="store_true", help="serve HTTPS metrics links")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--https", action="store_true", help="accept only HTTPS metrics links")
+    modes.add_argument("--http", action="store_false", dest="https",
+                       help="also redirect HTTP links to HTTPS on the same port (default)")
+    p.set_defaults(https=False)
     p.add_argument("--certificate", help="localhost certificate for HTTPS metrics")
     p.add_argument("--key", help="private key for the HTTPS metrics certificate")
     p.add_argument("input",

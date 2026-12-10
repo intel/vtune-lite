@@ -29,6 +29,7 @@ from bokeh.util.token import generate_jwt_token, generate_session_id
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vtune_lite_tools import perfdashboard
 from vtune_lite_tools import perfmetrics as analyzeperfmetrics
+from vtune_lite_tools.metrics_redirect import metrics_redirect
 from vtune_lite_tools.perfdashboard import (check_port_available, create_server, prewarm_session,
                            start_server_process, stop_owned_process)
 
@@ -120,6 +121,13 @@ class BridgeTest(unittest.TestCase):
         addresses = []
         requests = [("/host/0/7/3/9", 200)]
         responses = []
+        public_port = None
+
+        @contextlib.contextmanager
+        def ephemeral_redirect(backend, port):
+            nonlocal public_port
+            with metrics_redirect(backend, 0) as public_port:
+                yield
 
         class ProbeServer(analyzeperfmetrics.HTTPServer):
             def __init__(self, address, handler):
@@ -136,8 +144,14 @@ class BridgeTest(unittest.TestCase):
                 worker.start()
                 try:
                     for path, code in requests:
-                        with contextlib.closing(http.client.HTTPConnection(
-                                "localhost", self.server_port, timeout=5)) as client:
+                        with contextlib.closing(http.client.HTTPConnection("localhost", public_port, timeout=5)) as client:
+                            client.request("GET", path)
+                            resp = client.getresponse()
+                            assert (resp.status, resp.getheader("Location"), resp.read()) == (
+                                307, f"https://localhost:{public_port}{path}", b"")
+                        with contextlib.closing(http.client.HTTPSConnection(
+                                "localhost", public_port, timeout=5, context=ssl.create_default_context(
+                                    cafile=Path.home() / ".vtune_lite/localhost.crt"))) as client:
                             client.request("GET", path)
                             resp = client.getresponse()
                             responses.append((resp.status, code, resp.read()))
@@ -146,10 +160,12 @@ class BridgeTest(unittest.TestCase):
 
         metrics = MagicMock(is_eustall=False)
         metrics.get_device.return_value.get_device_data.return_value.shape = (1, 1)
-        with patch.object(analyzeperfmetrics, "HTTPServer", ProbeServer), patch.object(
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch("vtune_lite_tools.metrics_redirect.metrics_redirect", ephemeral_redirect), \
+                patch.object(analyzeperfmetrics, "HTTPServer", ProbeServer), patch.object(
             analyzeperfmetrics, "HttpAnalyzePerfMetrics",
                         return_value=(None, io.BytesIO(b"test report"))) as render:
-            analyzeperfmetrics.PerfMetricsHTTPServer(SimpleNamespace(https=False), metrics)
+            analyzeperfmetrics.PerfMetricsHTTPServer(analyzeperfmetrics.ParseArguments(["--http", "metrics.csv"]), metrics)
         render.assert_called_once()
         self.assertEqual(responses, [(200, 200, b"test report")])
         self.assertTrue(addresses, "server did not bind any sockets")
@@ -188,7 +204,7 @@ class BridgeTest(unittest.TestCase):
                 analyzeperfmetrics, "GenerateSelfSignedCertificate", side_effect=generate
             ), patch.object(analyzeperfmetrics, "HttpAnalyzePerfMetrics", return_value=(None, io.BytesIO(b"report"))):
                 analyzeperfmetrics.PerfMetricsHTTPServer(
-                    SimpleNamespace(https=True, certificate=None, key=None), metrics)
+                    SimpleNamespace(https=True, http=False, certificate=None, key=None), metrics)
             self.assertEqual(requests, [(200, "no-referrer", b"report")])
 
     def test_duplicate_reference_warning_filter(self):
@@ -265,14 +281,29 @@ class BridgeTest(unittest.TestCase):
             server.start()
             worker = threading.Thread(target=loop.start)
             worker.start()
-            try:
+            with contextlib.ExitStack() as stack:
+                stack.callback(loop.close, all_fds=True)
+                stack.callback(worker.join, 5)
+                stack.callback(loop.add_callback, loop.stop)
+                stack.callback(loop.add_callback, server.stop)
+                public = stack.enter_context(metrics_redirect(server.port, 0))
+                path = "/host/0/7/3/9?name=a%20b&rank=1"
+                for method, target, status in [("GET", path, 307), ("HEAD", path, 307),
+                                                ("POST", path, 400), ("GET", "//external.example/", 400)]:
+                    with contextlib.closing(http.client.HTTPConnection("localhost", public, timeout=5)) as client:
+                        client.request(method, target, headers={"Host": "external.example"})
+                        response = client.getresponse()
+                        self.assertEqual(response.status, status)
+                        self.assertEqual(response.read(), b"")
+                        self.assertEqual(response.getheader("Location"),
+                                         f"https://localhost:{public}{path}" if status == 307 else None)
                 with contextlib.closing(http.client.HTTPSConnection(
-                        "localhost", server.port, context=context, timeout=5)) as client:
+                        "localhost", public, context=context, timeout=5)) as client:
                     client.request("GET", "/host/0/7/3/9")
                     self.assertEqual(client.getresponse().status, 302)
 
                 async def connect():
-                    request = HTTPRequest(f"wss://localhost:{server.port}/perfdashboard/ws",
+                    request = HTTPRequest(f"wss://localhost:{public}/perfdashboard/ws",
                                           ssl_options=context, connect_timeout=5)
                     ws = await websocket_connect(request, subprotocols=["bokeh", generate_jwt_token(generate_session_id())])
                     try:
@@ -280,11 +311,6 @@ class BridgeTest(unittest.TestCase):
                     finally:
                         ws.close()
                 asyncio.run(connect())
-            finally:
-                loop.add_callback(server.stop)
-                loop.add_callback(loop.stop)
-                worker.join(timeout=5)
-                loop.close(all_fds=True)
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("certutil"), "Linux NSS certutil required")
     def test_first_https_trusts_only_generated_leaf_and_respects_revocation(self):
@@ -344,7 +370,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(command[1], str(Path(perfdashboard.__file__).resolve()))
         self.assertEqual(command[2:], [str(Path("metrics.csv").resolve()),
                                        "--trace", str(Path("trace.json").resolve()), "--eustall"])
-        self.assertIn("http://localhost:8000/perfdashboard", output.getvalue())
+        self.assertIn("https://localhost:8000/perfdashboard", output.getvalue())
 
     def test_idle_connection_does_not_block_kernel_redirect(self):
         with tempfile.TemporaryDirectory() as directory:
