@@ -345,6 +345,7 @@ std::string LoggerFactory::ComputeAppName(void) {
 // LegacyLoggerFactory constructor
 LegacyLoggerFactory::LegacyLoggerFactory(uint32_t app_id, const std::string& log_file)
     : LoggerFactory(app_id), log_file_(log_file) {
+    log_file_bare_ = utils::GetEnv("VTUNE_LITE_LogFilenameBare") == "1";
     std::string dir = utils::GetEnv("VTUNE_LITE_TraceOutputDir");
     if (!dir.empty()) {
         CreateDirectory(dir);
@@ -366,7 +367,7 @@ LegacyLoggerFactory::LegacyLoggerFactory(uint32_t app_id, const std::string& log
 
 std::string LegacyLoggerFactory::GetReportDirPath() const {
     CXX_STD_FILESYSTEM_NAMESPACE::path report(log_file_);
-    if (!report.has_parent_path()) {
+    if (log_file_bare_ || !report.has_parent_path()) {
         return dir_path_;
     }
     // Resolve before taking the parent: the parent of a drive-relative Windows path

@@ -42,6 +42,9 @@
 #include "unimemory.h"
 #include "ze_loader.h"
 #include "logger_factory.h"
+#ifdef _WIN32
+#include "utils/win_child_follow.h"
+#endif /* _WIN32 */
 
 class VtuneLiteTracer {
  public:
@@ -467,6 +470,36 @@ class VtuneLiteTracer {
   }
 #endif /* BUILD_WITH_OPENCL */
 
+  // A followed child process (Windows) that did no GPU or API work, e.g. the
+  // cmd.exe behind system(), writes no output file.
+  bool SkipEmptyChildReport(
+      const ZeCollector* ze_collector,
+      const ClCollector* cl_cpu_collector,
+      const ClCollector* cl_gpu_collector,
+      bool api) const {
+#ifdef _WIN32
+    if (!utils::childfollow::IsFollowedChild()) {
+      return false;
+    }
+    uint64_t total = 0;
+    if (ze_collector != nullptr) {
+      total += api ? CalculateTotalFunctionTime(ze_collector) : CalculateTotalKernelTime(ze_collector);
+    }
+#if BUILD_WITH_OPENCL
+    if (cl_cpu_collector != nullptr) {
+      total += api ? CalculateTotalFunctionTime(cl_cpu_collector) : CalculateTotalKernelTime(cl_cpu_collector);
+    }
+    if (cl_gpu_collector != nullptr) {
+      total += api ? CalculateTotalFunctionTime(cl_gpu_collector) : CalculateTotalKernelTime(cl_gpu_collector);
+    }
+#endif /* BUILD_WITH_OPENCL */
+    return total == 0;
+#else /* _WIN32 */
+    (void)ze_collector; (void)cl_cpu_collector; (void)cl_gpu_collector; (void)api;
+    return false;
+#endif /* _WIN32 */
+  }
+
   void ReportTiming(
       const ZeCollector* ze_collector,
       const ClCollector* cl_cpu_collector,
@@ -478,6 +511,9 @@ class VtuneLiteTracer {
     }
 
     std::string stype = std::string(type);
+    if (SkipEmptyChildReport(ze_collector, cl_cpu_collector, cl_gpu_collector, stype == "API")) {
+      return;
+    }
 
     std::string ze_title =
       std::string("Total ") + stype +
@@ -586,6 +622,9 @@ class VtuneLiteTracer {
       const char* type) {
 
     if ((ze_collector == nullptr) && (cl_cpu_collector == nullptr) && (cl_gpu_collector == nullptr)) {
+      return;
+    }
+    if (SkipEmptyChildReport(ze_collector, cl_cpu_collector, cl_gpu_collector, false)) {
       return;
     }
 

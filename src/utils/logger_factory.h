@@ -271,6 +271,9 @@ protected:
 
 private:
     const std::string log_file_;
+    // The launcher exported -o absolute for a followed child but the user gave a bare
+    // name: GetReportDirPath() then still treats it as bare (see VTUNE_LITE_LogFilenameBare).
+    bool log_file_bare_ = false;
     // The -o file, or the default <app>.csv when there is none: what the metric file
     // names are made of (GetMetricsFileName()).
     std::string metrics_base_;
