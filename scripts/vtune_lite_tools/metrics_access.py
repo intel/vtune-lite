@@ -123,7 +123,7 @@ def _posix_mkdir(parent, name):
     return directory
 
 
-def _tls_parent():
+def tls_directory():
     home = Path.home().resolve(strict=True)
     parent = home / ".vtune_lite"
     if os.name == "posix":
@@ -148,7 +148,7 @@ def private_directory(*, for_tls=False):
     # A non-hidden directory under home is also visible to typical snap
     # browser home interfaces (unlike /tmp or a hidden ~/.cache directory).
     name = ("tls-" if for_tls else _DIR_PREFIX) + secrets.token_hex(16)
-    parent = _tls_parent() if for_tls else Path.home()
+    parent = tls_directory() if for_tls else Path.home()
     if os.name == "nt":
         directory = parent.resolve(strict=True) / name
         _windows_private_mkdir(directory)

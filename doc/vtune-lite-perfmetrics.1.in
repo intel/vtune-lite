@@ -154,7 +154,14 @@ Supply
 .B \-c
 and
 .BR \-e
-for a trusted localhost certificate; otherwise a temporary self-signed certificate is generated.
+to override the default pair ~/.vtune_lite/localhost.crt and ~/.vtune_lite/localhost.key.
+If either file is missing, the remaining regular file (if any) is backed up
+in the same private directory and a new self-signed pair is generated there for reuse.
+On Linux, NSS certutil registers only the newly generated server certificate in
+the current user's Chrome/Chromium trust database. Windows uses the current user's Root
+store; macOS uses the login Keychain for localhost SSL. If registration fails, trust it manually.
+Managed certificates renew on HTTPS startup when 30 days or less remain; the
+private key is retained and the certificate is replaced only after registration succeeds.
 .TP
 .BI \-c " file" ", " \-\-certificate " file"
 The certificate of the HTTPS server.

@@ -115,8 +115,19 @@ PDF chart (needs the Python package
 .BI \-\-certificate " file" ", " \-\-key " file"
 Use this certificate and its private key for HTTPS kernel links in PDF or
 dashboard mode. Use a certificate trusted by the browser for localhost to
-avoid warnings. If neither is supplied, the server generates a temporary
-self-signed certificate. Existing HTTP recordings continue to use HTTP.
+avoid warnings. Without these flags the viewer uses ~/.vtune_lite/localhost.crt
+and ~/.vtune_lite/localhost.key. If either is missing, it backs up any remaining
+regular file in the same private directory and generates a new self-signed
+pair there for reuse. On Linux, NSS certutil registers only the newly generated
+server certificate in the current user's Chrome/Chromium trust database.
+Windows uses the current user's Root store; macOS uses the login Keychain for localhost SSL.
+If registration is unavailable, trust the public certificate manually.
+Older HTTP recordings still use HTTP.
+.TP
+.B \-\-enable\-cert\-renewal
+Enroll an existing self-signed localhost test certificate and exit. New viewer-generated
+certificates are enrolled automatically. On HTTPS startup, the viewer registers a replacement
+before switching when 30 days or less remain. It never renews explicitly supplied certificates.
 .TP
 .BR \-h ", " \-\-help
 Print the options and exit.
