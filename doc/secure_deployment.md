@@ -91,8 +91,9 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   after a forced termination, remove any leftover directory once the viewer
   and metrics service have stopped.
 * New recordings use HTTPS kernel metrics links on `localhost:8000` (WSS for
-  interactive dashboard sessions). The viewer follows the recorded scheme;
-  older HTTP metrics links get an empty temporary redirect to HTTPS on the same
+  interactive dashboard sessions). Both the PDF server and dashboard require
+  TLS 1.3. Clients limited to TLS 1.2 or earlier cannot connect.
+  Older HTTP metrics links get an empty temporary redirect to HTTPS on the same
   `localhost:8000` path and query. The original request URL is still plaintext;
   no report or dashboard content is served over that HTTP connection. The viewer
   uses this compatibility mode for all recordings, forwarding TLS to a loopback-only

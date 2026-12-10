@@ -1652,6 +1652,15 @@ def ParseMetricsRequest(path):
 
     return "invalid", None
 
+def metrics_server_tls_context(cert, key):
+    if not ssl.HAS_TLSv1_3:
+        raise OSError("HTTPS metrics require a Python SSL runtime with TLS 1.3 support")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(cert, key)
+    return context
+
+
 def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
     from vtune_lite_tools import metrics_access
     try:
@@ -1743,8 +1752,7 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
         redirect = args.http
         with HTTPServer(('localhost', 0 if redirect else 8000), PerfMetricsRequestHandler) as httpd:
             with metrics_certificate(args.certificate, args.key) as (cert, tls_key):
-                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                context.load_cert_chain(cert, tls_key)
+                context = metrics_server_tls_context(cert, tls_key)
                 httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
             from vtune_lite_tools.metrics_redirect import metrics_redirect
             with metrics_redirect(httpd.server_port, 8000) if redirect else nullcontext():
