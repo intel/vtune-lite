@@ -35,7 +35,7 @@ constexpr int DATA_SIZE = 64;  // number of int elements
   do {                                                                               \
     ze_result_t _res = (call);                                                       \
     if (_res != ZE_RESULT_SUCCESS) {                                                 \
-      std::cerr << "ERROR: " << #call << " failed with error 0x" << std::hex << _res \
+      std::cerr << "ERROR: " << __FILE__ << ":" << __LINE__ << ": " << #call << " failed with error 0x" << std::hex << _res \
                 << std::dec << std::endl;                                            \
       return 1;                                                                      \
     }                                                                                \
@@ -74,7 +74,8 @@ static bool HasMutableCommandList(ze_driver_handle_t driver, ze_device_handle_t 
   }
   const ze_mutable_command_exp_flags_t needed =
       ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_SIZE |
-      ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_INSTRUCTION | ZE_MUTABLE_COMMAND_EXP_FLAG_SIGNAL_EVENT;
+      ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_INSTRUCTION | ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_ARGUMENTS |
+      ZE_MUTABLE_COMMAND_EXP_FLAG_SIGNAL_EVENT;
   if ((mutable_props.mutableCommandFlags & needed) != needed) {
     std::cout << "Device does not support every mutation the test needs (flags 0x" << std::hex
               << mutable_props.mutableCommandFlags << ", need 0x" << needed << std::dec << ")"
@@ -159,6 +160,7 @@ int main() {
   ze_mutable_command_id_exp_desc_t id_desc = {
       ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC, nullptr,
       ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_SIZE |
+          ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_ARGUMENTS |
           ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_INSTRUCTION};
   ze_kernel_handle_t kernels[2] = {add_one, multiply_two};
   uint64_t command_id = 0;
@@ -191,6 +193,19 @@ int main() {
   if (!execute("2. add_one, group count 64")) return 1;
 
   ZE_CHECK(zeCommandListUpdateMutableCommandKernelsExp(list, 1, &command_id, &multiply_two));
+  // The spec leaves the new kernel's group size and arguments undefined until they are set
+  // again through the command: a driver may read the ones of the previous kernel, or none.
+  ze_mutable_kernel_argument_exp_desc_t arg1_desc = {
+      ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC, nullptr, command_id, 1, sizeof(int),
+      &count};
+  ze_mutable_kernel_argument_exp_desc_t arg0_desc = {
+      ZE_STRUCTURE_TYPE_MUTABLE_KERNEL_ARGUMENT_EXP_DESC, &arg1_desc, command_id, 0,
+      sizeof(void*), &buf};
+  ze_mutable_group_size_exp_desc_t size1_desc = {ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC,
+                                                 &arg0_desc, command_id, 1, 1, 1};
+  ze_mutable_commands_exp_desc_t switch_update = {ZE_STRUCTURE_TYPE_MUTABLE_COMMANDS_EXP_DESC,
+                                                  &size1_desc, 0};
+  ZE_CHECK(zeCommandListUpdateMutableCommandsExp(list, &switch_update));
   ZE_CHECK(zeCommandListClose(list));
   if (!execute("3. multiply_two, group count 64")) return 1;
 
