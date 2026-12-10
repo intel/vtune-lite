@@ -114,8 +114,17 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("bokeh", result.stderr)
         self.assertIn(sys.executable, result.stderr)
-        self.assertIn("pip install -r requirements.txt", result.stderr)
+        self.assertIn(f'pip install -r "{launcher.parents[1] / "requirements.txt"}"', result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_installed_dashboard_hint_does_not_require_a_checkout(self):
+        manifest = Path(__file__).resolve().parents[1] / "requirements.txt"
+        with patch.object(uniview, "__file__", "/usr/share/vtune-lite/python/vtune_lite_tools/view.py"):
+            hint = uniview._dashboard_install_hint()
+        self.assertNotIn("requirements.txt", hint)
+        for line in manifest.read_text().splitlines():
+            if line.strip() and not line.startswith("#"):
+                self.assertIn(f'"{line.replace(" ", "")}"', hint)
 
     def test_dashboard_stops_before_removing_parent_owned_launch_directory(self):
         dashboard = Mock()

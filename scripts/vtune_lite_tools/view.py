@@ -294,6 +294,14 @@ def _run_metrics(args, apm, metrics_file, trace_file_path, trace_route, eustall)
     return apm.main(apm.ParseArguments(options), trace_route=trace_route)
 
 
+def _dashboard_install_hint():
+    scripts = Path(__file__).resolve().parents[1]
+    manifest = scripts.parent / "requirements.txt"
+    if scripts.name == "scripts" and manifest.is_file():
+        return f'python -m pip install -r "{manifest}"'
+    return 'python -m pip install "pandas>=2.2.1" "matplotlib>=3.8.0" "bokeh>=3.9" "cryptography>=42"'
+
+
 def main():
     args = ParseArguments();
     if args.enable_cert_renewal:
@@ -311,8 +319,9 @@ def main():
                 import_module("cryptography.x509")
         except ImportError as error:
             print(f"Cannot start --dashboard with {sys.executable}: {error}.\n"
-                  "Use a Python 3.11+ environment with the viewer dependencies installed "
-                  "(from the source checkout: python -m pip install -r requirements.txt).",
+                  "In a Python 3.11+ virtual environment, run:\n"
+                  f"  {_dashboard_install_hint()}\n"
+                  "Then run the viewer with that environment's Python.",
                   file=sys.stderr)
             return 1
 
