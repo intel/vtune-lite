@@ -814,13 +814,13 @@ For kernels that take a short time, you may find that the default sampling rate 
 
 #### Capture Kernel Assembly
 
-With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-assembly** option writes the assembly of every Level Zero kernel the application creates, one file per kernel, to an **asm** directory beside the other output (`asm.<pid>[.<rank>]` in the current or **--output-dir-path** directory, or **asm** under the vtune-lite launcher sub-directory of the **--result-dir** directory):
+With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-assembly** option writes the assembly of every Level Zero kernel the application creates, and with **--opencl** of every OpenCL kernel it creates (`clCreateKernel`, `clCreateKernelsInProgram`), one file per kernel, to an **asm** directory beside the other output (`asm.<pid>[.<rank>]` in the current or **--output-dir-path** directory, or **asm** under the vtune-lite launcher sub-directory of the **--result-dir** directory):
 
 ```sh
 $ vtune-lite -q --capture-assembly ./testapp
 ```
 
-A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and, unless **--skip-def-analysis** is given, the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
+A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and, unless **--skip-def-analysis** is given, the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Level Zero kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. An OpenCL kernel is captured from its program's device binary (for an ahead-of-time program built for several targets, the zebin of the device), so a kernel whose program has no device binary that can be read, for example one built before tracing started, is not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
 
 #### Sample Metrics of MPI Ranks
 

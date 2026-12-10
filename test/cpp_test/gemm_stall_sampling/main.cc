@@ -20,6 +20,9 @@
 //   4  one module, 6 kernels in the binary, 3 created, 2 launched
 //   5  one module, 3 kernels sharing one non-inlined function, 3 created, 3 launched
 //
+// --aot loads each module's ocloc build (<module>.aot, see cpp_test/CMakeLists.txt)
+// as a native binary instead of the .spv, covering ahead-of-time compiled modules.
+//
 // Scenario 4 is the interesting one for attribution: it keeps three populations
 // deliberately different in size - kernels present in the module binary (6),
 // kernels handed to zeKernelCreate (3), and kernels actually launched (2). That
@@ -156,22 +159,28 @@ static float Check(const std::vector<float>& a, float value) {
   return eps / a.size();
 }
 
-// Load a .spv next to the executable and create a module from it, with build_flags
-// (may be nullptr). Returns nullptr (after printing why) if the file is missing or the
-// driver rejects it.
+// Load a .spv next to the executable, or with aot its ocloc build (<module>.aot), and
+// create a module from it, with build_flags (may be nullptr). Returns nullptr (after
+// printing why) if the file is missing or the driver rejects it.
 static ze_module_handle_t CreateModule(ze_context_handle_t context, ze_device_handle_t device,
-                                       const char* module_name, const char* build_flags) {
-  std::vector<uint8_t> binary = utils::LoadBinaryFile(utils::GetExecutablePath() + module_name);
+                                       const char* module_name, const char* build_flags,
+                                       bool aot) {
+  std::string file = module_name;
+  if (aot) {
+    file.replace(file.size() - 4, 4, ".aot");
+  }
+  std::vector<uint8_t> binary = utils::LoadBinaryFile(utils::GetExecutablePath() + file);
   if (binary.size() == 0) {
-    std::cout << "[ERROR] Unable to find module " << module_name
+    std::cout << "[ERROR] Unable to find module " << file
               << ". The prebuilt .spv files are checked in beside this test's source and"
-                 " copied next to the executable at build time." << std::endl;
+                 " copied next to the executable at build time; the .aot files are built"
+                 " from them with ocloc (not gemm_shared.aot, see CMakeLists.txt)." << std::endl;
     return nullptr;
   }
 
   ze_module_desc_t module_desc = {ZE_STRUCTURE_TYPE_MODULE_DESC,
                                  nullptr,
-                                 ZE_MODULE_FORMAT_IL_SPIRV,
+                                 aot ? ZE_MODULE_FORMAT_NATIVE : ZE_MODULE_FORMAT_IL_SPIRV,
                                  static_cast<uint32_t>(binary.size()),
                                  binary.data(),
                                  build_flags,
@@ -473,7 +482,7 @@ static bool IsLaunchSkipped(const ScenarioPlan::ModulePlan& mp, const KernelSpec
 
 // Returns true if every launched kernel produced the expected result.
 static bool RunScenario(int scenario, ze_device_handle_t device, ze_driver_handle_t driver,
-                        unsigned size, unsigned iterations) {
+                        unsigned size, unsigned iterations, bool aot) {
   ScenarioPlan plan = GetScenarioPlan(scenario);
   if (plan.description == nullptr) {
     std::cout << "[ERROR] Unknown scenario " << scenario << std::endl;
@@ -501,7 +510,7 @@ static bool RunScenario(int scenario, ze_device_handle_t device, ze_driver_handl
   bool setup_ok = true;
   for (size_t m = 0; m < plan.modules.size() && setup_ok; ++m) {
     const ScenarioPlan::ModulePlan& mp = plan.modules[m];
-    ze_module_handle_t module = CreateModule(context, device, mp.module, mp.build_flags);
+    ze_module_handle_t module = CreateModule(context, device, mp.module, mp.build_flags, aot);
     if (module == nullptr) {
       setup_ok = false;
       break;
@@ -575,6 +584,7 @@ static void PrintUsage() {
             << "  --scenario N     scenario to run, 1-5 (default 1)" << std::endl
             << "  --size N         matrix dimension, N x N (default 256)" << std::endl
             << "  --iterations N   repeats of the whole scenario (default 4)" << std::endl
+            << "  --aot            load the modules' AOT builds (.aot) instead of SPIR-V" << std::endl
             << "  --list           list the scenarios and exit" << std::endl
             << "  --help           show this message and exit" << std::endl;
 }
@@ -606,6 +616,7 @@ int main(int argc, char* argv[]) {
   unsigned scenario = 1;
   unsigned size = 256;
   unsigned iterations = 4;
+  bool aot = false;
 
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--scenario") == 0) {
@@ -620,6 +631,8 @@ int main(int argc, char* argv[]) {
       if (!ParseUnsigned(argc, argv, i, "--iterations", iterations)) {
         return 1;
       }
+    } else if (strcmp(argv[i], "--aot") == 0) {
+      aot = true;
     } else if (strcmp(argv[i], "--list") == 0) {
       PrintScenarios();
       return 0;
@@ -658,7 +671,7 @@ int main(int argc, char* argv[]) {
   std::cout << "Target device: " << utils::ze::GetDeviceName(device) << std::endl;
 
   auto start = std::chrono::steady_clock::now();
-  bool ok = RunScenario(static_cast<int>(scenario), device, driver, size, iterations);
+  bool ok = RunScenario(static_cast<int>(scenario), device, driver, size, iterations, aot);
   auto end = std::chrono::steady_clock::now();
   std::chrono::duration<float> time = end - start;
 

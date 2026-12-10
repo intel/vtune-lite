@@ -318,10 +318,11 @@ VtuneLiteGetLevelZeroHeaders(vtune_lite_tool ${LEVEL_ZERO_COMMIT_ID})
 # Add IGA support for kernel disassembly.
 # Only the IGA C API headers are needed at build time, and only by the vtune-lite
 # executable: vtune_lite_tool - the library injected into the traced application -
-# collects the kernel records and module binaries but decodes nothing, so it needs
-# no IGA header, calls no IGA function and loads no iga64. The disassembly runs in
-# vtune-lite, which resolves iga64 dynamically via LibraryLoader on both Windows and
-# Linux.
+# collects the kernel records and module binaries and decodes no code (the OpenCL
+# collector reads only a fat binary's ar headers and ELF notes, to pick the device's
+# zebin), so it needs no IGA header, calls no IGA function and loads no iga64. The
+# disassembly runs in vtune-lite, which resolves iga64 dynamically via LibraryLoader
+# on both Windows and Linux.
 # vtune-lite owns its IGA header fetch (see cmake/HeaderFetch.cmake) so it can pin a
 # revision that defines IGA_XE3P_XPC and shield itself from a stale /usr/include/iga.
 # The pinned intel-graphics-compiler revision, IGA_COMMIT_ID, is in

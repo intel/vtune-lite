@@ -147,6 +147,34 @@ options  = --opencl
 scenario = -k
 scenario = --result-dir -k
 
+[cl_gemm_stall_sampling]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling cl_gemm GPU 1024 4
+requires = OPENCL
+options  = --opencl
+scenario = --stall-sampling
+
+[cl_gemm_stall_sampling_aot]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling_aot cl_gemm GPU 1024 4 aot
+requires = OPENCL
+options  = --opencl
+scenario = --stall-sampling
+
+[cl_gemm_capture_assembly]
+platform = Linux
+command  = run_test.py -e cpp_test/cl_gemm/check_asm.py -t cl_gemm_capture_assembly cl_gemm GPU 1024 4
+requires = OPENCL
+options  = --opencl --capture-assembly
+scenario = -k
+
+[cl_gemm_capture_assembly_aot]
+platform = Linux
+command  = run_test.py -e cpp_test/cl_gemm/check_asm.py -t cl_gemm_capture_assembly_aot cl_gemm GPU 1024 4 aot
+requires = OPENCL
+options  = --opencl --capture-assembly
+scenario = -k
+
 [conditional_trace]
 platform = Linux
 command  = run_test.py conditional_trace GPU
@@ -303,6 +331,16 @@ scenario = --stall-sampling --skip-def-analysis
 [gemm_stall_sampling_scenario5]
 platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario5 gemm_stall_sampling --scenario 5 --size 512 --iterations 4
+scenario = --stall-sampling
+
+[gemm_stall_sampling_aot_scenario1]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_aot_scenario1 gemm_stall_sampling --scenario 1 --size 256 --iterations 2 --aot
+scenario = --stall-sampling
+
+[gemm_stall_sampling_aot_scenario3]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_aot_scenario3 gemm_stall_sampling --scenario 3 --size 256 --iterations 2 --aot
 scenario = --stall-sampling
 
 [graph]

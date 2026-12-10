@@ -49,6 +49,29 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 
 #set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
 
+# AOT (native) builds of checked-in SPIR-V, for the --aot stall-sampling tests. More
+# than one target, so ocloc emits a fat binary - an ar archive of per-target zebins -
+# which is the format those tests exist for. Without ocloc nothing is generated and
+# the AOT tests fail on the missing file.
+set(VTUNE_LITE_TEST_AOT_DEVICES "pvc,bmg" CACHE STRING "ocloc -device list for AOT test binaries")
+find_program(OCLOC_EXECUTABLE ocloc)
+function(add_aot_binary target spv)
+  if(NOT OCLOC_EXECUTABLE)
+    return()
+  endif()
+  get_filename_component(name ${spv} NAME_WE)
+  add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${name}.aot
+                     COMMAND ${OCLOC_EXECUTABLE} compile -q -spirv_input -file ${spv}
+                             -device ${VTUNE_LITE_TEST_AOT_DEVICES} -options -g
+                             -output_no_suffix -output ${name}.aot
+                             -out_dir ${CMAKE_CURRENT_BINARY_DIR}
+                     DEPENDS ${spv} VERBATIM)
+  target_sources(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${name}.aot)
+  # The tests run the installed binary, which loads the .aot from its own directory
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${name}.aot
+          DESTINATION bin/${target} COMPONENT ${target})
+endfunction()
+
 
 add_subdirectory(cl_gemm)
 add_subdirectory(conditional_trace)

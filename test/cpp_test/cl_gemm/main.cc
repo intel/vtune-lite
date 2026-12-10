@@ -129,7 +129,7 @@ static float RunAndCheck(cl_kernel kernel, cl_command_queue queue,
 static void Compute(cl_device_id device, const std::vector<float>& a,
                     const std::vector<float>& b, std::vector<float>& c,
                     unsigned size, unsigned repeat_count,
-                    float expected_result) {
+                    float expected_result, bool aot) {
   VTUNE_LITE_ASSERT(device != nullptr);
   cl_int status = CL_SUCCESS;
 
@@ -143,14 +143,26 @@ static void Compute(cl_device_id device, const std::vector<float>& a,
     context, device, props, &status);
   VTUNE_LITE_ASSERT(status == CL_SUCCESS && queue != nullptr);
 
-  cl_program program = clCreateProgramWithSource(context, 1, &kKernelSource,
-                                                 nullptr, &status);
+  cl_program program = nullptr;
+  const char* build_options = nullptr;
+  if (aot) {
+    // ocloc's fat binary of gemm_single.spv, built next to the executable (see
+    // CMakeLists.txt). Its line info was compiled in.
+    std::vector<uint8_t> binary =
+        utils::LoadBinaryFile(utils::GetExecutablePath() + "gemm_single.aot");
+    VTUNE_LITE_ASSERT(!binary.empty());
+    const uint8_t* data = binary.data();
+    const size_t binary_size = binary.size();
+    program = clCreateProgramWithBinary(context, 1, &device, &binary_size, &data,
+                                        nullptr, &status);
+  } else {
+    program = clCreateProgramWithSource(context, 1, &kKernelSource, nullptr, &status);
+    // Kernel line info comes from the runtime build options, not the host build:
+    // -gline-tables-only emits .debug_line, -s names the source built from a string.
+    build_options = "-gline-tables-only -s cl_gemm_kernel.cl";
+  }
   VTUNE_LITE_ASSERT(status == CL_SUCCESS && program != nullptr);
-  // Kernel line info comes from the runtime build options, not the host build:
-  // -gline-tables-only emits .debug_line, -s names the source built from a string.
-  status = clBuildProgram(program, 1, &device,
-                          "-gline-tables-only -s cl_gemm_kernel.cl",
-                          nullptr, nullptr);
+  status = clBuildProgram(program, 1, &device, build_options, nullptr, nullptr);
   VTUNE_LITE_ASSERT(status == CL_SUCCESS);
 
   cl_kernel kernel = clCreateKernel(program, "GEMM", &status);
@@ -202,6 +214,8 @@ int main(int argc, char* argv[]) {
     repeat_count = std::stoul(argv[3]);
   }
 
+  const bool aot = (argc > 4 && strcmp(argv[4], "aot") == 0);
+
   std::cout << "OpenCL Matrix Multiplication (matrix size: " << size <<
     " x " << size << ", repeats " << repeat_count << " times)" << std::endl;
   std::cout << "Target device: " << utils::cl::GetDeviceName(device) <<
@@ -213,7 +227,7 @@ int main(int argc, char* argv[]) {
 
   auto start = std::chrono::steady_clock::now();
   float expected_result = A_VALUE * B_VALUE * size;
-  Compute(device, a, b, c, size, repeat_count, expected_result);
+  Compute(device, a, b, c, size, repeat_count, expected_result, aot);
   auto end = std::chrono::steady_clock::now();
   std::chrono::duration<float> time = end - start;
 
