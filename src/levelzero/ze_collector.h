@@ -3896,20 +3896,28 @@ class ZeCollector {
     if (local_device_submissions_.IsFinalized()) {
       return;
     }
-    global_device_submissions_mutex_.lock_shared();
-    auto it = local_device_submissions_.commands_submitted_.begin();
-    while (it != local_device_submissions_.commands_submitted_.end()) {
-      ZeCommand *command = *it;
-      if (command->command_list_ == cmdlist && !command->immediate_ && !command->graph_command_ &&
-          command->timestamps_on_event_reset_ == nullptr && command->device_global_timestamps_ == nullptr) {
-        std::cerr << "[WARNING] Dropping a command whose signal event was reset before its timestamps were read" << std::endl;
-        local_device_submissions_.commands_free_pool_.push_back(command);
-        it = local_device_submissions_.commands_submitted_.erase(it);
-        continue;
+    // The clone may have been submitted by another thread: scan every thread's submissions,
+    // as ProcessAllCommandsSubmitted() does (same lock, same order: the caller holds no
+    // global_device_submissions_mutex_), and return each clone to the pool of its owner.
+    global_device_submissions_mutex_.lock();
+    if (global_device_submissions_) {
+      for (auto s : *global_device_submissions_) {
+        auto& submissions = *s;
+        auto it = submissions.commands_submitted_.begin();
+        while (it != submissions.commands_submitted_.end()) {
+          ZeCommand *command = *it;
+          if (command->command_list_ == cmdlist && !command->immediate_ && !command->graph_command_ &&
+              command->timestamps_on_event_reset_ == nullptr && command->device_global_timestamps_ == nullptr) {
+            std::cerr << "[WARNING] Dropping a command whose signal event was reset before its timestamps were read" << std::endl;
+            submissions.commands_free_pool_.push_back(command);
+            it = submissions.commands_submitted_.erase(it);
+            continue;
+          }
+          ++it;
+        }
       }
-      ++it;
     }
-    global_device_submissions_mutex_.unlock_shared();
+    global_device_submissions_mutex_.unlock();
   }
 
   void PrepareToExecuteCommandLists(
@@ -7386,10 +7394,8 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       // Earlier submissions of this command still read timestamps from the old event; the
       // application has synchronized (required by the extension), so finish processing them
       // before a tool event is recycled.
-      // Only a tool event is recycled: an application event is left to the application.
-      if (collector->event_cache_.QueryEvent(old_event)) {
-        collector->ProcessAllCommandsSubmitted(nullptr);
-      }
+      // Any thread may still have submissions that read the old event, tool or application.
+      collector->ProcessAllCommandsSubmitted(nullptr);
       collector->event_cache_.ReleaseEvent(old_event);  // no-op for events of the application
     }
     else {
