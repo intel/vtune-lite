@@ -767,6 +767,7 @@ struct ZeCommandMetricQuery {
   ze_device_handle_t device_;
   ZeKernelCommandType type_;
   bool immediate_;
+  bool skip_;  // the command is filtered out (see ZeCommand::skip_): consume the query, keep no profile
 };
 
 struct ZeCommand {
@@ -803,6 +804,10 @@ struct ZeCommand {
   bool implicit_scaling_;
   bool immediate_;
   bool graph_command_;  // true if this command is part of a graph execution (event is owned by graph)
+  // The kernel bound to a mutable command id was replaced by one that --include-kernels/
+  // --exclude-kernels filters out: the shadow command stays (its slot, events and timestamps
+  // are still part of the list) but a replay reports nothing.
+  bool skip_;
   uintptr_t command_list_generation_;  // graph replay clones: generation of command_list_'s descriptor
 };
 
@@ -909,6 +914,7 @@ struct ZeDeviceSubmissions {
     command->index_timestamps_on_commands_completion_ = nullptr;   // indices to timestamps_on_commands_completion_
     command->index_timestamps_on_event_reset_ = nullptr;
     command->graph_command_ = false;
+    command->skip_ = false;
     command->command_list_generation_ = 0;
 
     return command;
@@ -939,7 +945,7 @@ struct ZeDeviceSubmissions {
       // Do not reset cmd->event_ here: the command may have completed and signaled it.
       // ProcessCommandSubmitted() resets it.
 
-      if (kids) {
+      if (kids && !cmd->skip_) {
         kids->push_back(cmd->instance_id_);
       }
       SubmitKernelCommand(cmd);
@@ -1009,6 +1015,7 @@ struct ZeDeviceSubmissions {
     query->metric_query_ = nullptr;
     query->metric_query_event_ = nullptr;
     query->device_ = nullptr;
+    query->skip_ = false;
 
     return query;
   }
@@ -1261,6 +1268,9 @@ struct ZeCommandList {
   std::map<uint64_t, ZeCommand *> mutable_commands_;
   uint64_t next_command_id_ = 0;  // id returned for the command to be appended next
   bool has_next_command_id_ = false;
+  // The pending id was requested with the signal event mutable (flags 0 means every flag bar
+  // kernel instruction, so it counts as mutable too).
+  bool next_command_id_signal_mutable_ = false;
   std::vector<ZeCommandMetricQuery *> metric_queries_;  // if non-immediate command list
   std::vector<ze_kernel_timestamp_result_t *> timestamps_on_event_reset_; // timestamps queried on event reset
   ze_kernel_timestamp_result_t *timestamps_on_commands_completion_; // timestamps queried on commands completion
@@ -2628,9 +2638,11 @@ class ZeCollector {
             }
           }
         }
-      } else {
+      } else if (!command_metric_query->skip_) {
         return false;
       }
+      // A filtered-out command has no profile to attach the data to: the query is consumed
+      // and reset all the same, or it would stay pending (and unreusable) for good.
       event_cache_.ResetEvent(command_metric_query->metric_query_event_);
       query_pools_.ResetQuery(command_metric_query->metric_query_);
       if (command_metric_query->immediate_) {
@@ -3110,6 +3122,15 @@ class ZeCollector {
   }
 
   inline void ProcessCommandSubmitted(ZeDeviceSubmissions& submissions, ZeCommand *command, std::vector<uint64_t> *kids, bool on_event) {
+
+    if (command->skip_) {
+      // A mutable command now runs a filtered-out kernel: report nothing, but the signal event
+      // is consumed like any other (see the end of this function).
+      event_cache_.ResetEvent(command->event_);
+      command->event_ = nullptr;
+      command->in_order_counter_event_ = nullptr;
+      return;
+    }
 
     if (kids) {
         kids->push_back(command->instance_id_);
@@ -3935,6 +3956,7 @@ class ZeCollector {
 
           if (cmd_query) {
             *cmd_query = *(command->command_metric_query_);
+            cmd_query->skip_ = command->skip_;
             // Exit callback will reset cmd_query->metric_query_event_ and backfill cmd_query->instance_id_
             local_device_submissions_.StageCommandMetricQuery(cmd_query);
           }
@@ -4522,11 +4544,16 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        // A command bound to a mutable command id may get another signal event after the list
-        // is closed, but the timestamp query recorded at close (OnEnterCommandListClose) keeps
+        // A command whose signal event is mutable may get another event after the list is
+        // closed, but the timestamp query recorded at close (OnEnterCommandListClose) keeps
         // waiting on and reading the event it was given. Such a command reads its timestamps
         // from its own event on the host instead (command.event_ follows the mutation).
-        if (reset_event_on_device_ && !it->second->has_next_command_id_) {
+        // Known limitation: if the application also appends a reset of that event inside the
+        // list, the host read sees an unsignaled event and the launch is not reported. A mutable
+        // command whose signal event cannot change (no SIGNAL_EVENT flag) keeps device-side
+        // capture, which is reset-safe.
+        if (reset_event_on_device_ &&
+            !(it->second->has_next_command_id_ && it->second->next_command_id_signal_mutable_)) {
           int seq = it->second->num_timestamps_++;
           it->second->index_timestamps_on_commands_completion_.push_back(-1);
           it->second->index_timestamps_on_event_reset_.push_back(-1);
@@ -7095,11 +7122,16 @@ typedef struct _zex_kernel_register_file_size_exp_t {
   // command as it was first appended.
 
   // Remembers the id the application got for the command it appends next.
-  void SetNextMutableCommandId(ze_command_list_handle_t command_list, uint64_t command_id) {
+  static bool IsSignalEventMutable(const ze_mutable_command_id_exp_desc_t* desc) {
+    return desc == nullptr || desc->flags == 0 || (desc->flags & ZE_MUTABLE_COMMAND_EXP_FLAG_SIGNAL_EVENT) != 0;
+  }
+
+  void SetNextMutableCommandId(ze_command_list_handle_t command_list, uint64_t command_id, bool signal_mutable) {
     command_lists_mutex_.lock();
     auto it = command_lists_.find(command_list);
     if (it != command_lists_.end() && !it->second->immediate_) {
       it->second->next_command_id_ = command_id;
+      it->second->next_command_id_signal_mutable_ = signal_mutable;
       it->second->has_next_command_id_ = true;
     }
     command_lists_mutex_.unlock();
@@ -7158,7 +7190,7 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       void* global_data, void** /* instance_data */) {
     if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
       reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
-          *(params->phCommandList), **(params->ppCommandId));
+          *(params->phCommandList), **(params->ppCommandId), IsSignalEventMutable(*(params->pdesc)));
     }
   }
 
@@ -7167,7 +7199,7 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       void* global_data, void** /* instance_data */) {
     if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
       reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
-          *(params->phCommandList), **(params->ppCommandId));
+          *(params->phCommandList), **(params->ppCommandId), IsSignalEventMutable(*(params->pdesc)));
     }
   }
 
@@ -7225,6 +7257,7 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       ze_kernel_handle_t kernel = (*(params->pphKernels))[i];
       uint64_t kernel_id = 0;
       ZeKernelGroupSize group_size{};
+      bool skip = false;
       bool found = false;
 
       kernel_command_properties_mutex_.lock_shared();
@@ -7232,6 +7265,7 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       if (kit != active_kernel_properties_->end()) {
         kernel_id = kit->second.id_;
         group_size = kit->second.group_size_;
+        skip = kit->second.skip_;
         found = true;
       }
       kernel_command_properties_mutex_.unlock_shared();
@@ -7240,10 +7274,13 @@ typedef struct _zex_kernel_register_file_size_exp_t {
         std::cerr << "[ERROR] Kernel (" << kernel << ") is not found." << std::endl;
         continue;
       }
+      // Known limitation: a command whose first kernel was filtered out has no shadow command
+      // (nothing was instrumented), so replacing it with an included kernel is not reported.
       collector->MutateShadowCommand(*(params->phCommandList), (*(params->ppCommandId))[i],
         [&](ZeCommandList&, ZeCommand& command) {
           command.kernel_command_id_ = kernel_id;
           command.group_size_ = group_size;
+          command.skip_ = skip;  // the new kernel's filter decision applies from now on
         });
     }
   }
@@ -7287,8 +7324,8 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     ze_event_handle_t old_event = nullptr;
     bool found = collector->MutateShadowCommand(*(params->phCommandList), *(params->pcommandId),
       [&](ZeCommandList&, ZeCommand& command) {
-        // Mutable commands are never in event_to_timestamp_seq_ (see the kernel append), so
-        // their timestamps are read from command.event_ alone.
+        // A command with a mutable signal event is never in event_to_timestamp_seq_ (see the
+        // kernel append), so its timestamps are read from command.event_ alone.
         old_event = command.event_;
         command.event_ = new_event;
       });
