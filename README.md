@@ -303,6 +303,9 @@ The options can be one or more of the following:
 --verbose [-v]                                Enable verbose mode to show kernel shapes
                                               Kernel shapes are always enabled in timelines for Level Zero backend
 --demangle                                    Demangle kernel names. For OpenCL backend only. Kernel names are always demangled for Level Zero backend
+--no-kernel-signature                         Show kernel names without their signatures, e.g. allreduce_small_impl() instead of
+                                              allreduce_small_impl(void const**, ...)::{lambda...}. Kernel shapes are kept
+                                              Full signatures are shown if this option is not present
 --separate-tiles                              Trace each tile separately in case of implicit scaling
 --tid                                         Output TID in host API trace
 --pid                                         Output PID in host API and device activity trace

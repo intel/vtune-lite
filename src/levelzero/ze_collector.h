@@ -1267,15 +1267,19 @@ ze_result_t (*ZexKernelGetBaseAddress)(ze_kernel_handle_t hKernel, uint64_t *bas
 // unknown), "name[128000000]" or "name"; "" if id is unknown.
 // If kernel_info_id is given and id is known, it receives the KernelInfoId of the full
 // (detailed) name (see ze_kernel_info_ids_), whether or not detailed is set.
-inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size,
-                                          bool detailed = true, uint64_t* kernel_info_id = nullptr) {
+//
+// display selects the name for output (--no-kernel-signature drops the signature of a compute
+// kernel) rather than the name that identifies the kernel. Use GetZeKernelCommandName() for
+// comparisons, aggregation and the files read back later, GetZeKernelDisplayName() for labels.
+inline std::string GetZeKernelCommandNameImpl(uint64_t id, const ze_group_count_t& group_count, size_t size,
+                                              bool detailed, uint64_t* kernel_info_id, bool display) {
   std::string str;
   kernel_command_properties_mutex_.lock_shared();
   auto it = kernel_command_properties_->find(id);
   if (it != kernel_command_properties_->end()) {
     // str is the name, then the name with its shapes (the full name), then the result.
     str = utils::Demangle(it->second.name_.c_str());
-    const size_t name_size = str.size();
+    size_t name_size = str.size();
     if (detailed || (kernel_info_id != nullptr)) {
       std::string shapes;
       if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
@@ -1304,7 +1308,14 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
       str += shapes;
     }
     if (kernel_info_id != nullptr) {
-      *kernel_info_id = GetZeKernelInfoId(str);
+      *kernel_info_id = GetZeKernelInfoId(str);  // of the full name, whatever is shown
+    }
+    // --no-kernel-signature: show the name of a compute kernel without its signature. The
+    // kernel info id above is of the full name, so it does not change with the option.
+    if (display && (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) && utils::NoKernelSignature()) {
+      std::string stripped = utils::StripKernelSignature(str.substr(0, name_size));
+      str.replace(0, name_size, stripped);
+      name_size = stripped.size();
     }
     if (!detailed) {
       str.resize(name_size);
@@ -1318,10 +1329,28 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
   return str;
 }
 
+// The full name: it identifies the kernel.
+inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true, uint64_t* kernel_info_id = nullptr) {
+  return GetZeKernelCommandNameImpl(id, group_count, size, detailed, kernel_info_id, false);
+}
+
 inline std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size,
                                           bool detailed = true, uint64_t* kernel_info_id = nullptr) {
   const ze_group_count_t& gcount = group_count;
-  return GetZeKernelCommandName(id, gcount, size, detailed, kernel_info_id);
+  return GetZeKernelCommandNameImpl(id, gcount, size, detailed, kernel_info_id, false);
+}
+
+// The name to show: without the signature of a compute kernel under --no-kernel-signature.
+inline std::string GetZeKernelDisplayName(uint64_t id, const ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true) {
+  return GetZeKernelCommandNameImpl(id, group_count, size, detailed, nullptr, true);
+}
+
+inline std::string GetZeKernelDisplayName(uint64_t id, ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true) {
+  const ze_group_count_t& gcount = group_count;
+  return GetZeKernelCommandNameImpl(id, gcount, size, detailed, nullptr, true);
 }
 
 inline uint64_t GetZeKernelId(uint64_t id) {
@@ -1732,10 +1761,10 @@ class ZeCollector {
       total_time += it.second.execute_time_;
       std::string kname;
       if (it.first.tile_ >= 0) {
-        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       else {
-        kname = GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       if (kname.size() > max_name_size) {
         max_name_size = kname.size();
@@ -1846,10 +1875,10 @@ class ZeCollector {
       total_submit_time += it.second.submit_time_;
       std::string kname;
       if (it.first.tile_ >= 0) {
-        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       else {
-        kname = GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       if (kname.size() > max_name_size) {
         max_name_size = kname.size();
@@ -3049,7 +3078,7 @@ class ZeCollector {
   void PrintCommandCompleted(const ZeCommand *command, uint64_t kernel_start, uint64_t kernel_end) {
     std::string str("Thread ");
     str += std::to_string(command->tid_) + " Device " + std::to_string(reinterpret_cast<uintptr_t>(command->device_)) +
-      " : " + GetZeKernelCommandName(command->kernel_command_id_, command->group_count_, command->mem_size_) + " [ns] " +
+      " : " + GetZeKernelDisplayName(command->kernel_command_id_, command->group_count_, command->mem_size_) + " [ns] " +
       std::to_string(command->append_time_) + " (append) " +
       std::to_string(command->submit_time_) + " (submit) " +
       std::to_string(kernel_start) + " (start) " +
@@ -6922,6 +6951,8 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       // Then, check exclude_kernels_ to see if the kernel should be excluded (if any match, skip=true).
       desc.skip_ = false;
       if (!collector->include_kernels_.empty() || !collector->exclude_kernels_.empty()) {
+        // The filters match the full demangled name, whether or not --no-kernel-signature
+        // hides the signature in the reports, so existing filter strings keep working.
         std::string demangled_name = utils::Demangle(desc.name_.c_str());
         if (!collector->include_kernels_.empty()) {
           desc.skip_ = true;

@@ -185,6 +185,11 @@ command           = cpp_test/print_options_schema/check_options_schema.py {vtune
 requires          = none
 defaults-scenario = False
 
+[kernel_signature]
+command           = cpp_test/kernel_signature/check_kernel_signature.py {bin} {vtune_lite}
+requires          = none
+defaults-scenario = False
+
 [metric_config_parser]
 command           = cpp_test/metric_config/check_config_node.py {bin}
 requires          = none

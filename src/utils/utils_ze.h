@@ -26,6 +26,7 @@
 #include "unitimer.h"
 
 #include "utils/demangle.h"
+#include "utils/kernel_signature.h"
 #include "logger_factory.h"
 #include "utils/vtune_lite_assert.h"
 #include "utils/utils.h"

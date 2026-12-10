@@ -62,6 +62,7 @@ add_subdirectory(grf)
 # internal_conditional_trace exercises the in-application stop control
 # (__itt_detach / VTUNE_LITE_ENABLE_COLLECTION).
 add_subdirectory(internal_conditional_trace)
+add_subdirectory(kernel_signature)
 add_subdirectory(metric_config)
 add_subdirectory(sanitize_path)
 add_subdirectory(timestamp_anchor)

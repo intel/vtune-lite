@@ -385,6 +385,20 @@ Zero backend always include them.
 Demangle kernel names (OpenCL backend; Level Zero names are always
 demangled).
 .TP
+.B \-\-no\-kernel\-signature
+Show kernel names without their signatures: the name of the outermost function
+(or the SYCL kernel type name) followed by
+.BR "()" ,
+for example
+.B allreduce_small_impl()
+instead of the full name with its parameters and lambdas. Namespace and class
+qualifiers and the kernel shapes are kept. Compute kernels only. The
+.B \-\-include\-kernels
+and
+.B \-\-exclude\-kernels
+filters still match the full name. Full names are shown if this option is not
+present.
+.TP
 .B \-\-separate\-tiles
 Trace each tile separately in case of implicit scaling.
 .TP
