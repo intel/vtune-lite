@@ -42,8 +42,8 @@ set(VTUNE_LITE_MIN_IGC_VERSION 2.26.0)          # installed IGC/IGA headers
 # point to a source tree instead of cloning), and the revision the OpenCL
 # tracing headers vendored under third_party/compute-runtime/include were taken
 # from. An installed package is accepted when zet_intel_gpu_metric.h declares
-# zetIntelMetricTypeIpBitsExp (first shipped with this commit, driver 26.49).
-set(COMPUTE_RUNTIME_COMMIT "c050b1c91475a304edb80c856de896d20adf46d1")
+# zetIntelMetricTypeIpBitsExp (first shipped in driver 26.49).
+set(COMPUTE_RUNTIME_COMMIT "ca9b339b6dbf42c0871b955625624baf14c85662")
 
 # --- OpenCL headers -- https://github.com/KhronosGroup/OpenCL-Headers --------
 set(OPENCL_HEADERS_COMMIT "dcd5bede6859d26833cd85f0d6bbcee7382dc9b3")
