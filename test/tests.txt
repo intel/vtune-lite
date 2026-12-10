@@ -190,6 +190,22 @@ command           = cpp_test/kernel_signature/check_kernel_signature.py {bin} {v
 requires          = none
 defaults-scenario = False
 
+# --no-kernel-signature and VTUNE_LITE_NoKernelSignature=1 on a GPU: dpc_gemm is profiled
+# with -d -v without them, with the option and with the variable, and the reports are
+# compared: kernel names end in "()" and their shape; the shape, the memory copies, the
+# kernel count and its calls are unchanged (merging of same-name kernels is
+# covered by the checker's --self-test: dpc_gemm has one compute kernel). Skipped (77) on a host without an Intel GPU.
+[kernel_signature_gpu]
+platform          = Linux
+command           = cpp_test/kernel_signature_gpu/check_kernel_signature_gpu.py {bin} {vtune_lite}
+defaults-scenario = False
+
+# The checks of kernel_signature_gpu on made-up reports; needs no GPU.
+[kernel_signature_gpu_checker]
+command           = cpp_test/kernel_signature_gpu/check_kernel_signature_gpu.py --self-test
+requires          = none
+defaults-scenario = False
+
 [metric_config_parser]
 command           = cpp_test/metric_config/check_config_node.py {bin}
 requires          = none
