@@ -15,8 +15,9 @@
 // execution each, always with exactly one profiling record:
 //   5. add_one,      16 groups, application event A signals
 //   6. add_one,       8 groups, event updated to application event B, waited on B
-//   7. add_one,       4 groups, event updated to nullptr
-//   8. add_one,       2 groups, after a rejected update (invalid command id)
+//   7. add_one,       4 groups, after a rejected update (invalid command id), waited on B
+// The signal event is never updated to nullptr: the extension requires the new event to match
+// the type, scope and flags of the command's source event, and BMG crashes on it (SIGSEGV).
 // The tool's report must show the updated group count, kernel name and group size. Exit status 77 means the driver does not support the extension.
 
 #include <level_zero/ze_api.h>
@@ -282,11 +283,6 @@ int main() {
   ZE_CHECK(zeCommandListClose(list2));
   if (!execute2("6. add_one, group count 8, event B", events[1])) return 1;
 
-  ZE_CHECK(set_signal(nullptr));
-  ZE_CHECK(update_count(4));
-  ZE_CHECK(zeCommandListClose(list2));
-  if (!execute2("7. add_one, group count 4, no event", nullptr)) return 1;
-
   // An update the driver rejects must neither break the list nor change what is reported
   ze_result_t rejected =
       zeCommandListUpdateMutableCommandSignalEventExp(list2, command_id2 + 1000, events[0]);
@@ -295,10 +291,9 @@ int main() {
     return 1;
   }
   std::cout << "rejected update returned 0x" << std::hex << rejected << std::dec << std::endl;
-  ZE_CHECK(set_signal(nullptr));
-  ZE_CHECK(update_count(2));
+  ZE_CHECK(update_count(4));
   ZE_CHECK(zeCommandListClose(list2));
-  if (!execute2("8. add_one, group count 2, after a rejected update", nullptr)) return 1;
+  if (!execute2("7. add_one, group count 4, after a rejected update", events[1])) return 1;
 
   zeCommandListDestroy(list2);
   zeEventDestroy(events[1]);
