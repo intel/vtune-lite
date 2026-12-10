@@ -33,7 +33,7 @@ def _validate_trace_route(route):
 
 
 def _windows_private_mkdir(path):
-    # Older Python 3.10+ patch releases ignore mkdir's mode on Windows. Set
+    # Older Python 3.11+ patch releases ignore mkdir's mode on Windows. Set
     # Set the protected, inheritable DACL before writing private files.
     import ctypes
     from ctypes import wintypes as w
@@ -80,7 +80,7 @@ def _check_windows_directory(directory):
         raise ctypes.WinError(status)
     try:
         # TOKEN_USER starts with a SID pointer. The process token pseudo-handle
-        # is supported on all versions of Windows that support Python 3.10+.
+        # is supported on all versions of Windows that support Python 3.11+.
         token, size = w.HANDLE(-4), w.DWORD()
         advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
         data = ctypes.create_string_buffer(size.value)

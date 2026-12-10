@@ -19,7 +19,7 @@ if(WIN32)
   include("${PROJECT_SOURCE_DIR}/../../cmake/LevelZero.cmake")
 endif()
 
-find_package(Python 3.10 COMPONENTS Interpreter REQUIRED)
+find_package(Python 3.11 COMPONENTS Interpreter REQUIRED)
 
 # Some compiler distributions ship an IntelSYCLConfig.cmake whose SYCL
 # feature test fails even though icpx -fsycl works. With this option ON,

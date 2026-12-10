@@ -47,7 +47,7 @@ The command-line options are unchanged. The earlier history of the tool, under t
 - CMake 3.22 or above (CMake versions prior to 3.22 are not fully tested or validated)
 - C++ compiler with C++17 support
 - Intel® oneAPI Base Toolkits
-- Python 3.10 or later
+- Python 3.11 or later
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
@@ -87,7 +87,7 @@ or
 make install
 ```
 
-Without `-DCMAKE_INSTALL_PREFIX`, `make install` installs under CMake's default, `/usr/local` (`bin/`, `lib/`, `share/`, `etc/` below it). The installed `vtune-lite-*` commands run with `/usr/bin/python3` (their `#!` line); a distribution whose `python3` is older than the 3.10 they need builds with `-DVTUNE_LITE_PYTHON=/usr/bin/python3.11` (or whichever newer interpreter it ships) and makes the package depend on it. Installing runs that interpreter (when present and new enough, else the one found at configure time) to byte-compile the tools' modules; `-DVTUNE_LITE_BYTE_COMPILE=OFF` skips that.
+Without `-DCMAKE_INSTALL_PREFIX`, `make install` installs under CMake's default, `/usr/local` (`bin/`, `lib/`, `share/`, `etc/` below it). The installed `vtune-lite-*` commands run with `/usr/bin/python3` (their `#!` line); a distribution whose `python3` is older than the 3.11 they need builds with `-DVTUNE_LITE_PYTHON=/usr/bin/python3.11` (or whichever newer interpreter it ships) and makes the package depend on it. Installing runs that interpreter (when present and new enough, else the one found at configure time) to byte-compile the tools' modules; `-DVTUNE_LITE_BYTE_COMPILE=OFF` skips that.
 
 Packaged builds add **-DVTUNE_LITE_INSTALL_MAN_PAGE=ON** to install the manual pages `vtune-lite(1)`, `vtune-lite-view(1)`, `vtune-lite-mergetrace(1)` and `vtune-lite-perfmetrics(1)` (`doc/*.1.in`) under `<installpath>/share/man/man1`; read them with `man -M <installpath>/share/man vtune-lite`. To build a distribution package, configure for the system prefix and stage the install tree with `DESTDIR`:
 

@@ -7,7 +7,7 @@ if(NOT DEFINED CMAKE_BUILD_TYPE)
 endif()
 
 project(vtune_lite C CXX)
-find_package(Python 3.10 COMPONENTS Interpreter REQUIRED)
+find_package(Python 3.11 COMPONENTS Interpreter REQUIRED)
 
 list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 include(HeaderFetch)   # also loads cmake/ThirdPartyVersions.cmake
@@ -484,7 +484,7 @@ endforeach()
 # The interpreter the installed commands run with (their #! line) and that
 # byte-compiles their modules at install time. /usr/bin/python3 is what the
 # distribution packaging guidelines prescribe; a distribution whose python3 is
-# older than the 3.10 the tools need sets it to the newer interpreter it ships
+# older than the 3.11 the tools need sets it to the newer interpreter it ships
 # (e.g. -DVTUNE_LITE_PYTHON=/usr/bin/python3.11) and depends on that package.
 set(VTUNE_LITE_PYTHON "/usr/bin/python3" CACHE FILEPATH
     "Python interpreter of the installed vtune-lite-* commands (their #! line)")
@@ -549,7 +549,7 @@ endforeach()
 # Byte-compile the installed package (what Fedora's %py_byte_compile does for a
 # private module directory): __pycache__/*.pyc for the interpreter the entry points
 # run with (VTUNE_LITE_PYTHON) when this host has it and it is new enough for the
-# tools (3.10); otherwise the build's interpreter - with paths recorded relative to
+# tools (3.11); otherwise the build's interpreter - with paths recorded relative to
 # the install prefix (-s / -p) so the tree relocates. VTUNE_LITE_BYTE_COMPILE=OFF
 # skips it: a build whose python3 is not the target's, or a Debian package built
 # with dh_python3, which byte-compiles at install time itself and must not ship
@@ -560,11 +560,11 @@ if (EXISTS "${VTUNE_LITE_PYTHON}")
   execute_process(COMMAND "${VTUNE_LITE_PYTHON}" -c "import sys; print('%d.%d' % sys.version_info[:2])"
                   OUTPUT_VARIABLE _vtune_lite_python_version OUTPUT_STRIP_TRAILING_WHITESPACE
                   RESULT_VARIABLE _vtune_lite_python_rc ERROR_QUIET)
-  if (_vtune_lite_python_rc EQUAL 0 AND NOT _vtune_lite_python_version VERSION_LESS 3.10)
+  if (_vtune_lite_python_rc EQUAL 0 AND NOT _vtune_lite_python_version VERSION_LESS 3.11)
     set(VTUNE_LITE_INSTALL_PYTHON "${VTUNE_LITE_PYTHON}")
   else()
     message(WARNING "${VTUNE_LITE_PYTHON} (the #! of the vtune-lite-* commands) is Python "
-                    "${_vtune_lite_python_version}; the tools need 3.10. Set VTUNE_LITE_PYTHON to a "
+                    "${_vtune_lite_python_version}; the tools need 3.11. Set VTUNE_LITE_PYTHON to a "
                     "newer interpreter, or the installed commands will not run on this host. "
                     "Byte-compiling with ${Python_EXECUTABLE} instead.")
   endif()
