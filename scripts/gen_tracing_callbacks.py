@@ -1178,6 +1178,8 @@ def main():
       "zeCommandListAppendGraphExt",
       "zeGraphDestroyExt",
       "zeExecutableGraphDestroyExt"]
+  # zeCommandListAppendGraphExt is in the append expansion above too: register once
+  kfunc_list = list(dict.fromkeys(kfunc_list))
 
   command_list_func_list = [
       "zeCommandListAppendEventReset",

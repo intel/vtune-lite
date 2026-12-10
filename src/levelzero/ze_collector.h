@@ -1208,6 +1208,11 @@ struct ZeCommandListLifetime {
   bool destroying_ = false;
 };
 
+// Number of command lists with a mutable command id requested and not yet bound to a command
+// (ZeCommandList::has_next_command_id_). Zero for any application that does not use mutable
+// command lists, so the exit of every append can skip the lookup of its command list.
+static std::atomic<uint32_t> pending_mutable_command_ids_{0};
+
 struct ZeCommandList {
   ZeCommandList() = default;
   ZeCommandList(const ZeCommandList&) = delete;
@@ -1215,6 +1220,19 @@ struct ZeCommandList {
 
   ~ZeCommandList() {
     ClearCommands();
+  }
+
+  // Keeps pending_mutable_command_ids_ in step with has_next_command_id_ (caller holds
+  // command_lists_mutex_ exclusively, or has the list to itself).
+  void SetPendingCommandId(bool pending) {
+    if (pending != has_next_command_id_) {
+      has_next_command_id_ = pending;
+      if (pending) {
+        pending_mutable_command_ids_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        pending_mutable_command_ids_.fetch_sub(1, std::memory_order_relaxed);
+      }
+    }
   }
 
   void ClearCommands() {
@@ -1233,14 +1251,14 @@ struct ZeCommandList {
     commands_.push_back(command);
     if (has_next_command_id_) {
       mutable_commands_[next_command_id_] = command;
-      has_next_command_id_ = false;
+      SetPendingCommandId(false);
     }
   }
 
   // Mutable command ids are only valid for the commands recorded since the last reset.
   void ForgetMutableCommands() {
     mutable_commands_.clear();
-    has_next_command_id_ = false;
+    SetPendingCommandId(false);
   }
 
   void ForgetMutableCommand(const ZeCommand *command) {
@@ -3869,6 +3887,31 @@ class ZeCollector {
     command_lists_mutex_.unlock();
   }
 
+  // The previous execution of cmdlist has completed (its end-of-list event was waited on) and
+  // everything that could be read has been processed. A clone left over is read on the host from
+  // its signal event, and the application reset that event before it was polled (the documented
+  // limit of a mutable command with a mutable signal event): the record is lost, but the clone
+  // must not stay in commands_submitted_ and be polled again on every pass until the event dies.
+  void DropUnreportedHostReadClones(ze_command_list_handle_t cmdlist) {
+    if (local_device_submissions_.IsFinalized()) {
+      return;
+    }
+    global_device_submissions_mutex_.lock_shared();
+    auto it = local_device_submissions_.commands_submitted_.begin();
+    while (it != local_device_submissions_.commands_submitted_.end()) {
+      ZeCommand *command = *it;
+      if (command->command_list_ == cmdlist && !command->immediate_ && !command->graph_command_ &&
+          command->timestamps_on_event_reset_ == nullptr && command->device_global_timestamps_ == nullptr) {
+        std::cerr << "[WARNING] Dropping a command whose signal event was reset before its timestamps were read" << std::endl;
+        local_device_submissions_.commands_free_pool_.push_back(command);
+        it = local_device_submissions_.commands_submitted_.erase(it);
+        continue;
+      }
+      ++it;
+    }
+    global_device_submissions_mutex_.unlock_shared();
+  }
+
   void PrepareToExecuteCommandLists(
     ze_command_list_handle_t *cmdlists, uint32_t count, ze_command_queue_handle_t queue, ze_fence_handle_t fence) {
 
@@ -3907,6 +3950,7 @@ class ZeCollector {
             return;
           }
           ProcessAllCommandsSubmitted(nullptr);  // make sure commands submitted last time are processed
+          DropUnreportedHostReadClones(cmdlist);
           if (ZE_FUNC(zeEventHostReset)(it->second->timestamp_event_to_signal_) != ZE_RESULT_SUCCESS) {    // reset event
             std::cerr << "[ERROR] Failed to reset timestamp event" << std::endl;
             return;
@@ -4153,6 +4197,9 @@ class ZeCollector {
               std::cerr << "[INFO] Remove command from command list on event destroy" << std::endl;
               it->second->ForgetMutableCommand(command);
               cmd_it = it->second->commands_.erase(cmd_it);
+              // The shadow command is owned by commands_ alone (executions run on copies), and
+              // ClearCommands() can no longer reach it.
+              delete command;
               continue;
             }
             ++cmd_it;
@@ -7132,7 +7179,7 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     if (it != command_lists_.end() && !it->second->immediate_) {
       it->second->next_command_id_ = command_id;
       it->second->next_command_id_signal_mutable_ = signal_mutable;
-      it->second->has_next_command_id_ = true;
+      it->second->SetPendingCommandId(true);
     }
     command_lists_mutex_.unlock();
   }
@@ -7144,6 +7191,9 @@ typedef struct _zex_kernel_register_file_size_exp_t {
   // the collector's own handler (which binds the id in RecordCommand), so an id that is still
   // pending then belongs to a command with no shadow and must not bind to a later one.
   void DropPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    if (pending_mutable_command_ids_.load(std::memory_order_relaxed) == 0) {
+      return;  // no list has one: no lock, no lookup
+    }
     command_lists_mutex_.lock_shared();
     auto it = command_lists_.find(command_list);
     bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
@@ -7154,12 +7204,15 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     command_lists_mutex_.lock();
     it = command_lists_.find(command_list);
     if (it != command_lists_.end()) {
-      it->second->has_next_command_id_ = false;
+      it->second->SetPendingCommandId(false);
     }
     command_lists_mutex_.unlock();
   }
 
   bool HasPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    if (pending_mutable_command_ids_.load(std::memory_order_relaxed) == 0) {
+      return false;
+    }
     command_lists_mutex_.lock_shared();
     auto it = command_lists_.find(command_list);
     bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
@@ -7333,7 +7386,10 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       // Earlier submissions of this command still read timestamps from the old event; the
       // application has synchronized (required by the extension), so finish processing them
       // before a tool event is recycled.
-      collector->ProcessAllCommandsSubmitted(nullptr);
+      // Only a tool event is recycled: an application event is left to the application.
+      if (collector->event_cache_.QueryEvent(old_event)) {
+        collector->ProcessAllCommandsSubmitted(nullptr);
+      }
       collector->event_cache_.ReleaseEvent(old_event);  // no-op for events of the application
     }
     else {

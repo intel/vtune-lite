@@ -24,9 +24,15 @@ else()
   target_link_libraries(ze_mutable_cmdlist PRIVATE ze_loader ${CMAKE_DL_LIBS})
 endif()
 
-# Same add_one / multiply_two kernels as ze_graph_api
-add_custom_command(TARGET ze_mutable_cmdlist POST_BUILD
-                   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PROJECT_SOURCE_DIR}/../ze_graph_api/graph_kernels.spv ${CMAKE_CURRENT_BINARY_DIR}/graph_kernels.spv)
+# Same add_one / multiply_two kernels as ze_graph_api. The copy is a rule with the source as
+# dependency, so a changed .spv is copied again by an incremental build.
+set(_mutable_spv_src "${PROJECT_SOURCE_DIR}/../ze_graph_api/graph_kernels.spv")
+set(_mutable_spv_dst "${CMAKE_CURRENT_BINARY_DIR}/graph_kernels.spv")
+add_custom_command(OUTPUT "${_mutable_spv_dst}"
+                   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_mutable_spv_src}" "${_mutable_spv_dst}"
+                   DEPENDS "${_mutable_spv_src}")
+add_custom_target(ze_mutable_cmdlist_spv ALL DEPENDS "${_mutable_spv_dst}")
+add_dependencies(ze_mutable_cmdlist ze_mutable_cmdlist_spv)
 
 install(TARGETS ze_mutable_cmdlist RUNTIME DESTINATION bin/ze_mutable_cmdlist COMPONENT ze_mutable_cmdlist)
 install(FILES ${PROJECT_SOURCE_DIR}/../ze_graph_api/graph_kernels.spv

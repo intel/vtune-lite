@@ -52,14 +52,17 @@ def launches(filename):
 
 def resolve_trace(filename):
   # run_test.py renames chrome traces (output_chrome_<scenario>_<name>.json)
-  # before running the checker, but passes the original paths.
-  if os.path.exists(filename):
+  # before running the checker, but passes the original paths. Only regular files are opened
+  # (a FIFO would block), and the newest candidate wins over a leftover of an earlier run.
+  if os.path.isfile(filename):
     return filename
   folder, name = os.path.split(filename)
   if os.path.isdir(folder):
-    for candidate in sorted(os.listdir(folder)):
-      if candidate.endswith("_" + name):
-        return os.path.join(folder, candidate)
+    candidates = [os.path.join(folder, candidate) for candidate in os.listdir(folder)
+                  if candidate.endswith("_" + name)]
+    candidates = [path for path in candidates if os.path.isfile(path)]
+    if candidates:
+      return max(candidates, key=os.path.getmtime)
   return None
 
 

@@ -31,6 +31,8 @@
 #include "utils/ze_utils.h"
 
 constexpr int DATA_SIZE = 64;  // number of int elements
+// Bounded waits: a lost signal fails the test (ZE_RESULT_NOT_READY) instead of hanging CI
+constexpr uint64_t kWaitNs = 30ull * 1000 * 1000 * 1000;
 
 #define ZE_CHECK(call)                                                               \
   do {                                                                               \
@@ -42,28 +44,35 @@ constexpr int DATA_SIZE = 64;  // number of int elements
     }                                                                                \
   } while (0)
 
+enum class Support { kYes, kNo, kError };
+
 // The sample needs version 1.1 (command id with kernels) and every mutation it performs.
-static bool HasMutableCommandList(ze_driver_handle_t driver, ze_device_handle_t device) {
+// kNo: the extension, its version or a device flag is absent (the test is skipped).
+// kError: a query itself failed, which is a failure of the test, not a missing feature.
+static Support QueryMutableCommandList(ze_driver_handle_t driver, ze_device_handle_t device) {
   uint32_t count = 0;
   if (zeDriverGetExtensionProperties(driver, &count, nullptr) != ZE_RESULT_SUCCESS) {
-    return false;
+    std::cerr << "ERROR: zeDriverGetExtensionProperties failed" << std::endl;
+    return Support::kError;
   }
   std::vector<ze_driver_extension_properties_t> extensions(count);
   if (zeDriverGetExtensionProperties(driver, &count, extensions.data()) != ZE_RESULT_SUCCESS) {
-    return false;
+    std::cerr << "ERROR: zeDriverGetExtensionProperties failed" << std::endl;
+    return Support::kError;
   }
   bool found = false;
   for (const auto& extension : extensions) {
     if (strcmp(extension.name, ZE_MUTABLE_COMMAND_LIST_EXP_NAME) == 0) {
       if (extension.version < ZE_MUTABLE_COMMAND_LIST_EXP_VERSION_1_1) {
         std::cout << "Mutable command list extension version is older than 1.1" << std::endl;
-        return false;
+        return Support::kNo;
       }
       found = true;
     }
   }
   if (!found) {
-    return false;
+    std::cout << "Mutable command list extension not available on this driver" << std::endl;
+    return Support::kNo;
   }
 
   // What the device lets a command list mutate
@@ -71,7 +80,8 @@ static bool HasMutableCommandList(ze_driver_handle_t driver, ze_device_handle_t 
       ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_PROPERTIES, nullptr, 0, 0};
   ze_device_properties_t props = {ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, &mutable_props};
   if (zeDeviceGetProperties(device, &props) != ZE_RESULT_SUCCESS) {
-    return false;
+    std::cerr << "ERROR: zeDeviceGetProperties failed" << std::endl;
+    return Support::kError;
   }
   const ze_mutable_command_exp_flags_t needed =
       ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_SIZE |
@@ -81,9 +91,9 @@ static bool HasMutableCommandList(ze_driver_handle_t driver, ze_device_handle_t 
     std::cout << "Device does not support every mutation the test needs (flags 0x" << std::hex
               << mutable_props.mutableCommandFlags << ", need 0x" << needed << std::dec << ")"
               << std::endl;
-    return false;
+    return Support::kNo;
   }
-  return true;
+  return Support::kYes;
 }
 
 int main() {
@@ -97,8 +107,11 @@ int main() {
     std::cerr << "ERROR: Unable to find GPU device" << std::endl;
     return 1;
   }
-  if (!HasMutableCommandList(driver, device)) {
-    std::cout << "Mutable command list extension not available on this driver/device" << std::endl;
+  Support support = QueryMutableCommandList(driver, device);
+  if (support == Support::kError) {
+    return 1;
+  }
+  if (support == Support::kNo) {
     return 77;
   }
 
@@ -174,7 +187,7 @@ int main() {
   auto execute = [&](const char* what) {
     ze_result_t result = zeCommandQueueExecuteCommandLists(queue, 1, &list, nullptr);
     if (result == ZE_RESULT_SUCCESS) {
-      result = zeCommandQueueSynchronize(queue, UINT64_MAX);
+      result = zeCommandQueueSynchronize(queue, kWaitNs);
     }
     std::cout << what << (result == ZE_RESULT_SUCCESS ? " done" : " FAILED") << std::endl;
     return result == ZE_RESULT_SUCCESS;
@@ -257,10 +270,10 @@ int main() {
       result = zeCommandQueueExecuteCommandLists(queue, 1, &list2, nullptr);
     }
     if (result == ZE_RESULT_SUCCESS && event != nullptr) {
-      result = zeEventHostSynchronize(event, UINT64_MAX);
+      result = zeEventHostSynchronize(event, kWaitNs);
     }
     if (result == ZE_RESULT_SUCCESS) {
-      result = zeCommandQueueSynchronize(queue, UINT64_MAX);
+      result = zeCommandQueueSynchronize(queue, kWaitNs);
     }
     std::cout << what << (result == ZE_RESULT_SUCCESS ? " done" : " FAILED") << std::endl;
     return result == ZE_RESULT_SUCCESS;
