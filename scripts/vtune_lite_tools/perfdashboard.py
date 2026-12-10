@@ -1259,8 +1259,7 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfi
         io_loop=io_loop,
         address="localhost",
         port=port,
-        ssl_certfile=certfile,
-        ssl_keyfile=keyfile,
+        http_server_kwargs={"ssl_options": apm.metrics_server_tls_context(certfile, keyfile)} if certfile else None,
         session_token_expiration=3600,
         allow_websocket_origin=[f"localhost:{public_port or port}", f"127.0.0.1:{public_port or port}"],
         extra_patterns=[

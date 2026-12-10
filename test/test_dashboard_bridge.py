@@ -186,12 +186,22 @@ class BridgeTest(unittest.TestCase):
                     self.timeout = 3
 
                 def serve_forever(server):
-                    worker = threading.Thread(target=server.handle_request)
+                    def serve_both():
+                        server.handle_request()
+                        server.handle_request()
+                    worker = threading.Thread(target=serve_both)
                     worker.start()
                     try:
+                        legacy = ssl.create_default_context(cafile=str(trust))
+                        legacy.maximum_version = ssl.TLSVersion.TLSv1_2
+                        with self.assertRaises(ssl.SSLError), contextlib.closing(http.client.HTTPSConnection(
+                                "localhost", server.server_port, timeout=5, context=legacy)) as client:
+                            client.connect()
                         with contextlib.closing(http.client.HTTPSConnection(
                                 "localhost", server.server_port, timeout=5,
                                 context=ssl.create_default_context(cafile=str(trust)))) as client:
+                            client.connect()
+                            self.assertEqual(client.sock.version(), "TLSv1.3")
                             client.request("GET", "/host/0/7/3/9")
                             response = client.getresponse()
                             requests.append((response.status, response.getheader("Referrer-Policy"), response.read()))
@@ -287,6 +297,11 @@ class BridgeTest(unittest.TestCase):
                 stack.callback(loop.add_callback, loop.stop)
                 stack.callback(loop.add_callback, server.stop)
                 public = stack.enter_context(metrics_redirect(server.port, 0))
+                legacy = ssl.create_default_context(cafile=cert)
+                legacy.maximum_version = ssl.TLSVersion.TLSv1_2
+                with self.assertRaises(ssl.SSLError), contextlib.closing(http.client.HTTPSConnection(
+                        "localhost", public, context=legacy, timeout=5)) as client:
+                    client.connect()
                 path = "/host/0/7/3/9?name=a%20b&rank=1"
                 for method, target, status in [("GET", path, 307), ("HEAD", path, 307),
                                                 ("POST", path, 400), ("GET", "//external.example/", 400)]:
