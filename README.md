@@ -51,6 +51,7 @@ The command-line options are unchanged. The earlier history of the tool, under t
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
+- [cryptography](https://cryptography.io/) 42 or later for generating and renewing localhost HTTPS certificates; not required for trace-only viewing
 - Intel® MPI (optional)
 
 ## Build and Install
