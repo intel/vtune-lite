@@ -41,7 +41,8 @@ constexpr int DATA_SIZE = 64;  // number of int elements
     }                                                                                \
   } while (0)
 
-static bool HasMutableCommandList(ze_driver_handle_t driver) {
+// The sample needs version 1.1 (command id with kernels) and every mutation it performs.
+static bool HasMutableCommandList(ze_driver_handle_t driver, ze_device_handle_t device) {
   uint32_t count = 0;
   if (zeDriverGetExtensionProperties(driver, &count, nullptr) != ZE_RESULT_SUCCESS) {
     return false;
@@ -50,12 +51,37 @@ static bool HasMutableCommandList(ze_driver_handle_t driver) {
   if (zeDriverGetExtensionProperties(driver, &count, extensions.data()) != ZE_RESULT_SUCCESS) {
     return false;
   }
+  bool found = false;
   for (const auto& extension : extensions) {
     if (strcmp(extension.name, ZE_MUTABLE_COMMAND_LIST_EXP_NAME) == 0) {
-      return true;
+      if (extension.version < ZE_MUTABLE_COMMAND_LIST_EXP_VERSION_1_1) {
+        std::cout << "Mutable command list extension version is older than 1.1" << std::endl;
+        return false;
+      }
+      found = true;
     }
   }
-  return false;
+  if (!found) {
+    return false;
+  }
+
+  // What the device lets a command list mutate
+  ze_mutable_command_list_exp_properties_t mutable_props = {
+      ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_LIST_EXP_PROPERTIES, nullptr, 0, 0};
+  ze_device_properties_t props = {ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, &mutable_props};
+  if (zeDeviceGetProperties(device, &props) != ZE_RESULT_SUCCESS) {
+    return false;
+  }
+  const ze_mutable_command_exp_flags_t needed =
+      ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_COUNT | ZE_MUTABLE_COMMAND_EXP_FLAG_GROUP_SIZE |
+      ZE_MUTABLE_COMMAND_EXP_FLAG_KERNEL_INSTRUCTION | ZE_MUTABLE_COMMAND_EXP_FLAG_SIGNAL_EVENT;
+  if ((mutable_props.mutableCommandFlags & needed) != needed) {
+    std::cout << "Device does not support every mutation the test needs (flags 0x" << std::hex
+              << mutable_props.mutableCommandFlags << ", need 0x" << needed << std::dec << ")"
+              << std::endl;
+    return false;
+  }
+  return true;
 }
 
 int main() {
@@ -69,8 +95,8 @@ int main() {
     std::cerr << "ERROR: Unable to find GPU device" << std::endl;
     return 1;
   }
-  if (!HasMutableCommandList(driver)) {
-    std::cout << "Mutable command list extension not available on this driver" << std::endl;
+  if (!HasMutableCommandList(driver, device)) {
+    std::cout << "Mutable command list extension not available on this driver/device" << std::endl;
     return 77;
   }
 
