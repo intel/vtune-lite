@@ -230,11 +230,20 @@ or
 .BR \-\-capture\-assembly .
 .TP
 .B \-\-capture\-assembly
-Write the assembly of every Level Zero kernel the application creates, one
+Write the assembly of every Level Zero kernel the application creates, and with
+.B \-\-opencl
+of every OpenCL GPU kernel it creates
+.RB ( clCreateKernel ,
+.BR clCreateKernelsInProgram ),
+one
 .I <device_id>.<pid>.<kernel_id>.asm
 file per kernel, to the
 .B asm
-directory beside the other output. The kernels are disassembled after the
+directory beside the other output. An OpenCL kernel is captured from its
+program's device binary; for an ahead-of-time program built for several
+targets, the zebin built for exactly the device. A kernel whose program has no
+such binary, or one that cannot be read or saved, is not captured, and a
+warning says why. The kernels are disassembled after the
 application exits, which needs the
 .B libiga64
 library of the Intel\*R Graphics Compiler. Valid with

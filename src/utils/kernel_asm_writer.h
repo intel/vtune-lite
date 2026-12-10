@@ -390,8 +390,9 @@ inline void DumpKernelAssembly(const LoggerFactory* logger_factory,
 
   if (num_no_module > 0) {
     std::cerr << "[WARNING] No module binary for " << num_no_module
-              << " kernel(s), e.g. of modules created before tracing started: their assembly "
-                 "cannot be captured"
+              << " kernel(s), e.g. of modules created before tracing started, or of OpenCL "
+                 "programs whose binary could not be saved (see the warnings above): their "
+                 "assembly cannot be captured"
               << std::endl;
   }
 

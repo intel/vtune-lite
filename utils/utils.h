@@ -11,6 +11,7 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #endif
 
@@ -187,6 +188,23 @@ inline std::string GetEnv(const char* name) {
     return std::string();
   }
   return std::string(value);
+#endif
+}
+
+// Whether path is a directory this process can create files in: one that exists but is
+// read-only to it (another user's, a read-only mount) is not. On Windows only that it is
+// a directory: its ACLs are not checked.
+inline bool IsWritableDirectory(const std::string& path) {
+  if (path.empty()) {
+    return false;
+  }
+#if defined(_WIN32)
+  const DWORD attributes = GetFileAttributesA(path.c_str());
+  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+  struct stat path_stat;
+  return stat(path.c_str(), &path_stat) == 0 && S_ISDIR(path_stat.st_mode) &&
+         access(path.c_str(), W_OK | X_OK) == 0;
 #endif
 }
 

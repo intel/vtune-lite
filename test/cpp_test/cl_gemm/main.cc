@@ -215,6 +215,12 @@ int main(int argc, char* argv[]) {
   }
 
   const bool aot = (argc > 4 && strcmp(argv[4], "aot") == 0);
+  if (aot && utils::LoadBinaryFile(utils::GetExecutablePath() + "gemm_single.aot").empty()) {
+    // Exit status 77: the test harness reports the test as skipped on this platform. The
+    // .aot is built only where ocloc was found (see cpp_test/CMakeLists.txt).
+    std::cout << "gemm_single.aot was not built (no ocloc at build time)" << std::endl;
+    return 77;
+  }
 
   std::cout << "OpenCL Matrix Multiplication (matrix size: " << size <<
     " x " << size << ", repeats " << repeat_count << " times)" << std::endl;

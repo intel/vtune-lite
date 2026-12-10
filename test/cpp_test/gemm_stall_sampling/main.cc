@@ -653,6 +653,24 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  if (aot) {
+    for (const auto& mp : GetScenarioPlan(static_cast<int>(scenario)).modules) {
+      std::string file = mp.module;
+      file.replace(file.size() - 4, 4, ".aot");
+      if (strcmp(mp.module, kSharedModule) == 0) {
+        std::cout << "[ERROR] --aot does not apply to scenario " << scenario << ": " << file
+                  << " is not built (see CMakeLists.txt)" << std::endl;
+        return 1;
+      }
+      if (utils::LoadBinaryFile(utils::GetExecutablePath() + file).empty()) {
+        // Exit status 77: the test harness reports the test as skipped on this platform.
+        // The .aot files are built only where ocloc was found (see cpp_test/CMakeLists.txt).
+        std::cout << file << " was not built (no ocloc at build time)" << std::endl;
+        return 77;
+      }
+    }
+  }
+
   ze_result_t status = zeInit(ZE_INIT_FLAG_GPU_ONLY);
   if (status != ZE_RESULT_SUCCESS) {
     std::cout << "[ERROR] Failed to initialize Level Zero" << std::endl;

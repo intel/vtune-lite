@@ -51,10 +51,13 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 
 # AOT (native) builds of checked-in SPIR-V, for the --aot stall-sampling tests. More
 # than one target, so ocloc emits a fat binary - an ar archive of per-target zebins -
-# which is the format those tests exist for. Without ocloc nothing is generated and
-# the AOT tests fail on the missing file.
+# which is the format those tests exist for. Without ocloc nothing is generated, and
+# the AOT tests are skipped (their workloads exit 77 on the missing file).
 set(VTUNE_LITE_TEST_AOT_DEVICES "pvc,bmg" CACHE STRING "ocloc -device list for AOT test binaries")
 find_program(OCLOC_EXECUTABLE ocloc)
+if(NOT OCLOC_EXECUTABLE)
+  message(STATUS "ocloc not found: no AOT test binaries, the AOT tests will be skipped")
+endif()
 function(add_aot_binary target spv)
   if(NOT OCLOC_EXECUTABLE)
     return()

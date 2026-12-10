@@ -13,15 +13,23 @@ output files. Checks, in each asm directory:
 
   * exactly one .asm file per device for GEMM, so the kernel was neither missed nor
     recorded twice (e.g. by the CPU collector, or once per sub-device);
-  * its Assembly section is not empty ("// None" means IGA could not disassemble it);
+  * its Assembly section is not empty;
   * every .asm file has an ELF .bin of the same name beside it (WriteOutKernelBinary).
 
-Exits 0 when every check passes, 1 otherwise.
+"// None" in the Assembly section means IGA could not disassemble the kernel: libiga64
+is missing, or too old for the GPU. When that is so for every GEMM .asm file, and the
+other checks pass, the test is skipped, as gemm_stall_sampling/check_outfiles.py does.
+
+Exits 0 when every check passes, 77 (skipped) when nothing could be disassembled, 1
+otherwise.
 """
 
 import argparse
 import os
 import sys
+
+# Exit code run_test.py reports as Skipped (SKIPPED_RETURN_CODE there)
+SKIPPED_RETURN_CODE = 77
 
 # The OpenCL kernel cl_gemm creates, in kKernelSource and in gemm_single.spv
 KERNEL = "GEMM"
@@ -68,11 +76,13 @@ def read_asm(path):
 
 
 def check_asm_dir(directory):
-    """Returns a list of failure messages, empty when the directory passes."""
+    """Returns (failure messages, KERNEL .asm files, those IGA could not disassemble).
+    The directory passes when there is no failure message."""
     failures = []
+    undisassembled = []
     asm_files = sorted(f for f in os.listdir(directory) if f.endswith(".asm"))
     if not asm_files:
-        return [f"{directory} holds no .asm file"]
+        return [f"{directory} holds no .asm file"], [], []
 
     kernel_files = {}  # device line -> .asm files of KERNEL
     for asm in asm_files:
@@ -80,7 +90,9 @@ def check_asm_dir(directory):
         name, device, assembly = read_asm(path)
         if name == KERNEL:
             kernel_files.setdefault(device, []).append(asm)
-            if not assembly or assembly == NO_ASSEMBLY:
+            if assembly == NO_ASSEMBLY:
+                undisassembled.append(asm)
+            elif not assembly:
                 failures.append(f"{asm} has no assembly")
 
         binary = path[:-len(".asm")] + ".bin"
@@ -102,7 +114,8 @@ def check_asm_dir(directory):
     if not failures:
         print(f"[INFO]   {directory}: {len(asm_files)} .asm file(s), {KERNEL} on "
               f"{len(kernel_files)} device(s), each with its ELF .bin")
-    return failures
+    kernel_asm = [asm for files in kernel_files.values() for asm in files]
+    return failures, kernel_asm, undisassembled
 
 
 def main():
@@ -128,12 +141,26 @@ def main():
         return 1
 
     failed = False
+    kernel_asm = []
+    undisassembled = []
     for directory in directories:
         print(f"[INFO] Checking {directory}")
-        for message in check_asm_dir(directory):
+        failures, dir_kernel_asm, dir_undisassembled = check_asm_dir(directory)
+        for message in failures:
             print(f"[ERROR]  {message}", file=sys.stderr)
             failed = True
+        kernel_asm += dir_kernel_asm
+        undisassembled += dir_undisassembled
     if failed:
+        return 1
+    if undisassembled and len(undisassembled) == len(kernel_asm):
+        print(f"[INFO] IGA disassembled none of the {len(kernel_asm)} {KERNEL} .asm file(s) "
+              f"(each reads '{NO_ASSEMBLY}'); is libiga64 available? The test is skipped.")
+        return SKIPPED_RETURN_CODE
+    if undisassembled:
+        # IGA ran, so a kernel it could not disassemble is a failure
+        print(f"[ERROR] {len(undisassembled)} of {len(kernel_asm)} {KERNEL} .asm file(s) "
+              f"have no assembly: {', '.join(undisassembled)}", file=sys.stderr)
         return 1
     print(f"[INFO] All checks passed on {len(directories)} asm directory(ies).")
     return 0
