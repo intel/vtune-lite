@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -105,6 +106,16 @@ class RoutingTest(unittest.TestCase):
         with patch.object(sys, "argv", base + ["--pdf"]), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 uniview.ParseArguments()
+
+    def test_dashboard_missing_bokeh_fails_before_reading_trace(self):
+        launcher = Path(__file__).resolve().parents[1] / "scripts" / "vtune-lite-tool"
+        result = subprocess.run([sys.executable, "-I", "-S", str(launcher), "view", "-t", "missing.pftrace", "--dashboard"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("bokeh", result.stderr)
+        self.assertIn(sys.executable, result.stderr)
+        self.assertIn("pip install -r requirements.txt", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_dashboard_stops_before_removing_parent_owned_launch_directory(self):
         dashboard = Mock()

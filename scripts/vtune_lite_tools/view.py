@@ -6,6 +6,7 @@
 
 import argparse
 import http.server
+from importlib import import_module
 import os
 import shutil
 import signal
@@ -300,6 +301,20 @@ def main():
         with metrics_certificate(enroll=True) as (cert, _):
             print(f"Automatic renewal enabled for {cert}")
         return 0
+
+    if args.dashboard:
+        try:
+            from vtune_lite_tools import perfmetrics
+            import_module("vtune_lite_tools.perfdashboard")
+            perfmetrics.require_dependencies()
+            if not args.certificate:
+                import_module("cryptography.x509")
+        except ImportError as error:
+            print(f"Cannot start --dashboard with {sys.executable}: {error}.\n"
+                  "Use a Python 3.11+ environment with the viewer dependencies installed "
+                  "(from the source checkout: python -m pip install -r requirements.txt).",
+                  file=sys.stderr)
+            return 1
 
     trace_file_path = get_trace_file_path(args)
     metrics_files_paths = get_metrics_files_paths(args)
