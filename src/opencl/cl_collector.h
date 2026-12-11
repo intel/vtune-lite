@@ -459,25 +459,8 @@ class ClCollector {
     const std::lock_guard<std::mutex> lock(lock_);
     // GPU collector only, see CollectsModules
     if (options_.stall_sampling && device_type_ == CL_DEVICE_TYPE_GPU) {
-      // TEMPORARY (PVC stall sampling debug, remove once fixed)
-      const bool debug = !utils::GetEnv("VTUNE_LITE_DebugStallSampling").empty();
-      if (debug) {
-        std::cerr << "[DEBUG] OpenCL pid " << utils::GetPid() << ": " << kprops_.size()
-                  << " (kernel code, device) pair(s) enqueued" << std::endl;
-      }
       std::map<int32_t, std::map<uint64_t, const ClKernelProps *>> device_kprops;
       for (auto it = kprops_.begin(); it != kprops_.end(); it++) {
-        if (debug) {
-          auto known = kprops_device_ids_.find(it->second.device_id);
-          std::cerr << "[DEBUG]   " << it->second.mangled_name << " on " << it->second.device_id
-                    << " (.kprops device "
-                    << ((known == kprops_device_ids_.end()) ? std::string("unknown")
-                                                            : std::to_string(known->second))
-                    << "): base 0x" << std::hex << it->second.base_addr << std::dec
-                    << ", CL size " << it->second.size << ", kernel id "
-                    << it->second.kernel_command_id << ", module " << it->second.module_id
-                    << std::endl;
-        }
         auto dev_id = kprops_device_ids_.find(it->second.device_id);
         if (dev_id == kprops_device_ids_.end()) {
           std::cerr<<"Invalid device is found\n";
@@ -506,11 +489,6 @@ class ClCollector {
         if (kpfs_logger == nullptr) {
           std::cerr << "[ERROR] Failed to create kernel properties data file" << std::endl;
           exit(-1);
-        }
-        if (debug) {  // TEMPORARY (PVC stall sampling debug)
-          std::cerr << "[DEBUG] OpenCL .kprops device " << props.first << ": "
-                    << props.second.size() << " record(s) to " << kpfs_logger->GetLogFileName()
-                    << std::endl;
         }
         for (auto it = props.second.cbegin(); it != props.second.cend(); it++) {
           kpfs_logger->Log("\"" + it->second->mangled_name + "\"\n" +
@@ -994,22 +972,6 @@ class ClCollector {
         kprops_device_ids_.insert({dev, kprops_device_id});
         for (auto subdev : cd.subdevs_) {
           kprops_device_ids_.insert({subdev, kprops_device_id});
-        }
-        // TEMPORARY (PVC stall sampling debug, remove once fixed)
-        if (device_type_ == CL_DEVICE_TYPE_GPU &&
-            !utils::GetEnv("VTUNE_LITE_DebugStallSampling").empty()) {
-          char plat_name[256] = {0};
-          clGetPlatformInfo(plat, CL_PLATFORM_NAME, sizeof(plat_name) - 1, plat_name, nullptr);
-          const cl_device_pci_bus_info_khr pci = ::GetDevicePciInfo(dev);
-          std::cerr << "[DEBUG] OpenCL GPU " << dev << " (" << utils::cl::GetDeviceName(dev)
-                    << ", platform " << plat_name << ", PCI " << std::hex << pci.pci_domain
-                    << ":" << pci.pci_bus << ":" << pci.pci_device << "." << pci.pci_function
-                    << std::dec << "): .kprops device " << kprops_device_id << ", "
-                    << cd.subdevs_.size() << " sub-device(s)";
-          for (auto subdev : cd.subdevs_) {
-            std::cerr << " " << subdev;
-          }
-          std::cerr << std::endl;
         }
         ++kprops_device_id;
       }

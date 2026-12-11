@@ -149,14 +149,14 @@ scenario = --result-dir -k
 
 [cl_gemm_stall_sampling]
 platform = Linux
-command  = VTUNE_LITE_DebugStallSampling=1 run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling cl_gemm GPU 1024 4
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling cl_gemm GPU 1024 4
 requires = OPENCL L0
 options  = --opencl
 scenario = --stall-sampling
 
 [cl_gemm_stall_sampling_aot]
 platform = Linux
-command  = VTUNE_LITE_DebugStallSampling=1 run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling_aot cl_gemm GPU 1024 4 aot
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling_aot cl_gemm GPU 1024 4 aot
 requires = OPENCL L0
 options  = --opencl
 scenario = --stall-sampling

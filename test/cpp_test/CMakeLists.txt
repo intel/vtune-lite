@@ -53,7 +53,10 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 # than one target, so ocloc emits a fat binary - an ar archive of per-target zebins -
 # which is the format those tests exist for. Without ocloc nothing is generated, and
 # the AOT tests are skipped (their workloads exit 77 on the missing file).
-set(VTUNE_LITE_TEST_AOT_DEVICES "pvc,bmg" CACHE STRING "ocloc -device list for AOT test binaries")
+# The OpenCL collector takes only the zebin built for the device's exact IP version from
+# a fat binary, so every GPU the tests run on needs its own target: ocloc's "bmg" is
+# BMG-G21, and BMG-G31 is a separate one.
+set(VTUNE_LITE_TEST_AOT_DEVICES "pvc,bmg,bmg-g31" CACHE STRING "ocloc -device list for AOT test binaries")
 find_program(OCLOC_EXECUTABLE ocloc)
 if(NOT OCLOC_EXECUTABLE)
   message(STATUS "ocloc not found: no AOT test binaries, the AOT tests will be skipped")
