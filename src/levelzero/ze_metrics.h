@@ -803,6 +803,19 @@ class ZeMetricProfiler {
           GetStallSamplingIPMask(driver, group, props.vendorId, ip_version.ipVersion,
 			         desc->stall_sampling_ip_mask,
 			         desc->stall_sampling_ip_shift);
+          // TEMPORARY (PVC stall sampling debug, remove once fixed)
+          if (!utils::GetEnv("VTUNE_LITE_DebugStallSampling").empty()) {
+            std::cerr << "[DEBUG] L0 sampled device " << global_dev_cnt << " " << device << " ("
+                      << props.name << ", PCI " << std::hex
+                      << pci_device_properties.address.domain << ":"
+                      << pci_device_properties.address.bus << ":"
+                      << pci_device_properties.address.device << "."
+                      << pci_device_properties.address.function << ", IP version 0x"
+                      << ip_version.ipVersion << "): " << std::dec << sub_devices.size()
+                      << " sub-device(s), IP mask 0x" << std::hex
+                      << desc->stall_sampling_ip_mask << std::dec << ", IP shift "
+                      << desc->stall_sampling_ip_shift << std::endl;
+          }
         }
 
         zet_metric_group_properties_t metric_group_prop;
@@ -1219,7 +1232,25 @@ class ZeMetricProfiler {
   bool ComputeStallMetrics(const ZeDeviceDescriptor* device, MetricReporter& writer,
                            uint8_t* raw_metrics) {
     DeviceModuleProps modules = ReadModuleAndKernelProps(device->device_id_);
-    if (modules.size() == 0) {
+    // TEMPORARY (PVC stall sampling debug, remove once fixed): with it, the samples are
+    // read even when the device has no kernels, to tell the silent drops apart.
+    const bool debug = !utils::GetEnv("VTUNE_LITE_DebugStallSampling").empty();
+    if (debug) {
+      for (const auto& file :
+           logger_factory_->SearchFilesByType(LOGGER_TYPE_KPROPS, LoggerFactory::kAnyDevice)) {
+        std::cerr << "[DEBUG] .kprops file (any device): " << file << std::endl;
+      }
+      std::cerr << "[DEBUG] Device " << device->device_id_ << ": " << modules.size()
+                << " module(s) from its .kprops" << std::endl;
+      for (const auto& [key, module] : modules) {
+        for (const auto& [base, kprops] : module.kernels_) {
+          std::cerr << "[DEBUG]   module " << key.first << " pid " << key.second << ": "
+                    << std::get<0>(kprops) << " base 0x" << std::hex << base << " (masked 0x"
+                    << (base & device->stall_sampling_ip_mask) << ")" << std::dec << std::endl;
+        }
+      }
+    }
+    if (modules.size() == 0 && !debug) {
       return true;
     }
 
@@ -1249,6 +1280,13 @@ class ZeMetricProfiler {
     }
 
     std::map<uint64_t, std::array<uint64_t, max_num_of_stall_types>> eustalls;
+
+    // TEMPORARY (PVC stall sampling debug): records read, of which IP 0 after the mask,
+    // and the raw IP range before the shift and mask
+    uint64_t debug_records = 0;
+    uint64_t debug_zero_ips = 0;
+    uint64_t debug_raw_min = (std::numeric_limits<uint64_t>::max)();
+    uint64_t debug_raw_max = 0;
 
     while (!inf.eof()) {
       // each segment is its size in bytes, then the data
@@ -1294,7 +1332,11 @@ class ZeMetricProfiler {
             uint64_t ip;
             ip = (value[j + 0].value.ui64 << device->stall_sampling_ip_shift) &
                  device->stall_sampling_ip_mask;
+            ++debug_records;  // TEMPORARY (PVC stall sampling debug)
+            debug_raw_min = (std::min)(debug_raw_min, value[j + 0].value.ui64);
+            debug_raw_max = (std::max)(debug_raw_max, value[j + 0].value.ui64);
             if (ip == 0) {
+              ++debug_zero_ips;
               continue;
             }
 
@@ -1319,7 +1361,23 @@ class ZeMetricProfiler {
     }
     inf.close();
 
-    if (eustalls.size() == 0) {
+    if (debug) {  // TEMPORARY (PVC stall sampling debug)
+      std::cerr << "[DEBUG] Device " << device->device_id_ << ": " << debug_records
+                << " sample record(s) in " << device->metric_file_name_ << ", "
+                << debug_zero_ips << " with IP 0 after the mask, " << eustalls.size()
+                << " distinct IP(s)";
+      if (debug_records != 0) {
+        std::cerr << ", raw IPs 0x" << std::hex << debug_raw_min << "-0x" << debug_raw_max
+                  << std::dec;
+      }
+      if (!eustalls.empty()) {
+        std::cerr << ", IPs 0x" << std::hex << eustalls.begin()->first << "-0x"
+                  << eustalls.rbegin()->first << std::dec;
+      }
+      std::cerr << std::endl;
+    }
+
+    if (eustalls.size() == 0 || modules.size() == 0) {  // TEMPORARY: modules, see debug
       return true;
     }
 
@@ -1350,6 +1408,8 @@ class ZeMetricProfiler {
 
     // The kernels samples landed in, in the order found, for their .asm files.
     std::vector<std::pair<DeviceModuleProps::iterator, KernelProps*>> found;
+
+    size_t debug_rows = 0;  // TEMPORARY (PVC stall sampling debug): attributed IPs
 
     for (auto [ip, stall] : eustalls) {
       // Samples come in ascending IP order, so most fall in the current kernel. Search only
@@ -1454,6 +1514,24 @@ class ZeMetricProfiler {
         row += ", " + std::to_string(stall[k]);
       }
       writer.Row(row);
+      ++debug_rows;  // TEMPORARY (PVC stall sampling debug)
+    }
+
+    if (debug) {  // TEMPORARY (PVC stall sampling debug)
+      std::cerr << "[DEBUG] Device " << device->device_id_ << ": " << debug_rows << " of "
+                << eustalls.size() << " distinct IP(s) attributed" << std::endl;
+      for (auto mod = modules.begin(); mod != modules.end(); ++mod) {
+        for (auto& [base, props] : mod->second.kernels_) {
+          if (!std::get<2>(props)) {
+            FindKernelBinary(GetModuleBinary(*mod), props);
+          }
+          const uint64_t masked = base & device->stall_sampling_ip_mask;
+          std::cerr << "[DEBUG]   module " << mod->first.first << ": " << std::get<0>(props)
+                    << " at 0x" << std::hex << masked << "-0x" << (masked + std::get<2>(props))
+                    << std::dec << " (extent " << std::get<2>(props) << ", module binary "
+                    << GetModuleBinary(*mod).size() << " bytes)" << std::endl;
+        }
+      }
     }
 
     // One .asm file per kernel samples landed in, the directory created on the first.
