@@ -58,17 +58,46 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 # BMG-G21, and BMG-G31 is a separate one.
 set(VTUNE_LITE_TEST_AOT_DEVICES "pvc,bmg,bmg-g31" CACHE STRING "ocloc -device list for AOT test binaries")
 find_program(OCLOC_EXECUTABLE ocloc)
+# The targets of VTUNE_LITE_TEST_AOT_DEVICES this ocloc knows, comma-separated. An older
+# ocloc rejects the whole -device list for one target it does not know (bmg-g31, say), so
+# each is checked with "ocloc ids <target>", which fails for an unknown one (ocloc has had
+# it since 2022, before its BMG support).
+set(VTUNE_LITE_TEST_AOT_TARGETS "")
 if(NOT OCLOC_EXECUTABLE)
   message(STATUS "ocloc not found: no AOT test binaries, the AOT tests will be skipped")
+else()
+  string(REPLACE "," ";" aot_requested "${VTUNE_LITE_TEST_AOT_DEVICES}")
+  set(aot_known "")
+  set(aot_unknown "")
+  foreach(aot_target IN LISTS aot_requested)
+    execute_process(COMMAND ${OCLOC_EXECUTABLE} ids ${aot_target}
+                    RESULT_VARIABLE aot_status OUTPUT_QUIET ERROR_QUIET)
+    if(aot_status EQUAL 0)
+      list(APPEND aot_known ${aot_target})
+    else()
+      list(APPEND aot_unknown ${aot_target})
+    endif()
+  endforeach()
+  if(aot_unknown)
+    string(REPLACE ";" "," aot_unknown "${aot_unknown}")
+    message(STATUS "${OCLOC_EXECUTABLE} does not know AOT target(s) ${aot_unknown}: "
+                   "they are left out of the AOT test binaries")
+  endif()
+  if(aot_known)
+    string(REPLACE ";" "," VTUNE_LITE_TEST_AOT_TARGETS "${aot_known}")
+  else()
+    message(STATUS "${OCLOC_EXECUTABLE} knows none of the AOT targets: no AOT test binaries, "
+                   "the AOT tests will be skipped")
+  endif()
 endif()
 function(add_aot_binary target spv)
-  if(NOT OCLOC_EXECUTABLE)
+  if(NOT VTUNE_LITE_TEST_AOT_TARGETS)
     return()
   endif()
   get_filename_component(name ${spv} NAME_WE)
   add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${name}.aot
                      COMMAND ${OCLOC_EXECUTABLE} compile -q -spirv_input -file ${spv}
-                             -device ${VTUNE_LITE_TEST_AOT_DEVICES} -options -g
+                             -device ${VTUNE_LITE_TEST_AOT_TARGETS} -options -g
                              -output_no_suffix -output ${name}.aot
                              -out_dir ${CMAKE_CURRENT_BINARY_DIR}
                      DEPENDS ${spv} VERBATIM)
