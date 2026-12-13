@@ -256,6 +256,12 @@ command           = cpp_test/shared_memory/check_shared_memory.py {bin}
 requires          = none
 defaults-scenario = False
 
+[child_follow]
+platform          = Linux Windows
+command           = cpp_test/child_follow/check_child_follow.py {bin}
+requires          = none
+defaults-scenario = False
+
 [windows_cmdline]
 platform          = Windows
 command           = cpp_test/windows_cmdline/check_windows_cmdline.py {bin}

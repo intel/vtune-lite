@@ -19,6 +19,9 @@
 #include "unicontrol.h"
 #include "utils_host.h"
 #include "utils/kernel_signature.h"
+#ifdef _WIN32
+#include "utils/win_child_follow.h"
+#endif
 
 #include "version.h"
 #include "vtune_lite_tool_commit_hash.h"
@@ -428,6 +431,24 @@ void CONSTRUCTOR Init(void) {
     }
 #endif /* _WIN32 */
   }
+#ifdef _WIN32
+  else {
+    // Remember now, while the creating parent still waits for the init-done
+    // event, whether this process is a followed child (see tracer.h).
+    (void)utils::childfollow::IsFollowedChild();
+    // Windows has no LD_PRELOAD: hook CreateProcess so that every child gets
+    // this library injected (see utils/win_child_follow.h).
+    HMODULE self = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&Init), &self)) {
+      char path[MAX_PATH];
+      DWORD n = GetModuleFileNameA(self, path, MAX_PATH);
+      if (n > 0 && n < MAX_PATH) {
+        utils::childfollow::ChildFollower::Install(std::string(path, n), VTUNE_LITE_INIT_DONE_EVENT_PREFIX);
+      }
+    }
+  }
+#endif /* _WIN32 */
 }
 
 void DESTRUCTOR Fini(void) {

@@ -328,8 +328,8 @@ The options can be one or more of the following:
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
                                               by --device-list
---follow-child-process <0/1>                  0: Do not follow or profile child processes on Linux
-                                              1: Follow and profile child processes on Linux (default)
+--follow-child-process <0/1>                  0: Do not follow or profile child processes
+                                              1: Follow and profile child processes (default)
 --teardown-on-signal <signum>                 Try to gracefully shut down in case the application crashes or is terminated or <signum> is raised
                                               This option may change the application behavior so please use it carefully
 --session <session>                           Name this session <session> for dynamic control. The argument <session> is an alphanumeric string
