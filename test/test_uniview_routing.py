@@ -17,6 +17,25 @@ from vtune_lite_tools import view as uniview
 
 
 class RoutingTest(unittest.TestCase):
+    def test_renewal_precedes_view_and_still_works_alone(self):
+        with tempfile.TemporaryDirectory() as capture:
+            for options in ([], ["--result-dir", capture, "--dashboard"]):
+                events = []
+                @contextlib.contextmanager
+                def enroll(*, enroll):
+                    self.assertTrue(enroll)
+                    events.append("enroll")
+                    yield "localhost.crt", "localhost.key"
+                def dashboard_import(name):
+                    events.append("dashboard")
+                    raise ImportError("test stop")
+                with patch.object(sys, "argv", ["vtune-lite-view", "--enable-cert-renewal", *options]), \
+                        patch.object(perfmetrics, "metrics_certificate", enroll), \
+                        patch.object(uniview, "import_module", dashboard_import), \
+                        contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(uniview.main(), 1 if options else 0)
+                    self.assertEqual(events, ["enroll", "dashboard"] if options else ["enroll"])
+
     def test_trace_errors_log_only_status_even_during_request_parsing(self):
         route = "/private-test-route/trace.json"
         for line, code in [(f"GET {route}?v=1 HTTP/1.0", 404),

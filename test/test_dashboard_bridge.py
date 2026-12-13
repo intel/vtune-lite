@@ -65,31 +65,19 @@ class CertificateRegistrationTest(unittest.TestCase):
                 self.assertIn("renew or replace", browser_trust._trust_hint(cert))
                 lookup.assert_not_called()
 
-    def test_firefox_trust_check_is_read_only_and_compares_leaf(self):
+    def test_firefox_guidance_identifies_leaf_without_nss_tools(self):
+        import hashlib
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
-                patch.dict(os.environ, BROWSER="firefox"):
+                patch.dict(os.environ, BROWSER="firefox"), patch.object(shutil, "which") as lookup:
             cert = Path(tmp) / "localhost.crt"
             analyzeperfmetrics.GenerateSelfSignedCertificate(cert, Path(tmp) / "key")
-            db = Path(tmp) / ".mozilla/firefox/test.default"
-            db.mkdir(parents=True)
-            (db.parent / "profiles.ini").write_text("[InstallA]\nDefault=test.default\n")
-            (db / "cert9.db").touch()
-            with patch.object(shutil, "which", return_value=None), \
-                    patch.object(browser_trust.platform, "freedesktop_os_release", return_value={"ID": "ubuntu"}):
-                hint = browser_trust._trust_hint(cert)
-                self.assertIn("whether Firefox trusts", hint)
-                self.assertIn("libnss3-tools", hint)
-                self.assertNotIn("dnf install", hint)
-                self.assertIn(f"certutil -A -d sql:{db}", hint)
-            with patch.object(shutil, "which", return_value="certutil"), \
-                    patch.object(subprocess, "check_output", return_value=b"") as read:
-                self.assertIn(f"sql:{db}", browser_trust._trust_hint(cert))
-                self.assertEqual(read.call_args.args[0], ["certutil", "-L", "-d", f"sql:{db}"])
-                import hashlib
-                digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).digest().hex(":")
-                record = f"Certificate:\nFingerprint (SHA-256):\n {digest}\nSSL Flags:\n Trusted\nEmail Flags:\n"
-                read.side_effect = [b"a custom nickname    P,,\n", record.encode()]
-                self.assertIsNone(browser_trust._trust_hint(cert))
+            hint = browser_trust._trust_hint(cert)
+            lookup.assert_not_called()
+            der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+            self.assertIn(hashlib.sha256(der).digest().hex(":").upper(), hint)
+            self.assertIn("localhost:8000", hint)
+            self.assertNotIn("certutil", hint)
+
     def test_old_pair_requires_enrollment_then_renews_only_after_trust(self):
         from datetime import timedelta
         from cryptography import x509
