@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 """Read-only diagnostics for Linux localhost metrics certificates."""
 
-import configparser
 from datetime import datetime, timezone
 import hashlib
 import os
@@ -59,19 +58,7 @@ def _browser_db():
         return "Chromium", chromium_db()
     if "firefox" not in browser:
         return "selected browser", None
-    candidates = set()
-    for root in (".mozilla/firefox", "snap/firefox/common/.mozilla/firefox",
-                 ".var/app/org.mozilla.firefox/.mozilla/firefox"):
-        base = Path.home() / root
-        profiles = configparser.ConfigParser(interpolation=None)
-        profiles.read(base / "profiles.ini", encoding="utf-8")
-        defaults = [profiles[s]["Default"] for s in profiles.sections()
-                    if s.startswith("Install") and profiles.get(s, "Default", fallback="")]
-        if not defaults:
-            defaults = [profiles[s]["Path"] for s in profiles.sections() if s.startswith("Profile")
-                        and profiles.get(s, "Default", fallback="") == "1" and "Path" in profiles[s]]
-        candidates.update(base / path for path in defaults)
-    return "Firefox", candidates.pop() if len(candidates) == 1 else None
+    return "Firefox", None
 
 
 def _trust_hint(cert):
@@ -99,6 +86,15 @@ def _trust_hint(cert):
             ExtendedKeyUsageOID.SERVER_AUTH not in leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value):
         return f"{cert} is not a dedicated localhost server leaf; not suggesting a trust import."
     browser, db = _browser_db()
+    if browser == "Firefox":
+        fingerprint = hashlib.sha256(leaf.public_bytes(serialization.Encoding.DER)).digest().hex(":").upper()
+        return ("Firefox may not trust this self-signed localhost certificate. Open the metrics link as usual. "
+                "If it opens, no action is needed.\n"
+                "If Firefox offers a site exception for localhost:8000, view the certificate first. "
+                "Only accept if its SHA-256 fingerprint matches:\n"
+                f"  {fingerprint}\n"
+                "If no exception is offered, use Chrome/Chromium or supply a Firefox-trusted localhost "
+                "certificate and matching key with --certificate and --key.")
     tool = shutil.which("certutil")
     missing = (f"The viewer can continue, but could not check whether {browser} trusts the localhost certificate "
                "(certutil not found).\nIf the metrics link opens without a certificate warning, no action is needed.\n"

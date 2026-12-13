@@ -26,9 +26,10 @@ from vtune_lite_tools.mergetrace import merge_trace_files, MergePerfettoTraces
 def parse_args(argparser):
     args = argparser.parse_args()
     if args.enable_cert_renewal:
-        if len(sys.argv) != 2:
-            argparser.error("--enable-cert-renewal is a standalone command")
-        return args
+        if args.certificate or args.key:
+            argparser.error("--enable-cert-renewal manages only the default localhost certificate, not --certificate/--key")
+        if len(sys.argv) == 2:
+            return args
     if args.result_dir:
         if not os.path.exists(args.result_dir):
             argparser.error(f"Result directory '{args.result_dir}' does not exist")
@@ -56,7 +57,7 @@ def ParseArguments():
     argparser.add_argument('--certificate', help="localhost certificate for HTTPS metrics (use with --key)")
     argparser.add_argument('--key', help="private key for the HTTPS metrics certificate")
     argparser.add_argument('--enable-cert-renewal', action='store_true',
-                           help="enroll an existing self-signed localhost test certificate and exit")
+                           help="enable renewal for the default localhost certificate before viewing; use alone to enroll and exit")
     argparser.add_argument('--result-dir', help = "directory that holds metrics files and trace file")
     argparser.add_argument('--ranks', type=int, nargs='+', help='list of MPI ranks to include in merge (e.g., --ranks 0 1 2)')
     
@@ -306,9 +307,14 @@ def main():
     args = ParseArguments();
     if args.enable_cert_renewal:
         from vtune_lite_tools.perfmetrics import metrics_certificate
-        with metrics_certificate(enroll=True) as (cert, _):
-            print(f"Automatic renewal enabled for {cert}")
-        return 0
+        try:
+            with metrics_certificate(enroll=True) as (cert, _):
+                print(f"Automatic renewal enabled for {cert}", flush=True)
+        except (ValueError, OSError, ImportError) as error:
+            print(f"Cannot enable certificate renewal: {error}", file=sys.stderr)
+            return 1
+        if not (args.result_dir or args.trace):
+            return 0
 
     if args.dashboard:
         try:

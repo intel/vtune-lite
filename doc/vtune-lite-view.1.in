@@ -126,7 +126,9 @@ Older HTTP metrics links redirect to HTTPS on the same localhost port (8000),
 without modifying the recording.
 .TP
 .B \-\-enable\-cert\-renewal
-Enroll an existing self-signed localhost test certificate and exit. New viewer-generated
+Enable renewal for the default self-signed localhost certificate before opening
+the capture. Used alone, this option enrolls and exits. If no pair exists,
+the viewer creates one. New viewer-generated
 certificates are enrolled automatically. On HTTPS startup, the viewer registers a replacement
 before switching when 30 days or less remain. It never renews explicitly supplied certificates.
 .TP

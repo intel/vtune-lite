@@ -1548,8 +1548,6 @@ def _prepare_default_pair(parent, cert, key, enroll):
     if len(existing) == 2:
         _manage_localhost_certificate(cert, key, enroll)
         return
-    if not existing and enroll:
-        raise ValueError("No existing localhost certificate to enroll")
     with private_directory(for_tls=True) as directory:
         new_cert, new_key = directory / cert.name, directory / key.name
         with os.fdopen(os.open(new_key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
