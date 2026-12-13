@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -14,8 +15,17 @@ import subprocess
 import sys
 
 
-NSS_INSTALL_HINT = ("Ubuntu/Debian: sudo apt install libnss3-tools; "
-                    "Fedora/RHEL: sudo dnf install nss-tools.")
+def nss_install_hint():
+    try:
+        distro = platform.freedesktop_os_release()
+    except OSError:
+        distro = {}
+    family = (distro.get("ID", "") + " " + distro.get("ID_LIKE", "")).lower().split()
+    if {"debian", "ubuntu"}.intersection(family):
+        return "  sudo apt install libnss3-tools"
+    if {"rhel", "fedora", "centos"}.intersection(family):
+        return "  sudo dnf install nss-tools"
+    return "  Ubuntu/Debian: sudo apt install libnss3-tools\n  Fedora/RHEL: sudo dnf install nss-tools"
 
 
 def chromium_db():
@@ -78,17 +88,22 @@ def _trust_hint(cert):
         return f"{cert} is not a dedicated localhost server leaf; not suggesting a trust import."
     browser, db = _browser_db()
     tool = shutil.which("certutil")
-    if not tool:
-        return f"Cannot check {browser} certificate trust: certutil is not on PATH. {NSS_INSTALL_HINT} Then relaunch the viewer."
+    missing = (f"The viewer can continue, but could not check whether {browser} trusts the localhost certificate "
+               "(certutil not found).\nIf the metrics link opens without a certificate warning, no action is needed.\n"
+               f"If you see a certificate warning, install the browser trust tool:\n{nss_install_hint()}") if not tool else ""
     if db is None or not (db / "cert9.db").is_file():
-        return f"Cannot identify an initialized default {browser} NSS profile. Check trust for {cert} in the profile you use."
+        return (missing + "\n" if missing else "") + f"Check trust for {cert} in the profile you use; no default {browser} database was identified."
+    digest = hashlib.sha256(leaf.public_bytes(serialization.Encoding.DER)).digest()
+    nickname = "VTune Lite localhost " + digest.hex()[:12]
+    command = shlex.join(["certutil", "-A", "-d", f"sql:{db}", "-n", nickname, "-t", "P,,", "-i", str(cert)])
+    action = (f"To trust this certificate in your default {browser} profile, close {browser}, run as your normal user "
+              f"(no sudo), then reopen {browser} and retry the metrics link:\n  {command}")
+    if not tool:
+        return missing + "\nInstalling the tool alone does not grant trust.\n" + action
     args = [tool, "-L", "-d", f"sql:{db}"]
     def read(extra):
         return subprocess.check_output(args + extra, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        timeout=3, env={**os.environ, "LC_ALL": "C"}).decode(errors="replace")
-    der = leaf.public_bytes(serialization.Encoding.DER)
-    digest = hashlib.sha256(der).digest()
-    nickname = "VTune Lite localhost " + digest.hex()[:12]
     for entry in read([]).splitlines():
         fields = entry.rsplit(None, 1)
         if len(fields) != 2 or "P" not in fields[1].split(",")[0] or fields[1].count(",") != 2:
@@ -100,9 +115,7 @@ def _trust_hint(cert):
             if (fingerprint and fingerprint[1].lower() == digest.hex(":") and flags
                     and "Trusted" in flags[1].split()):
                 return None
-    command = shlex.join(["certutil", "-A", "-d", f"sql:{db}", "-n", nickname, "-t", "P,,", "-i", str(cert)])
-    return (f"No explicit trust for this localhost leaf was confirmed in the default {browser} database ({db}). "
-            f"If this is your profile and you want to trust this certificate, close the browser and run as your user:\n  {command}")
+    return f"No explicit trust for this localhost certificate was confirmed in {db}.\n{action}"
 
 
 def report_browser_trust(cert):

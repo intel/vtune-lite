@@ -56,11 +56,13 @@ class CertificateRegistrationTest(unittest.TestCase):
             db.mkdir(parents=True)
             (db.parent / "profiles.ini").write_text("[InstallA]\nDefault=test.default\n")
             (db / "cert9.db").touch()
-            with patch.object(shutil, "which", return_value=None):
+            with patch.object(shutil, "which", return_value=None), \
+                    patch.object(browser_trust.platform, "freedesktop_os_release", return_value={"ID": "ubuntu"}):
                 hint = browser_trust._trust_hint(cert)
-                self.assertIn("Cannot check Firefox", hint)
+                self.assertIn("whether Firefox trusts", hint)
                 self.assertIn("libnss3-tools", hint)
-                self.assertIn("dnf install nss-tools", hint)
+                self.assertNotIn("dnf install", hint)
+                self.assertIn(f"certutil -A -d sql:{db}", hint)
             with patch.object(shutil, "which", return_value="certutil"), \
                     patch.object(subprocess, "check_output", return_value=b"") as read:
                 self.assertIn(f"sql:{db}", browser_trust._trust_hint(cert))
