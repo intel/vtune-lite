@@ -1443,11 +1443,7 @@ def _register_generated_certificate(cert):
         print(f"To avoid browser warnings, trust the public certificate {cert}.", file=sys.stderr)
         return False
     tool = shutil.which("certutil")
-    from vtune_lite_tools.browser_trust import nss_install_hint, chromium_db, print_trust_warning
-    if not tool:
-        print_trust_warning(f"Cannot register the localhost certificate automatically: NSS certutil is not on PATH.\n"
-                            f"{nss_install_hint()}\nAlternatively, trust the public certificate {cert} manually.")
-        return False
+    from vtune_lite_tools.browser_trust import chromium_db, native_chromium_trust, nss_install_hint, print_trust_warning
     home = Path.home()
     database = chromium_db()
     der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
@@ -1465,12 +1461,16 @@ def _register_generated_certificate(cert):
         if database.stat().st_uid != os.geteuid() or any(p.is_symlink() for p in database.iterdir()):
             raise PermissionError("Expected an NSS database belonging to the current user without symbolic links")
         db = ["-d", f"sql:{database}"]
-        if not (database / "cert9.db").exists():
-            subprocess.run([tool, "-N", *db, "--empty-password"], check=True, stdin=subprocess.DEVNULL)
-        subprocess.run([tool, "-A", *db, "-n", nickname, "-t", "P,,", "-i", cert],
-                       check=True, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.CalledProcessError) as error:
-        print(f"Could not register the certificate in {database}: {error}. Trust {cert} manually.", file=sys.stderr)
+        if tool:
+            if not (database / "cert9.db").exists():
+                subprocess.run([tool, "-N", *db, "--empty-password"], check=True, stdin=subprocess.DEVNULL)
+            subprocess.run([tool, "-A", *db, "-n", nickname, "-t", "P,,", "-i", cert],
+                           check=True, stdin=subprocess.DEVNULL)
+        else:
+            native_chromium_trust(database, der, nickname)
+    except (OSError, subprocess.SubprocessError) as error:
+        hint = f"\nTo install NSS certutil:\n{nss_install_hint()}" if not tool else ""
+        print_trust_warning(f"Could not register the certificate in {database}: {error}.{hint}\nTrust {cert} manually.")
         return False
     else:
         print(f"Trusted {nickname} in your NSS database ({database}).", file=sys.stderr)

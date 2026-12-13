@@ -102,13 +102,15 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   and matching key as `~/.vtune_lite/localhost.crt` and `localhost.key`, or
   override both paths with `--certificate` and `--key`. If either default file is missing,
   the viewer generates a self-signed localhost certificate and key at those paths.
-  On Linux, NSS `certutil` registers only that newly generated public leaf in
+  On Linux, NSS `certutil` (or `libnss3` directly when the executable is missing) registers only that newly generated public leaf in
   the current user's Chrome/Chromium NSS database with server-peer trust (`P,,`).
   Linux startup diagnostics check certificate dates and localhost coverage. For a
   self-signed server leaf, the viewer checks for explicit peer trust in the
   selected browser's default Firefox or Chromium NSS database. This check is
   read-only: it does not change Firefox trust or restore a revoked entry. If
-  `certutil` is missing, the message identifies the distro package to install.
+  `certutil` is missing, Chromium trust is checked with `libnss3`; Firefox still
+  needs `certutil` for the profile diagnostic. If the check is unavailable the
+  message identifies the distro package to install.
   Custom profiles, browser exceptions and enterprise trust policies can differ.
   Windows uses the current user's Trusted Root Certification Authorities store
   (not Local Machine); macOS uses the login Keychain with SSL trust limited to
