@@ -29,12 +29,47 @@ from bokeh.util.token import generate_jwt_token, generate_session_id
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vtune_lite_tools import perfdashboard
 from vtune_lite_tools import perfmetrics as analyzeperfmetrics
+from vtune_lite_tools import browser_trust
 from vtune_lite_tools.metrics_redirect import metrics_redirect
 from vtune_lite_tools.perfdashboard import (check_port_available, create_server, prewarm_session,
                            start_server_process, stop_owned_process)
 
 
 class CertificateRegistrationTest(unittest.TestCase):
+    def test_expired_leaf_does_not_suggest_changing_trust(self):
+        from datetime import datetime, timedelta, timezone
+        with tempfile.TemporaryDirectory() as tmp:
+            cert = Path(tmp) / "localhost.crt"
+            with patch.object(analyzeperfmetrics, "_utc_now",
+                              return_value=datetime.now(timezone.utc) - timedelta(days=370)):
+                analyzeperfmetrics.GenerateSelfSignedCertificate(cert, Path(tmp) / "key")
+            with patch.object(browser_trust, "_browser_db") as lookup:
+                self.assertIn("renew or replace", browser_trust._trust_hint(cert))
+                lookup.assert_not_called()
+
+    def test_firefox_trust_check_is_read_only_and_compares_leaf(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch.dict(os.environ, BROWSER="firefox"):
+            cert = Path(tmp) / "localhost.crt"
+            analyzeperfmetrics.GenerateSelfSignedCertificate(cert, Path(tmp) / "key")
+            db = Path(tmp) / ".mozilla/firefox/test.default"
+            db.mkdir(parents=True)
+            (db.parent / "profiles.ini").write_text("[InstallA]\nDefault=test.default\n")
+            (db / "cert9.db").touch()
+            with patch.object(shutil, "which", return_value=None):
+                hint = browser_trust._trust_hint(cert)
+                self.assertIn("Cannot check Firefox", hint)
+                self.assertIn("libnss3-tools", hint)
+                self.assertIn("dnf install nss-tools", hint)
+            with patch.object(shutil, "which", return_value="certutil"), \
+                    patch.object(subprocess, "check_output", return_value=b"") as read:
+                self.assertIn(f"sql:{db}", browser_trust._trust_hint(cert))
+                self.assertEqual(read.call_args.args[0], ["certutil", "-L", "-d", f"sql:{db}"])
+                import hashlib
+                digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).digest().hex(":")
+                record = f"Certificate:\nFingerprint (SHA-256):\n {digest}\nSSL Flags:\n Trusted\nEmail Flags:\n"
+                read.side_effect = [b"a custom nickname    P,,\n", record.encode()]
+                self.assertIsNone(browser_trust._trust_hint(cert))
     def test_old_pair_requires_enrollment_then_renews_only_after_trust(self):
         from datetime import timedelta
         from cryptography import x509
