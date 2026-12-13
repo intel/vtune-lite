@@ -118,6 +118,16 @@ def _trust_hint(cert):
     return f"No explicit trust for this localhost certificate was confirmed in {db}.\n{action}"
 
 
+def print_trust_warning(hint):
+    lines = ("WARNING: " + hint).split("\n")
+    if sys.stderr.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb":
+        lines[0] = f"\033[1;33m{lines[0]}\033[0m"
+        for i, line in enumerate(lines[1:], 1):
+            if line.startswith("  "):
+                lines[i] = f"\033[1;36m{line}\033[0m"
+    print("\n".join(lines), file=sys.stderr)
+
+
 def report_browser_trust(cert):
     try:
         hint = _trust_hint(Path(cert))
@@ -125,4 +135,4 @@ def report_browser_trust(cert):
         # Optional diagnostics must not stop a working TLS service.
         hint = f"Could not verify localhost certificate trust: {error}"
     if hint:
-        print(f"WARNING: {hint}", file=sys.stderr)
+        print_trust_warning(hint)
