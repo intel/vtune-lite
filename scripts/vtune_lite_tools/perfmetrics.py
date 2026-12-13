@@ -1339,16 +1339,13 @@ def _register_generated_certificate(cert):
         print(f"To avoid browser warnings, trust the public certificate {cert}.", file=sys.stderr)
         return False
     tool = shutil.which("certutil")
+    from vtune_lite_tools.browser_trust import NSS_INSTALL_HINT, chromium_db
     if not tool:
-        print("Cannot register the localhost certificate automatically: NSS certutil is not on PATH.\n"
-              "On Ubuntu/Debian, install it with: sudo apt install libnss3-tools\n"
-              "On Fedora/RHEL, install it with: sudo dnf install nss-tools\n"
+        print(f"Cannot register the localhost certificate automatically: NSS certutil is not on PATH.\n{NSS_INSTALL_HINT}\n"
               f"Alternatively, trust the public certificate {cert} manually.", file=sys.stderr)
         return False
     home = Path.home()
-    legacy = home / ".pki/nssdb"
-    modern = home / ".local/share/pki/nssdb"
-    database = modern if modern.is_dir() and not legacy.is_dir() else legacy
+    database = chromium_db()
     der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
     nickname = "VTune Lite localhost " + hashlib.sha256(der).hexdigest()[:12]
     try:
@@ -1557,6 +1554,9 @@ def metrics_server_tls_context(cert, key):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(cert, key)
+    if sys.platform.startswith("linux"):
+        from vtune_lite_tools.browser_trust import report_browser_trust
+        report_browser_trust(cert)
     return context
 
 
