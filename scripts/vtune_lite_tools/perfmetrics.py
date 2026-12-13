@@ -1443,10 +1443,10 @@ def _register_generated_certificate(cert):
         print(f"To avoid browser warnings, trust the public certificate {cert}.", file=sys.stderr)
         return False
     tool = shutil.which("certutil")
-    from vtune_lite_tools.browser_trust import nss_install_hint, chromium_db
+    from vtune_lite_tools.browser_trust import nss_install_hint, chromium_db, print_trust_warning
     if not tool:
-        print(f"WARNING: Cannot register the localhost certificate automatically: NSS certutil is not on PATH.\n{nss_install_hint()}\n"
-              f"Alternatively, trust the public certificate {cert} manually.", file=sys.stderr)
+        print_trust_warning(f"Cannot register the localhost certificate automatically: NSS certutil is not on PATH.\n"
+                            f"{nss_install_hint()}\nAlternatively, trust the public certificate {cert} manually.")
         return False
     home = Path.home()
     database = chromium_db()
