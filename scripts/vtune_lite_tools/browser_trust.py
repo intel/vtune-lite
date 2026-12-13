@@ -125,4 +125,4 @@ def report_browser_trust(cert):
         # Optional diagnostics must not stop a working TLS service.
         hint = f"Could not verify localhost certificate trust: {error}"
     if hint:
-        print(hint, file=sys.stderr)
+        print(f"WARNING: {hint}", file=sys.stderr)
