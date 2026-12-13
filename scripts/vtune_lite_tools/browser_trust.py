@@ -34,6 +34,18 @@ def chromium_db():
     return modern if modern.is_dir() and not legacy.is_dir() else legacy
 
 
+def native_chromium_trust(database, der, nickname=None):
+    cmd = [sys.executable, "-I", "-S", str(Path(__file__).with_name("_linux_nss.py")), str(database)]
+    if nickname:
+        cmd.append(nickname)
+    result = subprocess.run(cmd, input=der, capture_output=True, timeout=10)
+    if result.returncode == 2 and not nickname:
+        return False
+    if result.returncode:
+        raise OSError(result.stderr.decode(errors="replace").strip() or f"NSS helper exited {result.returncode}")
+    return True
+
+
 def _browser_db():
     browser = os.environ.get("BROWSER")
     if not browser:
@@ -93,12 +105,22 @@ def _trust_hint(cert):
                f"If you see a certificate warning, install the browser trust tool:\n{nss_install_hint()}") if not tool else ""
     if db is None or not (db / "cert9.db").is_file():
         return (missing + "\n" if missing else "") + f"Check trust for {cert} in the profile you use; no default {browser} database was identified."
-    digest = hashlib.sha256(leaf.public_bytes(serialization.Encoding.DER)).digest()
+    der = leaf.public_bytes(serialization.Encoding.DER)
+    digest = hashlib.sha256(der).digest()
     nickname = "VTune Lite localhost " + digest.hex()[:12]
     command = shlex.join(["certutil", "-A", "-d", f"sql:{db}", "-n", nickname, "-t", "P,,", "-i", str(cert)])
     action = (f"To trust this certificate in your default {browser} profile, close {browser}, run as your normal user "
               f"(no sudo), then reopen {browser} and retry the metrics link:\n  {command}")
     if not tool:
+        if browser == "Chromium":
+            try:
+                if native_chromium_trust(db, der):
+                    return None
+            except (OSError, subprocess.SubprocessError) as error:
+                missing += f"\nThe libnss3 check also failed: {error}"
+            else:
+                missing = (f"No explicit trust for this localhost certificate was confirmed in {db}.\n"
+                           f"For manual registration install certutil:\n{nss_install_hint()}")
         return missing + "\nInstalling the tool alone does not grant trust.\n" + action
     args = [tool, "-L", "-d", f"sql:{db}"]
     def read(extra):

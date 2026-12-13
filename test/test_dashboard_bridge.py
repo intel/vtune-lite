@@ -36,6 +36,24 @@ from vtune_lite_tools.perfdashboard import (check_port_available, create_server,
 
 
 class CertificateRegistrationTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux NSS")
+    def test_chromium_leaf_without_certutil(self):
+        import ctypes
+        try:
+            ctypes.CDLL("libnss3.so")
+        except OSError:
+            self.skipTest("libnss3 not installed")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch.object(shutil, "which", return_value=None), patch.dict(os.environ, BROWSER="google-chrome"):
+            cert, key = Path(tmp) / "localhost.crt", Path(tmp) / "localhost.key"
+            analyzeperfmetrics.GenerateSelfSignedCertificate(cert, key)
+            self.assertTrue(analyzeperfmetrics._register_generated_certificate(cert))
+            self.assertIsNone(browser_trust._trust_hint(cert))
+            analyzeperfmetrics.GenerateSelfSignedCertificate(cert, key)
+            self.assertIn("No explicit trust", browser_trust._trust_hint(cert))
+            self.assertFalse(browser_trust.native_chromium_trust(
+                browser_trust.chromium_db(), ssl.PEM_cert_to_DER_cert(cert.read_text())))
+
     def test_expired_leaf_does_not_suggest_changing_trust(self):
         from datetime import datetime, timedelta, timezone
         with tempfile.TemporaryDirectory() as tmp:

@@ -157,7 +157,7 @@ and
 to override the default pair ~/.vtune_lite/localhost.crt and ~/.vtune_lite/localhost.key.
 If either file is missing, the remaining regular file (if any) is backed up
 in the same private directory and a new self-signed pair is generated there for reuse.
-On Linux, NSS certutil registers only the newly generated server certificate in
+On Linux, NSS (certutil or libnss3) registers only the newly generated server certificate in
 the current user's Chrome/Chromium trust database. Windows uses the current user's Root
 store; macOS uses the login Keychain for localhost SSL. If registration fails, trust it manually.
 Managed certificates renew on HTTPS startup when 30 days or less remain; the

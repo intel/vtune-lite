@@ -118,7 +118,7 @@ dashboard mode. Use a certificate trusted by the browser for localhost to
 avoid warnings. Without these flags the viewer uses ~/.vtune_lite/localhost.crt
 and ~/.vtune_lite/localhost.key. If either is missing, it backs up any remaining
 regular file in the same private directory and generates a new self-signed
-pair there for reuse. On Linux, NSS certutil registers only the newly generated
+pair there for reuse. On Linux, NSS (certutil or libnss3) registers only the newly generated
 server certificate in the current user's Chrome/Chromium trust database.
 Windows uses the current user's Root store; macOS uses the login Keychain for localhost SSL.
 If registration is unavailable, trust the public certificate manually.
