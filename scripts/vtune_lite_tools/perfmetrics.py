@@ -1444,7 +1444,10 @@ def _register_generated_certificate(cert):
         return False
     tool = shutil.which("certutil")
     if not tool:
-        print(f"NSS certutil not found (Ubuntu: libnss3-tools). Trust {cert} manually.", file=sys.stderr)
+        print("Cannot register the localhost certificate automatically: NSS certutil is not on PATH.\n"
+              "On Ubuntu/Debian, install it with: sudo apt install libnss3-tools\n"
+              "On Fedora/RHEL, install it with: sudo dnf install nss-tools\n"
+              f"Alternatively, trust the public certificate {cert} manually.", file=sys.stderr)
         return False
     home = Path.home()
     legacy = home / ".pki/nssdb"
