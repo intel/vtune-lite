@@ -203,8 +203,10 @@ and
 .TP
 .B \-\-stall\-sampling
 Sample hardware execution unit stalls, with instruction offsets, source lines
-and stall reasons. Valid for Intel\*R Data Center GPU Max Series and later
-GPUs. Excludes
+and stall reasons, of the Level Zero kernels and, with
+.BR \-\-opencl ,
+the OpenCL GPU kernels. Valid for Intel\*R Data Center GPU Max Series and
+later GPUs. Excludes
 .B \-\-metric\-query
 and
 .BR \-\-metric\-sampling .

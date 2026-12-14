@@ -473,7 +473,9 @@ class ClCollector {
       }
       // Kernels launched on a device with no .kprops file (see kprops_device_ids_)
       if (unmapped_device) {
-        std::cerr<<"Invalid device is found\n";
+        std::cerr << "[WARNING] Some OpenCL kernels ran on a device vtune-lite did not "
+                     "enumerate as an Intel GPU: their stall samples are not reported"
+                  << std::endl;
       }
     }
 
@@ -1002,7 +1004,6 @@ class ClCollector {
       kernel_tracing_points_enabled[CL_FUNCTION_clBuildProgram] = true;
       kernel_tracing_points_enabled[CL_FUNCTION_clLinkProgram] = true;
       kernel_tracing_points_enabled[CL_FUNCTION_clReleaseProgram] = true;
-      kernel_tracing_points_enabled[CL_FUNCTION_clCreateProgramWithBuiltInKernels] = true;
     }
     // Stall sampling needs no kernel creation hook: a kernel's record is made at its
     // launch. --capture-assembly records every kernel created, launched or not, as Level
@@ -1472,7 +1473,7 @@ class ClCollector {
 
       cl_kernel kernel = *(params->kernel);
       // name is for reports, mangled_name for .kprops
-      instance->props.mangled_name = utils::cl::GetKernelName(kernel);
+      instance->props.mangled_name = QueryKernelName(kernel);
       instance->props.name = collector->options_.demangle
                                  ? utils::Demangle(instance->props.mangled_name.c_str())
                                  : instance->props.mangled_name;
@@ -1524,10 +1525,11 @@ class ClCollector {
         collector->RegisterProgramModule(program, false);
         instance->props.module_id = collector->GetModuleId(program, device);
       }
-      auto kprops_device = collector->kprops_device_ids_.find(device);
-      const int32_t kprops_device_id =
-          (kprops_device == collector->kprops_device_ids_.end()) ? -1 : kprops_device->second;
-      {
+      // kprops_ is read only by DumpKernelProfiles, under the same condition
+      if (collector->options_.stall_sampling && collector->device_type_ == CL_DEVICE_TYPE_GPU) {
+        auto kprops_device = collector->kprops_device_ids_.find(device);
+        const int32_t kprops_device_id =
+            (kprops_device == collector->kprops_device_ids_.end()) ? -1 : kprops_device->second;
         // lock_, as DumpKernelProfiles reads kprops_ under it
         const std::lock_guard<std::mutex> lock(collector->lock_);
         auto [it, inserted] = collector->kprops_.try_emplace(
@@ -1537,7 +1539,7 @@ class ClCollector {
           // Reuse the first launch's kernel id (of this code on this device), so every
           // launch's metrics link matches the stall data.
           instance->props.kernel_command_id = it->second.kernel_command_id;
-        } else if (collector->options_.stall_sampling) {
+        } else {
           // First sight of this kernel's code on this device
           instance->props.kernel_command_id = UniKernelId::GetKernelId();
           it->second.kernel_command_id = instance->props.kernel_command_id;
@@ -1950,12 +1952,8 @@ class ClCollector {
     // build for a sub-list only.
     std::vector<size_t> slots;
     for (size_t i = 0; i < devices.size(); ++i) {
-      cl_build_status build_status = CL_BUILD_NONE;
       if (device_map_.count(devices[i]) != 0 && sizes[i] != 0 &&
-          clGetProgramBuildInfo(program, devices[i], CL_PROGRAM_BUILD_STATUS,
-                                sizeof(build_status), &build_status,
-                                nullptr) == CL_SUCCESS &&
-          build_status == CL_BUILD_SUCCESS) {
+          QueryBuildStatus(program, devices[i]) == CL_BUILD_SUCCESS) {
         slots.push_back(i);
       }
     }
@@ -2029,8 +2027,7 @@ class ClCollector {
     program_module_ids_.try_emplace(program, std::move(device_module_ids));
   }
 
-  // Drop the program's entry: its binary is gone (a failed build, the last release), or
-  // its handle is a new program's (see OnExitCreateProgramWithBuiltInKernels)
+  // Drop the program's entry: its binary is gone (a failed build, the last release)
   void ForgetProgram(cl_program program) {
     if (!CollectsModules() || program == nullptr) {
       return;
@@ -2096,7 +2093,11 @@ class ClCollector {
 
   // A successful build gives the program a new binary: a rebuild (with other options, say),
   // or a new program on a handle the runtime reused, whose old entry outlived its program
-  // (see OnEnterReleaseProgram). A failed one leaves it none.
+  // (see OnEnterReleaseProgram). A failed one leaves it none, and one the runtime rejects
+  // before building leaves it as it was. NEO builds synchronously, and calls pfn_notify
+  // before this hook (opencl/source/api/api.cpp): a kernel another thread launches in
+  // between gets the program's previous module, and kernels created in the callback are not
+  // traced (NEO does not trace calls made inside a traced one), so not captured.
   static void OnExitBuildProgram(cl_callback_data* data, ClCollector* collector) {
     VTUNE_LITE_ASSERT(data != nullptr);
     VTUNE_LITE_ASSERT(collector != nullptr);
@@ -2106,7 +2107,15 @@ class ClCollector {
     VTUNE_LITE_ASSERT(params != nullptr);
     const cl_int* return_value = reinterpret_cast<const cl_int*>(data->functionReturnValue);
     if (*return_value != CL_SUCCESS) {
-      collector->ForgetProgram(*(params->program));
+      // A failed build leaves its devices CL_BUILD_ERROR (opencl/source/program/build.cpp).
+      // A rejected call, such as one on a program that has kernels (CL_INVALID_OPERATION),
+      // leaves their status as it was.
+      for (cl_device_id device : QueryProgramDevices(*(params->program))) {
+        if (QueryBuildStatus(*(params->program), device) == CL_BUILD_ERROR) {
+          collector->ForgetProgram(*(params->program));
+          break;
+        }
+      }
       return;
     }
     collector->RegisterProgramModule(*(params->program), true);
@@ -2124,26 +2133,12 @@ class ClCollector {
     }
   }
 
-  // A program of built-in kernels is never built or linked, so no hook replaces a stale
-  // entry its handle may carry (see OnEnterReleaseProgram): drop it here. The first
-  // creation or enqueue of one of its kernels examines the program.
-  static void OnExitCreateProgramWithBuiltInKernels(cl_callback_data* data,
-                                                    ClCollector* collector) {
-    VTUNE_LITE_ASSERT(data != nullptr);
-    VTUNE_LITE_ASSERT(collector != nullptr);
-
-    cl_program* program = reinterpret_cast<cl_program*>(data->functionReturnValue);
-    if (program != nullptr) {
-      collector->ForgetProgram(*program);
-    }
-  }
-
   // On the last release, forget the program: the runtime reuses handles. Runs while
   // paused, like the build hook. NEO counts a program's kernels in
   // CL_PROGRAM_REFERENCE_COUNT, so a program released before its kernels keeps its entry
   // here, and is destroyed by its last kernel's release, untraced. The build and link
-  // hooks replace such an entry when its handle comes back, and
-  // OnExitCreateProgramWithBuiltInKernels drops it.
+  // hooks replace such an entry when its handle comes back. Every NEO program is built or
+  // linked: its clCreateProgramWithBuiltInKernels always fails (opencl/source/api/api.cpp).
   static void OnEnterReleaseProgram(cl_callback_data* data, ClCollector* collector) {
     VTUNE_LITE_ASSERT(data != nullptr);
     VTUNE_LITE_ASSERT(collector != nullptr);
@@ -2168,9 +2163,9 @@ class ClCollector {
     collector->ForgetProgram(program);
   }
 
-  // The queries of the module and capture paths. Each returns empty or null if the runtime
-  // does not answer: unlike the utils::cl functions, which assert, they cannot abort the
-  // application in a build, kernel creation or enqueue hook.
+  // The queries of the module, capture and launch paths. Each returns empty, null or
+  // CL_BUILD_NONE if the runtime does not answer: unlike the utils::cl functions, which
+  // assert, they cannot abort the application in a build, kernel creation or enqueue hook.
 
   // The kernel's name (CL_KERNEL_FUNCTION_NAME) however long (utils::cl::GetKernelName
   // reads at most MAX_STR_SIZE bytes)
@@ -2212,6 +2207,17 @@ class ClCollector {
       return std::vector<cl_device_id>();
     }
     return devices;
+  }
+
+  // The program's build status on device (CL_PROGRAM_BUILD_STATUS), CL_BUILD_NONE if the
+  // runtime does not give it
+  static cl_build_status QueryBuildStatus(cl_program program, cl_device_id device) {
+    cl_build_status status = CL_BUILD_NONE;
+    if (clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_STATUS, sizeof(status),
+                              &status, nullptr) != CL_SUCCESS) {
+      return CL_BUILD_NONE;
+    }
+    return status;
   }
 
   // --capture-assembly: write the .kprops record of a kernel just created, as Level Zero
@@ -2470,9 +2476,6 @@ class ClCollector {
       case CL_FUNCTION_clLinkProgram:
         OnExitLinkProgram(callback_data, collector);
         break;
-      case CL_FUNCTION_clCreateProgramWithBuiltInKernels:
-        OnExitCreateProgramWithBuiltInKernels(callback_data, collector);
-        break;
       case CL_FUNCTION_clReleaseProgram:
         break;
       case CL_FUNCTION_clCreateKernel:
@@ -2489,15 +2492,13 @@ class ClCollector {
   // Program hooks run even while paused: programs are usually built before a resume, and
   // skipping them would lose the binaries of kernels run later. Level Zero does the same.
   // clReleaseProgram is included to forget a released program; a stale entry it cannot
-  // see go (see OnEnterReleaseProgram) is replaced by the next build or link, or dropped
-  // when clCreateProgramWithBuiltInKernels returns its handle.
+  // see go (see OnEnterReleaseProgram) is replaced by the next build or link.
   // Kernel creation (hooked only for --capture-assembly) is included for the same reason:
   // kernels are usually created before a resume too.
   static bool IsProgramTracingPoint(ClFunctionId function) {
     return (function == CL_FUNCTION_clBuildProgram) ||
            (function == CL_FUNCTION_clLinkProgram) ||
            (function == CL_FUNCTION_clReleaseProgram) ||
-           (function == CL_FUNCTION_clCreateProgramWithBuiltInKernels) ||
            (function == CL_FUNCTION_clCreateKernel) ||
            (function == CL_FUNCTION_clCreateKernelsInProgram);
   }

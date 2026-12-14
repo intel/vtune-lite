@@ -778,7 +778,7 @@ The **--metric-sampling [-k]** option alone samples all devices, but it can be u
 
 #### Sample Stalls at Instruction Level
 
-The **--stall-sampling** option works on Intel® Data Center GPU Max Series and later products. It samples the Level Zero kernels and, with **--opencl**, the OpenCL GPU kernels of the application. An OpenCL kernel's samples are attributed through its program's device binary (for an ahead-of-time program built for several targets, the zebin built for exactly the device), so those of a kernel whose program has no such binary are dropped, and a warning says why.
+The **--stall-sampling** option works on Intel® Data Center GPU Max Series and later products. It samples the Level Zero kernels and, with **--opencl**, the OpenCL GPU kernels of the application. An OpenCL kernel's samples are attributed through its program's device binary (for an ahead-of-time program built for several targets, the zebin built for exactly the device), so those of a kernel whose program has no such binary are dropped, and a warning says why. The kernel filters (**--include-kernels**, **--exclude-kernels** and their **-file** forms) apply to Level Zero kernels only. With several Intel GPUs, OpenCL devices are matched to Level Zero's in the order the two runtimes list them.
 
 The report is split in two files as for **--metric-query [-q]**. The kernel info file has one row per kernel, with the pid of the process, its kernel id and its name:
 

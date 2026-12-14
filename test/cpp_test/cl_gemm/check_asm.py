@@ -85,12 +85,13 @@ def read_asm(path):
 
 def iga_loadable():
     """Whether libiga64 loads, by the name vtune-lite loads it by (kernel_disassembler.h),
-    from the default library search path."""
+    from the default library search path, with the entry points vtune-lite needs."""
     try:
-        ctypes.CDLL("iga64.dll" if os.name == "nt" else "libiga64.so")
+        iga = ctypes.CDLL("iga64.dll" if os.name == "nt" else "libiga64.so")
     except OSError:
         return False
-    return True
+    return all(hasattr(iga, name) for name in
+               ("iga_context_create", "iga_context_release", "iga_context_disassemble"))
 
 
 def check_asm_dir(directory, kernels):

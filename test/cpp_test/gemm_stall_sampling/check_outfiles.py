@@ -26,8 +26,8 @@ instructions in each kernel's "Shared function" sections map to that function's 
 source lines.
 
 The OpenCL runs (cl_gemm, with --opencl) add opencl-coverage, which, unlike the content
-checks below, requires rows to be populated: the OpenCL path is new and has no other
-test, so a run where it lost every source line or every instruction must fail.
+checks below, requires rows to be populated: no other test covers the OpenCL path, so
+a run where it lost every source line or every instruction must fail.
 
 The report is CSV split in two files (see MetricReporter): the metrics file is one
 table led by Pid,KernelId, and the kernel info file beside it ("<same>.kernelinfo.<pid>")
@@ -1026,21 +1026,22 @@ def check_skip_def_analysis(path):
 
 def iga_loadable():
     """Whether libiga64 loads, by the name vtune-lite loads it by (kernel_disassembler.h),
-    from the default library search path. As cl_gemm/check_asm.py does."""
+    from the default library search path, with the entry points vtune-lite needs.
+    As cl_gemm/check_asm.py does."""
     try:
-        ctypes.CDLL("iga64.dll" if os.name == "nt" else "libiga64.so")
+        iga = ctypes.CDLL("iga64.dll" if os.name == "nt" else "libiga64.so")
     except OSError:
         return False
-    return True
+    return all(hasattr(iga, name) for name in
+               ("iga_context_create", "iga_context_release", "iga_context_disassemble"))
 
 
 def check_opencl_coverage(path):
     """An OpenCL run (--opencl) must report source lines and disassembled instructions.
 
-    cl_gemm's GEMM has line info both ways: JIT-built with -gline-tables-only, and AOT
-    from the -g ocloc build of gemm_single.spv. So at least one row must have a source
-    location, which needs no IGA, and at least one a known Instruction, unless libiga64
-    cannot be loaded (SKIP).
+    cl_gemm's GEMM has line info: it is built with -gline-tables-only. So at least one row
+    must have a source location, which needs no IGA, and at least one a known Instruction,
+    unless libiga64 cannot be loaded (SKIP).
 
     Returns (passed, message), passed being SKIP when this machine cannot run the check.
     """
