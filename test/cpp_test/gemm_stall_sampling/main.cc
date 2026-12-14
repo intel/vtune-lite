@@ -71,8 +71,7 @@ static const char* kAuxModule = "gemm_aux.spv";
 //
 // A .spv cannot carry comments, so this is how gemm_shared.spv was generated (ocloc
 // 26.22.38646.6, IGC libigc.so.2.36.3), from gemm_shared.cl beside this file. The
-// source is checked in, unlike the other modules', because the stall report's Source
-// column names it. Run in this directory, so the debug info names the checked-in file:
+// other modules' sources are in test/resources/kernels/. Run in this directory:
 //
 //   ocloc compile -file gemm_shared.cl -spv_only -options "-g -cl-std=CL2.0" -output gemm_shared -output_no_suffix
 //
