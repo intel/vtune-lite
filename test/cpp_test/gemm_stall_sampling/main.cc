@@ -45,6 +45,7 @@
 #include <math.h>
 #include <string.h>
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <string>
@@ -664,8 +665,9 @@ int main(int argc, char* argv[]) {
       }
       if (utils::LoadBinaryFile(utils::GetExecutablePath() + file).empty()) {
         // Exit status 77: the test harness reports the test as skipped on this platform.
-        // The .aot files are built only where ocloc was found (see cpp_test/CMakeLists.txt).
-        std::cout << file << " was not built (no ocloc at build time)" << std::endl;
+        // The .aot files are built only where ocloc knows at least two of their targets
+        // (see cpp_test/CMakeLists.txt).
+        std::cout << file << " was not built (no ocloc, or too few AOT targets)" << std::endl;
         return 77;
       }
     }
@@ -682,6 +684,22 @@ int main(int argc, char* argv[]) {
   if (device == nullptr || driver == nullptr) {
     std::cout << "Unable to find GPU device" << std::endl;
     return 0;
+  }
+
+  if (aot) {
+    // Skipped on a GPU the .aot files hold no zebin for, as the OpenCL AOT tests are (see
+    // cl_gemm): zeModuleCreate may find none to load
+    const std::vector<uint32_t> aot_ip_versions = {VTUNE_LITE_TEST_AOT_IP_VERSIONS};
+    ze_device_ip_version_ext_t ip_version = {ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT, nullptr,
+                                             0};
+    ze_device_properties_t props = {ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, &ip_version};
+    if (zeDeviceGetProperties(device, &props) != ZE_RESULT_SUCCESS ||
+        std::find(aot_ip_versions.begin(), aot_ip_versions.end(), ip_version.ipVersion) ==
+            aot_ip_versions.end()) {
+      std::cout << "The .aot files have no zebin built for the device's IP version 0x"
+                << std::hex << ip_version.ipVersion << std::dec << std::endl;
+      return 77;
+    }
   }
 
   std::cout << "Level Zero GEMM scenarios (matrix " << size << " x " << size << ", " << iterations

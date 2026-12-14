@@ -25,10 +25,11 @@ foreach(spv_module gemm_single gemm_multi gemm_aux gemm_shared)
                              ${CMAKE_CURRENT_BINARY_DIR}/${spv_module}.spv)
 endforeach()
 
-# The --aot builds (see add_aot_binary). Not gemm_shared: scenario 5 needs it built with
-# -library-compilation, which is passed at zeModuleCreate and so applies to SPIR-V only.
+# The --aot builds (see VtuneLiteAddAotBinary). Not gemm_shared: scenario 5 needs it
+# built with -library-compilation, which is passed at zeModuleCreate and so applies to
+# SPIR-V only.
 foreach(spv_module gemm_single gemm_multi gemm_aux)
-  add_aot_binary(gemm_stall_sampling ${CMAKE_CURRENT_SOURCE_DIR}/${spv_module}.spv)
+  VtuneLiteAddAotBinary(gemm_stall_sampling ${CMAKE_CURRENT_SOURCE_DIR}/${spv_module}.spv)
 endforeach()
 
 install(TARGETS gemm_stall_sampling RUNTIME DESTINATION bin/gemm_stall_sampling COMPONENT gemm_stall_sampling)

@@ -9,6 +9,6 @@ target_link_libraries(cl_gemm PRIVATE OpenCL)
 
 # "aot" mode loads this instead of building kKernelSource; its GEMM takes the same
 # arguments.
-add_aot_binary(cl_gemm ${PROJECT_SOURCE_DIR}/../gemm_stall_sampling/gemm_single.spv)
+VtuneLiteAddAotBinary(cl_gemm ${PROJECT_SOURCE_DIR}/../gemm_stall_sampling/gemm_single.spv)
 
 install(TARGETS cl_gemm RUNTIME DESTINATION bin/cl_gemm COMPONENT cl_gemm)

@@ -46,20 +46,6 @@
 class VtuneLiteTracer {
  public:
   static VtuneLiteTracer* Create(const CollectorOptions& options) {
-#if BUILD_WITH_OPENCL
-    // With --opencl, bring up the OpenCL GPU runtime before Level Zero. On a host with
-    // 5-level paging (la57) each NEO instance in a process reserves its GPU heap range
-    // with only 64 KB alignment, after the ranges reserved before it, so only the first
-    // instance gets an instruction base with its low 32 bits zero. Stall sample IPs are
-    // 32-bit offsets from that base, and the stall reader matches them against the low
-    // 32 bits of the kernel addresses, so the instance whose kernels are sampled has to
-    // be first. clGetPlatformIDs creates NEO's devices, and with them the reservation.
-    // A process running kernels through both APIs loses the Level Zero ones instead.
-    if (options.opencl) {
-      utils::cl::GetIntelDevice(CL_DEVICE_TYPE_GPU);
-    }
-#endif /* BUILD_WITH_OPENCL */
-
     if (!InitializeL0()) {
       exit(-1);
     }

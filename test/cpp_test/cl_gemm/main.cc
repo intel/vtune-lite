@@ -7,12 +7,20 @@
 #include <math.h>
 #include <string.h>
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
+#include <vector>
 
 #include <CL/cl.h>
+#include <CL/cl_ext.h>
 
 #include "utils/cl_utils.h"
+
+// cl_intel_device_attribute_query, absent from older OpenCL headers
+#ifndef CL_DEVICE_IP_VERSION_INTEL
+#define CL_DEVICE_IP_VERSION_INTEL 0x4250
+#endif
 
 #define A_VALUE 0.128f
 #define B_VALUE 0.256f
@@ -28,6 +36,11 @@ const char* kKernelSource =
   "    sum += a[i * size + k] * b[k * size + j];\n"
   "  }\n"
   "  c[i * size + j] = sum;\n"
+  "}\n"
+  // Created with CL_GEMM_CREATE_ALL_KERNELS, never launched: --capture-assembly records
+  // a kernel at its creation (see check_asm.py)
+  "__kernel void Unlaunched(__global float* c) {\n"
+  "  c[get_global_id(0)] = 0.0f;\n"
   "}";
 
 static float Check(const std::vector<float>& a, float value) {
@@ -165,8 +178,28 @@ static void Compute(cl_device_id device, const std::vector<float>& a,
   status = clBuildProgram(program, 1, &device, build_options, nullptr, nullptr);
   VTUNE_LITE_ASSERT(status == CL_SUCCESS);
 
-  cl_kernel kernel = clCreateKernel(program, "GEMM", &status);
-  VTUNE_LITE_ASSERT(status == CL_SUCCESS && kernel != nullptr);
+  cl_kernel kernel = nullptr;
+  std::vector<cl_kernel> unlaunched_kernels;
+  if (!utils::GetEnv("CL_GEMM_CREATE_ALL_KERNELS").empty()) {
+    // Every kernel of the program at once: GEMM, and the ones never launched
+    cl_uint count = 0;
+    status = clCreateKernelsInProgram(program, 0, nullptr, &count);
+    VTUNE_LITE_ASSERT(status == CL_SUCCESS && count > 0);
+    std::vector<cl_kernel> kernels(count, nullptr);
+    status = clCreateKernelsInProgram(program, count, kernels.data(), nullptr);
+    VTUNE_LITE_ASSERT(status == CL_SUCCESS);
+    for (cl_kernel created : kernels) {
+      if (utils::cl::GetKernelName(created) == "GEMM") {
+        kernel = created;
+      } else {
+        unlaunched_kernels.push_back(created);
+      }
+    }
+  } else {
+    kernel = clCreateKernel(program, "GEMM", &status);
+    VTUNE_LITE_ASSERT(status == CL_SUCCESS);
+  }
+  VTUNE_LITE_ASSERT(kernel != nullptr);
 
   for (unsigned i = 0; i < repeat_count; ++i) {
     if (i == 0) { // Enable data collection for the first iteration
@@ -184,6 +217,10 @@ static void Compute(cl_device_id device, const std::vector<float>& a,
 
   status = clReleaseKernel(kernel);
   VTUNE_LITE_ASSERT(status == CL_SUCCESS);
+  for (cl_kernel unlaunched : unlaunched_kernels) {
+    status = clReleaseKernel(unlaunched);
+    VTUNE_LITE_ASSERT(status == CL_SUCCESS);
+  }
   status = clReleaseProgram(program);
   VTUNE_LITE_ASSERT(status == CL_SUCCESS);
   status = clReleaseCommandQueue(queue);
@@ -192,16 +229,37 @@ static void Compute(cl_device_id device, const std::vector<float>& a,
   VTUNE_LITE_ASSERT(status == CL_SUCCESS);
 }
 
+// The device's IP version (CL_DEVICE_IP_VERSION_INTEL), 0 if the runtime does not give it
+static cl_uint GetIpVersion(cl_device_id device) {
+  cl_uint ip_version = 0;
+  if (clGetDeviceInfo(device, CL_DEVICE_IP_VERSION_INTEL, sizeof(ip_version), &ip_version,
+                      nullptr) != CL_SUCCESS) {
+    return 0;
+  }
+  return ip_version;
+}
+
+// PVC: IP version 12.60 or 12.61, any revision (the low 14 bits)
+static bool IsPvc(cl_uint ip_version) {
+  const cl_uint major_minor = ip_version & ~0x3FFFu;
+  return major_minor == 0x030f0000u || major_minor == 0x030f4000u;
+}
+
 int main(int argc, char* argv[]) {
   cl_device_type type = CL_DEVICE_TYPE_GPU;
   if (argc > 1 && strcmp(argv[1], "cpu") == 0) {
     type = CL_DEVICE_TYPE_CPU;
   }
 
+  // Exit status 77: the test harness reports the test as skipped on this platform
   cl_device_id device = utils::cl::GetIntelDevice(type);
   if (device == nullptr) {
     std::cout << "Unable to find target device" << std::endl;
-    return 0;
+    return 77;
+  }
+  if (!utils::GetEnv("CL_GEMM_SKIP_ON_PVC").empty() && IsPvc(GetIpVersion(device))) {
+    std::cout << "CL_GEMM_SKIP_ON_PVC is set and the device is a PVC" << std::endl;
+    return 77;
   }
 
   unsigned size = 1024;
@@ -215,11 +273,22 @@ int main(int argc, char* argv[]) {
   }
 
   const bool aot = (argc > 4 && strcmp(argv[4], "aot") == 0);
-  if (aot && utils::LoadBinaryFile(utils::GetExecutablePath() + "gemm_single.aot").empty()) {
-    // Exit status 77: the test harness reports the test as skipped on this platform. The
-    // .aot is built only where ocloc was found (see cpp_test/CMakeLists.txt).
-    std::cout << "gemm_single.aot was not built (no ocloc at build time)" << std::endl;
-    return 77;
+  if (aot) {
+    // The .aot is built only where ocloc knows at least two of its targets (see
+    // cpp_test/CMakeLists.txt)
+    if (utils::LoadBinaryFile(utils::GetExecutablePath() + "gemm_single.aot").empty()) {
+      std::cout << "gemm_single.aot was not built (no ocloc, or too few AOT targets)" << std::endl;
+      return 77;
+    }
+    // The OpenCL collector uses only a zebin built for the device's exact IP version
+    const std::vector<cl_uint> aot_ip_versions = {VTUNE_LITE_TEST_AOT_IP_VERSIONS};
+    const cl_uint ip_version = GetIpVersion(device);
+    if (std::find(aot_ip_versions.begin(), aot_ip_versions.end(), ip_version) ==
+        aot_ip_versions.end()) {
+      std::cout << "gemm_single.aot has no zebin built for the device's IP version 0x"
+                << std::hex << ip_version << std::dec << std::endl;
+      return 77;
+    }
   }
 
   std::cout << "OpenCL Matrix Multiplication (matrix size: " << size <<

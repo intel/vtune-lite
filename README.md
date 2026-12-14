@@ -814,7 +814,7 @@ For kernels that take a short time, you may find that the default sampling rate 
 
 #### Capture Kernel Assembly
 
-With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-assembly** option writes the assembly of every Level Zero kernel the application creates, and with **--opencl** of every OpenCL kernel it creates (`clCreateKernel`, `clCreateKernelsInProgram`), one file per kernel, to an **asm** directory beside the other output (`asm.<pid>[.<rank>]` in the current or **--output-dir-path** directory, or **asm** under the vtune-lite launcher sub-directory of the **--result-dir** directory):
+With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-assembly** option writes the assembly of every Level Zero kernel the application creates, and with **--opencl** of every OpenCL GPU kernel it creates (`clCreateKernel`, `clCreateKernelsInProgram`), one file per kernel, to an **asm** directory beside the other output (`asm.<pid>[.<rank>]` in the current or **--output-dir-path** directory, or **asm** under the vtune-lite launcher sub-directory of the **--result-dir** directory):
 
 ```sh
 $ vtune-lite -q --capture-assembly ./testapp
