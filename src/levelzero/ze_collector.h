@@ -767,6 +767,7 @@ struct ZeCommandMetricQuery {
   ze_device_handle_t device_;
   ZeKernelCommandType type_;
   bool immediate_;
+  bool skip_;  // the command is filtered out (see ZeCommand::skip_): consume the query, keep no profile
 };
 
 struct ZeCommand {
@@ -803,6 +804,10 @@ struct ZeCommand {
   bool implicit_scaling_;
   bool immediate_;
   bool graph_command_;  // true if this command is part of a graph execution (event is owned by graph)
+  // The kernel bound to a mutable command id was replaced by one that --include-kernels/
+  // --exclude-kernels filters out: the shadow command stays (its slot, events and timestamps
+  // are still part of the list) but a replay reports nothing.
+  bool skip_;
   uintptr_t command_list_generation_;  // graph replay clones: generation of command_list_'s descriptor
 };
 
@@ -909,6 +914,7 @@ struct ZeDeviceSubmissions {
     command->index_timestamps_on_commands_completion_ = nullptr;   // indices to timestamps_on_commands_completion_
     command->index_timestamps_on_event_reset_ = nullptr;
     command->graph_command_ = false;
+    command->skip_ = false;
     command->command_list_generation_ = 0;
 
     return command;
@@ -939,7 +945,7 @@ struct ZeDeviceSubmissions {
       // Do not reset cmd->event_ here: the command may have completed and signaled it.
       // ProcessCommandSubmitted() resets it.
 
-      if (kids) {
+      if (kids && !cmd->skip_) {
         kids->push_back(cmd->instance_id_);
       }
       SubmitKernelCommand(cmd);
@@ -1009,6 +1015,7 @@ struct ZeDeviceSubmissions {
     query->metric_query_ = nullptr;
     query->metric_query_event_ = nullptr;
     query->device_ = nullptr;
+    query->skip_ = false;
 
     return query;
   }
@@ -1201,6 +1208,11 @@ struct ZeCommandListLifetime {
   bool destroying_ = false;
 };
 
+// Number of command lists with a mutable command id requested and not yet bound to a command
+// (ZeCommandList::has_next_command_id_). Zero for any application that does not use mutable
+// command lists, so the exit of every append can skip the lookup of its command list.
+static std::atomic<uint32_t> pending_mutable_command_ids_{0};
+
 struct ZeCommandList {
   ZeCommandList() = default;
   ZeCommandList(const ZeCommandList&) = delete;
@@ -1210,11 +1222,49 @@ struct ZeCommandList {
     ClearCommands();
   }
 
+  // Keeps pending_mutable_command_ids_ in step with has_next_command_id_ (caller holds
+  // command_lists_mutex_ exclusively, or has the list to itself).
+  void SetPendingCommandId(bool pending) {
+    if (pending != has_next_command_id_) {
+      has_next_command_id_ = pending;
+      if (pending) {
+        pending_mutable_command_ids_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        pending_mutable_command_ids_.fetch_sub(1, std::memory_order_relaxed);
+      }
+    }
+  }
+
   void ClearCommands() {
     for (auto command : commands_) delete command;
     commands_.clear();
+    ForgetMutableCommands();
     for (auto query : metric_queries_) delete query;
     metric_queries_.clear();
+  }
+
+  // Appends a command to the shadow list. If the application asked for a mutable command
+  // id right before this append (zeCommandListGetNextCommandIdExp), the id is bound to
+  // this command so later updates of that id can mutate it. Caller holds command_lists_mutex_
+  // exclusively.
+  void RecordCommand(ZeCommand *command) {
+    commands_.push_back(command);
+    if (has_next_command_id_) {
+      mutable_commands_[next_command_id_] = command;
+      SetPendingCommandId(false);
+    }
+  }
+
+  // Mutable command ids are only valid for the commands recorded since the last reset.
+  void ForgetMutableCommands() {
+    mutable_commands_.clear();
+    SetPendingCommandId(false);
+  }
+
+  void ForgetMutableCommand(const ZeCommand *command) {
+    for (auto it = mutable_commands_.begin(); it != mutable_commands_.end();) {
+      it = (it->second == command) ? mutable_commands_.erase(it) : std::next(it);
+    }
   }
 
   ze_command_list_handle_t cmdlist_;
@@ -1231,6 +1281,14 @@ struct ZeCommandList {
   bool implicit_scaling_;
   bool in_order_;
   std::vector<ZeCommand *> commands_;  // if non-immediate command list
+  // Mutable command list support: command id given to the application -> its shadow command
+  // in commands_ (owned by commands_, never deleted through this map).
+  std::map<uint64_t, ZeCommand *> mutable_commands_;
+  uint64_t next_command_id_ = 0;  // id returned for the command to be appended next
+  bool has_next_command_id_ = false;
+  // The pending id was requested with the signal event mutable (flags 0 means every flag bar
+  // kernel instruction, so it counts as mutable too).
+  bool next_command_id_signal_mutable_ = false;
   std::vector<ZeCommandMetricQuery *> metric_queries_;  // if non-immediate command list
   std::vector<ze_kernel_timestamp_result_t *> timestamps_on_event_reset_; // timestamps queried on event reset
   ze_kernel_timestamp_result_t *timestamps_on_commands_completion_; // timestamps queried on commands completion
@@ -2627,9 +2685,11 @@ class ZeCollector {
             }
           }
         }
-      } else {
+      } else if (!command_metric_query->skip_) {
         return false;
       }
+      // A filtered-out command has no profile to attach the data to: the query is consumed
+      // and reset all the same, or it would stay pending (and unreusable) for good.
       event_cache_.ResetEvent(command_metric_query->metric_query_event_);
       query_pools_.ResetQuery(command_metric_query->metric_query_);
       if (command_metric_query->immediate_) {
@@ -3109,6 +3169,15 @@ class ZeCollector {
   }
 
   inline void ProcessCommandSubmitted(ZeDeviceSubmissions& submissions, ZeCommand *command, std::vector<uint64_t> *kids, bool on_event) {
+
+    if (command->skip_) {
+      // A mutable command now runs a filtered-out kernel: report nothing, but the signal event
+      // is consumed like any other (see the end of this function).
+      event_cache_.ResetEvent(command->event_);
+      command->event_ = nullptr;
+      command->in_order_counter_event_ = nullptr;
+      return;
+    }
 
     if (kids) {
         kids->push_back(command->instance_id_);
@@ -3824,6 +3893,7 @@ class ZeCollector {
           ProcessAllCommandsSubmitted(nullptr);  // make sure commands submitted already are processed
         }
         ReleaseRecordedCommands(it->second->commands_, it->second->metric_queries_);
+        it->second->ForgetMutableCommands();
         // The released events are recreated unsignaled; nothing is left to reset.
         it->second->executed_while_paused_.store(false, std::memory_order_relaxed);
         it->second->event_to_timestamp_seq_.clear();
@@ -3844,6 +3914,39 @@ class ZeCollector {
     }
 
     command_lists_mutex_.unlock();
+  }
+
+  // The previous execution of cmdlist has completed (its end-of-list event was waited on) and
+  // everything that could be read has been processed. A clone left over is read on the host from
+  // its signal event, and the application reset that event before it was polled (the documented
+  // limit of a mutable command with a mutable signal event): the record is lost, but the clone
+  // must not stay in commands_submitted_ and be polled again on every pass until the event dies.
+  void DropUnreportedHostReadClones(ze_command_list_handle_t cmdlist) {
+    if (local_device_submissions_.IsFinalized()) {
+      return;
+    }
+    // The clone may have been submitted by another thread: scan every thread's submissions,
+    // as ProcessAllCommandsSubmitted() does (same lock, same order: the caller holds no
+    // global_device_submissions_mutex_), and return each clone to the pool of its owner.
+    global_device_submissions_mutex_.lock();
+    if (global_device_submissions_) {
+      for (auto s : *global_device_submissions_) {
+        auto& submissions = *s;
+        auto it = submissions.commands_submitted_.begin();
+        while (it != submissions.commands_submitted_.end()) {
+          ZeCommand *command = *it;
+          if (command->command_list_ == cmdlist && !command->immediate_ && !command->graph_command_ &&
+              command->timestamps_on_event_reset_ == nullptr && command->device_global_timestamps_ == nullptr) {
+            std::cerr << "[WARNING] Dropping a command whose signal event was reset before its timestamps were read" << std::endl;
+            submissions.commands_free_pool_.push_back(command);
+            it = submissions.commands_submitted_.erase(it);
+            continue;
+          }
+          ++it;
+        }
+      }
+    }
+    global_device_submissions_mutex_.unlock();
   }
 
   void PrepareToExecuteCommandLists(
@@ -3884,6 +3987,7 @@ class ZeCollector {
             return;
           }
           ProcessAllCommandsSubmitted(nullptr);  // make sure commands submitted last time are processed
+          DropUnreportedHostReadClones(cmdlist);
           if (ZE_FUNC(zeEventHostReset)(it->second->timestamp_event_to_signal_) != ZE_RESULT_SUCCESS) {    // reset event
             std::cerr << "[ERROR] Failed to reset timestamp event" << std::endl;
             return;
@@ -3933,6 +4037,7 @@ class ZeCollector {
 
           if (cmd_query) {
             *cmd_query = *(command->command_metric_query_);
+            cmd_query->skip_ = command->skip_;
             // Exit callback will reset cmd_query->metric_query_event_ and backfill cmd_query->instance_id_
             local_device_submissions_.StageCommandMetricQuery(cmd_query);
           }
@@ -4127,7 +4232,11 @@ class ZeCollector {
             ZeCommand *command = *cmd_it;
             if (command->event_ == *(params->phEvent)) {
               std::cerr << "[INFO] Remove command from command list on event destroy" << std::endl;
+              it->second->ForgetMutableCommand(command);
               cmd_it = it->second->commands_.erase(cmd_it);
+              // The shadow command is owned by commands_ alone (executions run on copies), and
+              // ClearCommands() can no longer reach it.
+              delete command;
               continue;
             }
             ++cmd_it;
@@ -4350,7 +4459,19 @@ class ZeCollector {
     }
 
     ze_result_t status;
-    if (collector->options_.metric_query && iskernel) {
+    // The driver binds the id requested for the next command to the next append it sees.
+    // MetricQueryBegin is a command of its own and goes in before the application's kernel,
+    // so with an id pending it could take the id and leave the kernel unmutable. Do not
+    // instrument such a kernel with a metric query (it is still timed).
+    bool skip_metric_query = false;
+    if (collector->options_.metric_query && iskernel && collector->HasPendingMutableCommandId(command_list)) {
+      static std::atomic<bool> reported(false);
+      if (!reported.exchange(true)) {
+        std::cerr << "[INFO] Metric query is not collected for kernels of mutable command lists" << std::endl;
+      }
+      skip_metric_query = true;
+    }
+    if (collector->options_.metric_query && iskernel && !skip_metric_query) {
       devices_mutex_.lock_shared();
 
       auto it2 = devices_->find(device);
@@ -4507,7 +4628,16 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        if (reset_event_on_device_) {
+        // A command whose signal event is mutable may get another event after the list is
+        // closed, but the timestamp query recorded at close (OnEnterCommandListClose) keeps
+        // waiting on and reading the event it was given. Such a command reads its timestamps
+        // from its own event on the host instead (command.event_ follows the mutation).
+        // Known limitation: if the application also appends a reset of that event inside the
+        // list, the host read sees an unsignaled event and the launch is not reported. A mutable
+        // command whose signal event cannot change (no SIGNAL_EVENT flag) keeps device-side
+        // capture, which is reset-safe.
+        if (reset_event_on_device_ &&
+            !(it->second->has_next_command_id_ && it->second->next_command_id_signal_mutable_)) {
           int seq = it->second->num_timestamps_++;
           it->second->index_timestamps_on_commands_completion_.push_back(-1);
           it->second->index_timestamps_on_event_reset_.push_back(-1);
@@ -4522,7 +4652,7 @@ class ZeCollector {
 
         desc->timestamp_event_ = it->second->timestamp_event_to_signal_;
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4663,7 +4793,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4799,7 +4929,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4939,7 +5069,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -5065,7 +5195,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -7038,6 +7168,29 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     kernel_command_properties_mutex_.unlock();
   }
 
+  // The kernel command id of the kernel of id with group_size: id itself if it has that group
+  // size, else a variant of the same kernel (same kernel_id_) with it, created if new. The
+  // kernel's active properties (used by later appends) are left as they are.
+  static uint64_t GetKernelCommandIdWithGroupSize(uint64_t id, const ZeKernelGroupSize& group_size) {
+    const std::lock_guard<std::shared_mutex> lock(kernel_command_properties_mutex_);
+    auto it = kernel_command_properties_->find(id);
+    if (it == kernel_command_properties_->end() || SameGroupSize(it->second.group_size_, group_size)) {
+      return id;
+    }
+    for (const auto& [vid, props] : *kernel_command_properties_) {
+      if (props.kernel_id_ == it->second.kernel_id_ && props.kernel_id_ != KERNEL_ID_INVALID &&
+          SameGroupSize(props.group_size_, group_size)) {
+        return vid;
+      }
+    }
+    ZeKernelCommandProperties variant = it->second;
+    variant.id_ = UniKernelId::GetKernelId();
+    variant.group_size_ = group_size;
+    uint64_t new_id = variant.id_;
+    kernel_command_properties_->insert({new_id, std::move(variant)});
+    return new_id;
+  }
+
   static void OnExitKernelSetGroupSize(ze_kernel_set_group_size_params_t* params, ze_result_t result,
     void* /* global_data */, void** /* instance_data */) {
     if (result == ZE_RESULT_SUCCESS) {
@@ -7045,6 +7198,239 @@ typedef struct _zex_kernel_register_file_size_exp_t {
         UpdateKernelGroupSize(*(params->phKernel),
                               ZeKernelGroupSize{*(params->pgroupSizeX), *(params->pgroupSizeY), *(params->pgroupSizeZ)});
       }
+    }
+  }
+
+  // ---- Mutable command lists (ze_mutable_command_list_exp) ----
+  // The shadow command list (ZeCommandList::commands_) is what gets cloned on every
+  // zeCommandQueueExecuteCommandLists, so a mutation of the application's command list must
+  // be applied to the shadow command it was bound to, or the profile keeps describing the
+  // command as it was first appended.
+
+  // Remembers the id the application got for the command it appends next.
+  static bool IsSignalEventMutable(const ze_mutable_command_id_exp_desc_t* desc) {
+    return desc == nullptr || desc->flags == 0 || (desc->flags & ZE_MUTABLE_COMMAND_EXP_FLAG_SIGNAL_EVENT) != 0;
+  }
+
+  void SetNextMutableCommandId(ze_command_list_handle_t command_list, uint64_t command_id, bool signal_mutable) {
+    command_lists_mutex_.lock();
+    auto it = command_lists_.find(command_list);
+    if (it != command_lists_.end() && !it->second->immediate_) {
+      it->second->next_command_id_ = command_id;
+      it->second->next_command_id_signal_mutable_ = signal_mutable;
+      it->second->SetPendingCommandId(true);
+    }
+    command_lists_mutex_.unlock();
+  }
+
+  // Every command list append consumes the id the application requested for "the next
+  // command" (zeCommandListGetNextCommandIdExp), whether or not the tool recorded a shadow
+  // command for it: the append may be skipped, fail, be captured into a graph or not be a
+  // kernel at all. The generated exit callback of every zeCommandListAppend* calls this after
+  // the collector's own handler (which binds the id in RecordCommand), so an id that is still
+  // pending then belongs to a command with no shadow and must not bind to a later one.
+  void DropPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    if (pending_mutable_command_ids_.load(std::memory_order_relaxed) == 0) {
+      return;  // no list has one: no lock, no lookup
+    }
+    command_lists_mutex_.lock_shared();
+    auto it = command_lists_.find(command_list);
+    bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
+    command_lists_mutex_.unlock_shared();
+    if (!pending) {
+      return;  // the common case: no lock upgrade on the append path
+    }
+    command_lists_mutex_.lock();
+    it = command_lists_.find(command_list);
+    if (it != command_lists_.end()) {
+      it->second->SetPendingCommandId(false);
+    }
+    command_lists_mutex_.unlock();
+  }
+
+  bool HasPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    if (pending_mutable_command_ids_.load(std::memory_order_relaxed) == 0) {
+      return false;
+    }
+    command_lists_mutex_.lock_shared();
+    auto it = command_lists_.find(command_list);
+    bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
+    command_lists_mutex_.unlock_shared();
+    return pending;
+  }
+
+  // Applies fn to the shadow command of command_id; false if there is none (the command was
+  // not instrumented, or the list was reset).
+  template <typename F>
+  bool MutateShadowCommand(ze_command_list_handle_t command_list, uint64_t command_id, F fn) {
+    bool found = false;
+    command_lists_mutex_.lock();
+    auto it = command_lists_.find(command_list);
+    if (it != command_lists_.end()) {
+      auto cit = it->second->mutable_commands_.find(command_id);
+      if (cit != it->second->mutable_commands_.end()) {
+        fn(*it->second, *cit->second);
+        found = true;
+      }
+    }
+    command_lists_mutex_.unlock();
+    return found;
+  }
+
+  static void OnExitCommandListGetNextCommandIdExp(
+      ze_command_list_get_next_command_id_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
+      reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
+          *(params->phCommandList), **(params->ppCommandId), IsSignalEventMutable(*(params->pdesc)));
+    }
+  }
+
+  static void OnExitCommandListGetNextCommandIdWithKernelsExp(
+      ze_command_list_get_next_command_id_with_kernels_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
+      reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
+          *(params->phCommandList), **(params->ppCommandId), IsSignalEventMutable(*(params->pdesc)));
+    }
+  }
+
+  // Group count and group size updates arrive as a pNext chain of descriptors.
+  static void OnExitCommandListUpdateMutableCommandsExp(
+      ze_command_list_update_mutable_commands_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result != ZE_RESULT_SUCCESS || *(params->pdesc) == nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_command_list_handle_t command_list = *(params->phCommandList);
+    const void* node = (*(params->pdesc))->pNext;
+    while (node != nullptr) {
+      auto base = reinterpret_cast<const ze_base_desc_t*>(node);
+      if (base->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC) {
+        auto d = reinterpret_cast<const ze_mutable_group_count_exp_desc_t*>(node);
+        if (d->pGroupCount != nullptr) {
+          ze_group_count_t group_count = *(d->pGroupCount);
+          collector->MutateShadowCommand(command_list, d->commandId,
+            [&](ZeCommandList&, ZeCommand& command) { command.group_count_ = group_count; });
+        }
+      }
+      else if (base->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC) {
+        auto d = reinterpret_cast<const ze_mutable_group_size_exp_desc_t*>(node);
+        ZeKernelGroupSize group_size{d->groupSizeX, d->groupSizeY, d->groupSizeZ};
+        // The reported group size is that of the command's kernel command id, so the command
+        // is rebound to the id of its kernel with the new group size. Earlier submissions keep
+        // their own copy of the old id.
+        uint64_t old_id = KERNEL_ID_INVALID;
+        if (collector->MutateShadowCommand(command_list, d->commandId,
+              [&](ZeCommandList&, ZeCommand& command) { old_id = command.kernel_command_id_; })) {
+          uint64_t new_id = GetKernelCommandIdWithGroupSize(old_id, group_size);
+          collector->MutateShadowCommand(command_list, d->commandId,
+            [&](ZeCommandList&, ZeCommand& command) {
+              command.kernel_command_id_ = new_id;
+              command.group_size_ = group_size;
+            });
+        }
+      }
+      // kernel arguments and global offset do not change anything the tool reports
+      node = base->pNext;
+    }
+  }
+
+  // The command now runs another kernel: rebind the shadow command to its identity and group size.
+  static void OnExitCommandListUpdateMutableCommandKernelsExp(
+      ze_command_list_update_mutable_command_kernels_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result != ZE_RESULT_SUCCESS || *(params->ppCommandId) == nullptr || *(params->pphKernels) == nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    for (uint32_t i = 0; i < *(params->pnumKernels); i++) {
+      ze_kernel_handle_t kernel = (*(params->pphKernels))[i];
+      uint64_t kernel_id = 0;
+      ZeKernelGroupSize group_size{};
+      bool skip = false;
+      bool found = false;
+
+      kernel_command_properties_mutex_.lock_shared();
+      auto kit = active_kernel_properties_->find(kernel);
+      if (kit != active_kernel_properties_->end()) {
+        kernel_id = kit->second.id_;
+        group_size = kit->second.group_size_;
+        skip = kit->second.skip_;
+        found = true;
+      }
+      kernel_command_properties_mutex_.unlock_shared();
+
+      if (!found) {
+        std::cerr << "[ERROR] Kernel (" << kernel << ") is not found." << std::endl;
+        continue;
+      }
+      // Known limitation: a command whose first kernel was filtered out has no shadow command
+      // (nothing was instrumented), so replacing it with an included kernel is not reported.
+      collector->MutateShadowCommand(*(params->phCommandList), (*(params->ppCommandId))[i],
+        [&](ZeCommandList&, ZeCommand& command) {
+          command.kernel_command_id_ = kernel_id;
+          command.group_size_ = group_size;
+          command.skip_ = skip;  // the new kernel's filter decision applies from now on
+        });
+    }
+  }
+
+  // The tool owns the signal event of every instrumented command (it reads the timestamps from
+  // it), so an update that would remove the event (nullptr) gets a tool event instead.
+  static void OnEnterCommandListUpdateMutableCommandSignalEventExp(
+      ze_command_list_update_mutable_command_signal_event_exp_params_t* params,
+      void* global_data, void** instance_data) {
+    *instance_data = nullptr;
+    if (*(params->phSignalEvent) != nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_context_handle_t context = nullptr;
+    bool shadowed = false;
+    collector->command_lists_mutex_.lock_shared();
+    auto it = collector->command_lists_.find(*(params->phCommandList));
+    if (it != collector->command_lists_.end()) {
+      context = it->second->context_;
+      shadowed = it->second->mutable_commands_.count(*(params->pcommandId)) != 0;
+    }
+    collector->command_lists_mutex_.unlock_shared();
+    if (shadowed && context != nullptr) {
+      *(params->phSignalEvent) = collector->event_cache_.GetEvent(context);
+      *instance_data = *(params->phSignalEvent);  // the exit callback gives it back on failure
+    }
+  }
+
+  static void OnExitCommandListUpdateMutableCommandSignalEventExp(
+      ze_command_list_update_mutable_command_signal_event_exp_params_t* params, ze_result_t result,
+      void* global_data, void** instance_data) {
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_event_handle_t tool_event = reinterpret_cast<ze_event_handle_t>(*instance_data);
+    *instance_data = nullptr;
+    if (result != ZE_RESULT_SUCCESS) {
+      collector->event_cache_.ReleaseEvent(tool_event);
+      return;
+    }
+    ze_event_handle_t new_event = *(params->phSignalEvent);
+    ze_event_handle_t old_event = nullptr;
+    bool found = collector->MutateShadowCommand(*(params->phCommandList), *(params->pcommandId),
+      [&](ZeCommandList&, ZeCommand& command) {
+        // A command with a mutable signal event is never in event_to_timestamp_seq_ (see the
+        // kernel append), so its timestamps are read from command.event_ alone.
+        old_event = command.event_;
+        command.event_ = new_event;
+      });
+    if (found) {
+      // Earlier submissions of this command still read timestamps from the old event; the
+      // application has synchronized (required by the extension), so finish processing them
+      // before a tool event is recycled.
+      // Any thread may still have submissions that read the old event, tool or application.
+      collector->ProcessAllCommandsSubmitted(nullptr);
+      collector->event_cache_.ReleaseEvent(old_event);  // no-op for events of the application
+    }
+    else {
+      collector->event_cache_.ReleaseEvent(tool_event);
     }
   }
 

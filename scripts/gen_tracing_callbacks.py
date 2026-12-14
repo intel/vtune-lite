@@ -726,6 +726,11 @@ def gen_exit_callback(f, func, return_type, submission_func_list, synchronize_fu
       f.write("    " + cb + "(params, result, global_user_data, instance_user_data);\n")
     f.write("  }\n")
 
+  # An append consumes the mutable command id requested for it, recorded or not
+  if func.startswith("zeCommandListAppend") and any(n == "hCommandList" for n, t in params):
+    f.write("\n")
+    f.write("  collector->DropPendingMutableCommandId(*(params->phCommandList));\n")
+
   # Intercept extension API function pointers regardless of collection state,
   # so that extension functions are always intercepted even if collection is
   # enabled later.
@@ -1156,6 +1161,18 @@ def main():
       "zeCommandListImmediateAppendCommandListsExp",
       "zeDriverGetExtensionFunctionAddress"]
 
+  # Mutable command list: mutations must reach the shadow command list.
+  kfunc_list += [
+      "zeCommandListGetNextCommandIdExp",
+      "zeCommandListGetNextCommandIdWithKernelsExp",
+      "zeCommandListUpdateMutableCommandsExp",
+      "zeCommandListUpdateMutableCommandKernelsExp",
+      "zeCommandListUpdateMutableCommandSignalEventExp"]
+  # Every append consumes a pending mutable command id in its generated exit callback, so
+  # kernel tracing registers all of them, not only those the collector handles.
+  kfunc_list += [func for func in func_list
+                 if func.startswith("zeCommandListAppend") and func not in kfunc_list]
+
   # Stable graph APIs. The Exp ones are traced by wrapping the pointers returned
   # from zeDriverGetExtensionFunctionAddress; these are core, so they need callbacks.
   kfunc_list += [
@@ -1166,6 +1183,8 @@ def main():
       "zeCommandListAppendGraphExt",
       "zeGraphDestroyExt",
       "zeExecutableGraphDestroyExt"]
+  # zeCommandListAppendGraphExt is in the append expansion above too: register once
+  kfunc_list = list(dict.fromkeys(kfunc_list))
 
   command_list_func_list = [
       "zeCommandListAppendEventReset",
