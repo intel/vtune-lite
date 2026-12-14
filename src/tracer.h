@@ -99,6 +99,7 @@ class VtuneLiteTracer {
         //TODO: clean it up later
         itt_collector = IttCollector::Create(nullptr);
     }
+    itt_thread_name_callback = ChromeLogger::IttThreadNameCallback;
 #endif /* BUILD_WITH_ITT */
 
     if (options.device_timing ||
@@ -285,6 +286,7 @@ class VtuneLiteTracer {
     }
 
 #if BUILD_WITH_ITT
+    itt_thread_name_callback = nullptr;
     if (itt_collector != nullptr){
       // Print CCL summary before deleting the object
       // If CCL summary is not enabled summary string will be empty
@@ -581,7 +583,7 @@ class VtuneLiteTracer {
       }
     }
 #endif /* BUILD_WITH_OPENCL */
-    std::shared_ptr<UniLogger> timing_logger = (stype == "API") ? 
+    std::shared_ptr<UniLogger> timing_logger = (stype == "API") ?
                               logger_factory_->GetLogger(LOGGER_TYPE_TRACE_HOST_TIMING) :
                               logger_factory_->GetLogger(LOGGER_TYPE_TRACE_DEVICE_TIMING);
     timing_logger->Log(str);

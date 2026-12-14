@@ -352,6 +352,13 @@ defaults-scenario = True
 scenario          = -k
 skip-scenario     = --result-dir
 
+# __itt_thread_set_name labels the host rows (doc/itt.md). The checker runs the
+# workload under vtune-lite itself, in JSON and .pftrace, and reads the names back.
+[itt_thread_name]
+command           = cpp_test/itt_thread_name/check_thread_names.py {vtune_lite} {bin}
+requires          = L0 ITT PERFETTO
+defaults-scenario = False
+
 [omp_gemm]
 command  = run_test.py omp_gemm GPU
 requires = L0 OMP

@@ -25,6 +25,10 @@ typedef void (*OnIttLoggingCallback)(const char *name, uint64_t start_ts, uint64
 typedef void (*OnMpiLoggingCallback)(const char *name, uint64_t start_ts, uint64_t end_ts, size_t src_size, int src_location, int src_tag,
                                      size_t dst_size, int dst_location, int dst_tag);
 typedef void (*OnMpiInternalLoggingCallback)(const char *name, uint64_t start_ts, uint64_t end_ts, int64_t mpi_counter, size_t src_size, size_t dst_size);
+typedef void (*OnIttThreadNameCallback)(const char *name);
+
+// Its own variable, since teardown deletes itt_collector while app threads may still name themselves.
+static std::atomic<OnIttThreadNameCallback> itt_thread_name_callback{nullptr};
 
 struct ittFunction {
   uint64_t total_time;
@@ -577,8 +581,13 @@ ITT_EXTERN_C __itt_pt_region ITTAPI __itt_pt_region_create(const char * /* name 
   return 0;
 }
 
-ITT_EXTERN_C void ITTAPI __itt_thread_set_name(const char * /* name */)
+// Names the calling thread's track. Not gated by pause.
+ITT_EXTERN_C void ITTAPI __itt_thread_set_name(const char *name)
 {
+  OnIttThreadNameCallback callback = itt_thread_name_callback;
+  if (callback != nullptr && name != nullptr && name[0] != 0) {
+    callback(name);
+  }
 }
 
 ITT_EXTERN_C void ITTAPI __itt_thread_ignore(void)

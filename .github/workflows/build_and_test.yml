@@ -156,9 +156,10 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           # The Python fuzz targets need atheris and the scripts' packages; without
           # them they are skipped.
+          # test/requirements.txt has protobuf, which the checkers use to read .pftrace traces.
           python -m venv fuzz_venv
           source fuzz_venv/bin/activate
-          python -m pip install atheris -r ../requirements.txt
+          python -m pip install atheris -r ../requirements.txt -r requirements.txt
           python ./test_vtune_lite.py --test-group cpp-test --vtune-lite-build-dir ../build
 
       - name: Security-runtime-tests
@@ -266,6 +267,10 @@ jobs:
         run: |
           @echo off
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          rem protobuf lets the checkers read .pftrace traces. The venv keeps the runner's own Python packages.
+          python -m venv --system-site-packages ut_venv
+          call ut_venv\Scripts\activate.bat
+          python -m pip install -r requirements.txt
           rem The workspace path is long; keep vtune-lite output under MAX_PATH
           python ./test_vtune_lite.py --vtune-lite-build-dir ..\build --output-dir "%RUNNER_TEMP%\ut"
 
