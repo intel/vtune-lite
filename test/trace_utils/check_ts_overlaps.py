@@ -31,18 +31,16 @@ def perfetto_ns(us):
 def partial_overlaps(events, key):
     """Pairs (prev, cur) on one track where cur starts inside prev but ends after it.
 
-    Full nesting is legal for Perfetto; only partial overlap is flagged."""
+    Full nesting is legal for Perfetto; only partial overlap is flagged. Every active
+    interval is compared, not just the innermost one: a crossing event can end before an
+    earlier one that cur also crosses, and comparing only the top would hide that pair."""
     out = []
-    stack = []
+    active = []
     for ev in sorted(events, key=lambda e: (key(e)[0], -key(e)[1])):
         s, e = key(ev)
-        while stack and key(stack[-1])[1] <= s:
-            stack.pop()
-        if stack and e > key(stack[-1])[1]:
-            out.append((stack[-1], ev))
-        # Keep a crossing event on the stack too: dropping it would hide a later overlap
-        # against it (a rounding-only one in particular) and let the checker exit 0.
-        stack.append(ev)
+        active = [a for a in active if key(a)[1] > s]
+        out += [(a, ev) for a in active if e > key(a)[1]]
+        active.append(ev)
     return out
 
 
