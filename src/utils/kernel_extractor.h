@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -165,6 +166,66 @@ inline bool ReadGenArchitectureNotes(const uint8_t* binary, size_t binary_size,
   }
   out_architecture = found;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Fat binaries
+// ---------------------------------------------------------------------------
+//
+// ocloc built for more than one target emits an ar archive: "!<arch>\n", then members,
+// each behind a 60-byte header whose bytes 48-57 are its size in decimal, and padded to
+// an even offset. The members are per-target zebins, padding and generic IR. OpenCL's
+// CL_PROGRAM_BINARIES returns the archive as given, where Level Zero's
+// zeModuleGetNativeBinary returns the zebin the driver chose.
+
+constexpr const char* kArMagic = "!<arch>\n";
+constexpr size_t kArMagicSize = 8;
+constexpr size_t kArHeaderSize = 60;
+constexpr size_t kArSizeOffset = 48;
+constexpr size_t kArSizeLength = 10;
+
+inline bool IsArArchive(const uint8_t* binary, size_t binary_size) {
+  return binary_size >= kArMagicSize && std::memcmp(binary, kArMagic, kArMagicSize) == 0;
+}
+
+// Finds the zebin in an ar archive whose product config is ip_version (packed like
+// ze_device_ip_version_ext_t::ipVersion). Returns true and points out_member into binary
+// on success; returns false if there is no such member or the archive is truncated.
+inline bool FindArchiveZebin(const uint8_t* binary, size_t binary_size, uint32_t ip_version,
+                             const uint8_t*& out_member, size_t& out_member_size) {
+  if (!IsArArchive(binary, binary_size)) {
+    return false;
+  }
+  for (size_t offset = kArMagicSize; offset + kArHeaderSize <= binary_size;) {
+    uint64_t size = 0;
+    for (size_t i = kArSizeOffset; i < kArSizeOffset + kArSizeLength; ++i) {
+      const uint8_t digit = binary[offset + i];
+      if (digit < '0' || digit > '9') {
+        break;  // space-padded
+      }
+      size = size * 10 + (digit - '0');
+    }
+    const size_t data = offset + kArHeaderSize;
+    if (size > binary_size - data) {
+      return false;
+    }
+
+    // ELF magic checked first, so ReadElf64Sections() does not warn about padding and IR.
+    const uint8_t* member = binary + data;
+    std::vector<Elf64Section> sections;
+    GenArchitecture architecture;
+    if (size >= kElf64MagicSize && std::memcmp(member, "\x7F" "ELF", kElf64MagicSize) == 0 &&
+        ReadElf64Sections(member, size, sections) == Elf64Status::kOk &&
+        ReadGenArchitectureNotes(member, size, sections, architecture, false) &&
+        architecture.product_config_ == ip_version) {
+      out_member = member;
+      out_member_size = static_cast<size_t>(size);
+      return true;
+    }
+
+    offset = data + size + (size & 1);
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

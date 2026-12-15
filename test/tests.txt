@@ -153,6 +153,25 @@ options  = --opencl
 scenario = -k
 scenario = --result-dir -k
 
+# The OpenCL stall-sampling test is skipped on PVC. Its CI host has 5-level paging,
+# where vtune-lite's own Level Zero instance gets the first GPU address range, and the
+# OpenCL instance's instruction base then has nonzero low 32 bits, so OpenCL stall
+# samples match no kernel.
+[cl_gemm_stall_sampling]
+platform = Linux
+command  = CL_GEMM_SKIP_ON_PVC=1 run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling cl_gemm GPU 1024 4
+requires = OPENCL L0
+options  = --opencl
+scenario = --stall-sampling
+
+# The kernels are created with clCreateKernelsInProgram, one of them never launched
+[cl_gemm_capture_assembly]
+platform = Linux
+command  = CL_GEMM_CREATE_ALL_KERNELS=1 run_test.py -e cpp_test/cl_gemm/check_asm.py -t cl_gemm_capture_assembly cl_gemm GPU 1024 4
+requires = OPENCL L0
+options  = --opencl --capture-assembly
+scenario = -k
+
 [conditional_trace]
 platform = Linux
 command  = run_test.py conditional_trace GPU

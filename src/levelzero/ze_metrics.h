@@ -981,9 +981,10 @@ class ZeMetricProfiler {
       std::ifstream kpf(props_file);
       KernelPropsRecord record;
       while (ReadKernelPropsRecord(kpf, record)) {
-        // Module 0 means the collector has no binary for the kernel (e.g. an OpenCL kernel,
-        // or a module created before tracing started). No sample can be attributed to it,
-        // so it is dropped.
+        // Module 0 means the collector has no binary for the kernel: e.g. a module created
+        // before tracing started, or an OpenCL program with no zebin for the device in its
+        // fat binary or whose binary could not be read or written (the collector warned
+        // which). No sample can be attributed to it, so it is dropped.
         if (record.module_id_ == 0) {
           std::cerr << "[ERROR] No module binary for kernel "
                     << utils::Demangle(record.name_.c_str()) << " of process " << pid

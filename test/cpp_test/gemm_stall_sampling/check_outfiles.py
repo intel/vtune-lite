@@ -25,6 +25,10 @@ directly or through another one). A third, shared-function-lines, checks that th
 instructions in each kernel's "Shared function" sections map to that function's own
 source lines.
 
+The OpenCL runs (cl_gemm, with --opencl) add opencl-coverage, which, unlike the content
+checks below, requires rows to be populated: no other test covers the OpenCL path, so
+a run where it lost every source line or every instruction must fail.
+
 The report is CSV split in two files (see MetricReporter): the metrics file is one
 table led by Pid,KernelId, and the kernel info file beside it ("<same>.kernelinfo.<pid>")
 maps each Pid,KernelId to its kernel. read_blocks joins them back into one block per
@@ -66,6 +70,7 @@ empty result would silently pass and the test would be worthless.
 import argparse
 import collections
 import csv
+import ctypes
 import glob
 import os
 import re
@@ -1019,6 +1024,42 @@ def check_skip_def_analysis(path):
     return True, f"analysis {mode}; {counts}, all consistent"
 
 
+def iga_loadable():
+    """Whether libiga64 loads, by the name vtune-lite loads it by (kernel_disassembler.h),
+    from the default library search path, with the entry points vtune-lite needs.
+    As cl_gemm/check_asm.py does."""
+    try:
+        iga = ctypes.CDLL("iga64.dll" if os.name == "nt" else "libiga64.so")
+    except OSError:
+        return False
+    return all(hasattr(iga, name) for name in
+               ("iga_context_create", "iga_context_release", "iga_context_disassemble"))
+
+
+def check_opencl_coverage(path):
+    """An OpenCL run (--opencl) must report source lines and disassembled instructions.
+
+    cl_gemm's GEMM has line info: it is built with -gline-tables-only. So at least one row
+    must have a source location, which needs no IGA, and at least one a known Instruction,
+    unless libiga64 cannot be loaded (SKIP).
+
+    Returns (passed, message), passed being SKIP when this machine cannot run the check.
+    """
+    if not (_CMD and "--opencl" in _CMD):
+        return True, "not an OpenCL run"
+    rows = [fields for block in kernel_blocks(path) for fields in block.rows]
+    if not rows:
+        return False, "no kernel rows"
+    if not any(lines for lines in kernel_sources(path).values()):
+        return False, f"none of the {len(rows)} row(s) has a source location"
+    known_rows = sum(1 for fields in rows if fields[INSTRUCTION_COLUMN] != UNKNOWN_INSTRUCTION)
+    if known_rows == 0:
+        if not iga_loadable():
+            return SKIP, "nothing was disassembled: libiga64 cannot be loaded"
+        return False, f"none of the {len(rows)} row(s) has a known Instruction"
+    return True, f"{known_rows} of {len(rows)} row(s) with a known Instruction, with source lines"
+
+
 # Checks run against every metrics file found. Each entry is (name, function),
 # where the function takes a path and returns (passed, message). Add new checks
 # here.
@@ -1049,6 +1090,7 @@ CHECKS = [
     ("shared-function-lines", check_shared_function_lines),
     ("asm-binary", check_asm_binaries),
     ("skip-def-analysis", check_skip_def_analysis),
+    ("opencl-coverage", check_opencl_coverage),
 ]
 
 

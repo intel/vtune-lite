@@ -25,7 +25,6 @@
 #include <cinttypes>
 #include <fstream>
 #include <sstream>
-#include <sys/stat.h>
 
 #if !defined(_WIN32) && (defined(__gnu_linux__) || defined(__unix__))
 #include <dlfcn.h>
@@ -2199,15 +2198,14 @@ class ZeCollector {
         exclude_kernels_(exclude_kernels) {
     data_dir_name_ = data_dir_name;
     // --capture-assembly writes into vtune-lite's data directory, which this process may
-    // not see (an MPI rank on another node, a private /tmp). Capture nothing then: opening
-    // the first .kprops file there would exit the application (UniLogger). Stall sampling
-    // has always needed the directory, so it is left alone.
+    // not see or not be able to write (an MPI rank on another node, a private /tmp, another
+    // user). Capture nothing then: opening the first .kprops file there would exit the
+    // application (UniLogger). Stall sampling has always needed the directory, so it is
+    // left alone.
     if (options_.capture_assembly && !options_.stall_sampling) {
-      struct stat dir_stat;
-      if (data_dir_name_.empty() || stat(data_dir_name_.c_str(), &dir_stat) != 0 ||
-          !(dir_stat.st_mode & S_IFDIR)) {
+      if (!utils::IsWritableDirectory(data_dir_name_)) {
         std::cerr << "[WARNING] Data directory " << data_dir_name_
-                  << " is not accessible from process " << utils::GetPid()
+                  << " is not writable from process " << utils::GetPid()
                   << ", its kernel assembly will not be captured" << std::endl;
         options_.capture_assembly = 0;
       }

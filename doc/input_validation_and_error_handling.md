@@ -16,7 +16,7 @@ other users. Its inputs are:
 | 2 | Environment variables `VTUNE_LITE_*` | set by the launcher for the collector; the profiled application can read and alter them | collector (`tracer.cc`, `ze_collector.h`, `cl_collector.h`, `utils_host.h`, `utils_ze.h`) |
 | 3 | Metric configuration files (`--metric-config`, `--kernel-metrics-config`) | the invoking user | `config_node.h` parser, `metric_config_validator.h` |
 | 4 | Kernel filter lists (`--include-kernels`, `--exclude-kernels`, `--*-kernels-file`) | the invoking user | `vtune_lite.cc`, kernel filter in the collector |
-| 5 | The profiled application's binary and modules | the target | `elf64_reader.h` (symbol and line tables for kernel source correlation) |
+| 5 | The profiled application's binary and modules | the target | `elf64_reader.h` (symbol and line tables for kernel source correlation); in the OpenCL collector, `kernel_extractor.h` (the member of an ocloc fat binary built for the device) |
 | 6 | Process identity used in output names: `/proc/self/comm`, `PMI_RANK` / `PMIX_RANK` | the target and the MPI launcher | `logger_factory.cc` |
 | 7 | Session control block (`--session`, `--pause/--resume/--stop`) | the same user, via owner-only shared memory | `unicontrol.h`, `shared_memory.h` |
 | 8 | The tool's own intermediate files (`.kprops`, `.ktime`, `.metrics`) | written by the collector, read back by the launcher | `ze_metrics.h`, `logger_factory.cc` |
@@ -76,9 +76,19 @@ other users. Its inputs are:
    unusable) rather than failing the whole read, and overlapping in-bounds
    payloads are accepted. A module whose header or tables are malformed
    loses source correlation for that module only. Covered by `fuzz_elf64`.
+   Inside the profiled process, the only target binary the OpenCL
+   collector parses is an ocloc fat binary (an ar archive of per-target
+   zebins, which `CL_PROGRAM_BINARIES` returns as given).
+   `FindArchiveZebin()` (`kernel_extractor.h`) walks the members, checking
+   each 60-byte header and the member size it declares against the bytes
+   left before using them, and of an ELF member reads only the section
+   table and the notes, through `elf64_reader.h`, to keep the zebin built
+   for the device's IP version. A malformed archive gives that device no
+   module. Covered by `fuzz_elf64`.
    A sampled kernel's module binary is also kept beside its `.asm` as a
-   `.bin` file, written as the driver returned it, without being parsed,
-   and the same way as the `.asm`. Its name is built from numbers only
+   `.bin` file, written as the driver returned it (for an OpenCL fat
+   binary, the member picked), without being parsed, and the same way as
+   the `.asm`. Its name is built from numbers only
    (`<device>.<pid>.<kernel id>.bin`), so the target cannot steer it. A
    file already at that name is removed first, so a hard link is never
    written through.
