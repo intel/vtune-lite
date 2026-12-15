@@ -9,16 +9,19 @@ from __future__ import annotations
 import os
 import io
 import csv
+import hashlib
 import socket
 import ssl
+import stat
 import sys
 import re
 import shlex
+import shutil
 import subprocess
 import argparse
 import tempfile
-import secrets
-from contextlib import ExitStack
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 
 # pandas and matplotlib are needed for the analysis, not for importing this module
 # or for --help: a missing one is reported when the analysis starts
@@ -43,6 +46,14 @@ def require_dependencies():
             f"metric analysis needs the Python package '{_MISSING_DEPENDENCY.name}' "
             "(install python3-pandas and python3-matplotlib)",
             name=_MISSING_DEPENDENCY.name) from _MISSING_DEPENDENCY
+
+def require_certificate_dependency():
+    try:
+        from cryptography import x509
+    except ImportError as error:
+        raise ImportError("Managed HTTPS certificates need cryptography >= 41; install it in the viewer's "
+                          "Python environment or supply --certificate and --key.") from error
+
 
 from itertools import islice
 
@@ -269,8 +280,9 @@ def ParseArguments(argv):
     argparser.add_argument('-m', '--metrics', action = 'append', help = "list of comma-separated metric names")
     argparser.add_argument('-b', '--throughput', action = 'append', help = "list of comma-separated metric names for throughput")
     argparser.add_argument('-o', '--output', help = "output file in text format if -l is present, PDF format regardless of file extension if -k is not present or if instance < 1")
-    argparser.add_argument('-p', '--https', action = 'store_true', help = "start https server for backward compatibility only to view metrics with https link")
-    argparser.add_argument('-q', '--http', action = 'store_true', help = "start http server")
+    argparser.add_argument('-p', '--https', action = 'store_true', help = "start the HTTPS server for per-kernel metrics links")
+    argparser.add_argument('-q', '--http', action='store_true',
+                           help="redirect HTTP links to HTTPS on the same localhost port")
     argparser.add_argument('-c', '--certificate', help = "certificate file for https server")
     argparser.add_argument('-e', '--key', help = "private key file for https server")
     argparser.add_argument('-n', '--numtopstalls', type = int, default = 10, help = "number of top most expensive stalls of each type to report for stall analysis(10 default, -1 unlimited)")
@@ -1379,15 +1391,276 @@ def HttpAnalyzePerfMetrics(args, device_data_df, instance):
     return None, buf
 
 
-def GenerateSelfSignedCertificate(cert, key):
-    # construct command to generate a self-signed certificate and private key
-    command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert, "-days", "365", "-nodes", "-subj", "/CN=localhost"]
+def _utc_now():
+    return datetime.now(timezone.utc)
 
+
+def GenerateSelfSignedCertificate(cert, key, *, reuse_key=False):
+    require_certificate_dependency()
+    from ipaddress import ip_address
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    private = (serialization.load_pem_private_key(Path(key).read_bytes(), password=None) if reuse_key
+               else rsa.generate_private_key(public_exponent=65537, key_size=2048))
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = _utc_now()
+    leaf = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(private.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=365))
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
+                                         key_encipherment=True, data_encipherment=False, key_agreement=False,
+                                         key_cert_sign=False, crl_sign=False, encipher_only=False,
+                                         decipher_only=False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(private, hashes.SHA256()))
+    if not reuse_key:
+        Path(key).write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                    serialization.NoEncryption()))
+    Path(cert).write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+
+
+def _register_generated_certificate(cert):
+    """Trust only the freshly generated server leaf, never a supplied certificate."""
+    if sys.platform in ("win32", "darwin"):
+        try:
+            if sys.platform == "win32":
+                # Chrome does not consult CurrentUser\TrustedPeople for TLS server trust.
+                tool = Path(os.environ["SystemRoot"]) / "System32" / "certutil.exe"
+                cmd = [tool, "-user", "-addstore", "Root", cert]
+                store = r"CurrentUser\Root"
+            else:
+                tool = "/usr/bin/security"
+                store = subprocess.check_output([tool, "login-keychain", "-d", "user"], text=True).strip().strip('"')
+                if not store:
+                    raise OSError("No login keychain configured")
+                cmd = [tool, "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-s", "localhost",
+                       "-k", store, cert]
+            print(f"Registering the public localhost certificate in {store}; your OS may ask for approval.",
+                  file=sys.stderr, flush=True)
+            subprocess.run(cmd, check=True)
+        except (OSError, KeyError, subprocess.CalledProcessError) as error:
+            print(f"Certificate registration failed: {error}.", file=sys.stderr)
+            return False
+        return True
+    if not sys.platform.startswith("linux"):
+        print(f"To avoid browser warnings, trust the public certificate {cert}.", file=sys.stderr)
+        return False
+    tool = shutil.which("certutil")
+    from vtune_lite_tools.browser_trust import chromium_db, native_chromium_trust, nss_install_hint, print_trust_warning
+    home = Path.home()
+    database = chromium_db()
+    der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
+    nickname = "VTune Lite localhost " + hashlib.sha256(der).hexdigest()[:12]
     try:
-        subprocess.run(command, check = True)
-        print(f"Self-signed certificate and private key have been generated.")
-    except subprocess.CalledProcessError as e:
-        print(f"Error occurred while generating self-signed certificate: {e}", file = sys.stderr)
+        from vtune_lite_tools.metrics_access import _check_posix_parent
+        if database.resolve() != home.resolve() / database.relative_to(home):
+            raise PermissionError("NSS database path contains a symbolic link")
+        directory = home.resolve()
+        _check_posix_parent(directory)
+        for part in database.relative_to(home).parts:
+            directory = directory / part
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _check_posix_parent(directory)
+        if database.stat().st_uid != os.geteuid() or any(p.is_symlink() for p in database.iterdir()):
+            raise PermissionError("Expected an NSS database belonging to the current user without symbolic links")
+        db = ["-d", f"sql:{database}"]
+        if tool:
+            if not (database / "cert9.db").exists():
+                subprocess.run([tool, "-N", *db, "--empty-password"], check=True, stdin=subprocess.DEVNULL)
+            subprocess.run([tool, "-A", *db, "-n", nickname, "-t", "P,,", "-i", cert],
+                           check=True, stdin=subprocess.DEVNULL)
+        else:
+            native_chromium_trust(database, der, nickname)
+    except (OSError, subprocess.SubprocessError) as error:
+        hint = f"\nTo install NSS certutil:\n{nss_install_hint()}" if not tool else ""
+        print_trust_warning(f"Could not register the certificate in {database}: {error}.{hint}")
+        return False
+    else:
+        print(f"Trusted {nickname} in your NSS database ({database}).", file=sys.stderr)
+        return True
+
+
+def _certificate_marker(parent, pem, kind):
+    return parent / (kind + "-" + hashlib.sha256(pem).hexdigest())
+
+
+def _try_pending_registration(cert, pending):
+    # Consume authorization before touching the store. A crash after a successful
+    # import must not cause a later launch to undo a user's revocation.
+    pending.unlink()
+    if not _register_generated_certificate(cert):
+        pending.touch(mode=0o600)
+        print(f"Trust registration for {cert} is pending; will retry at next HTTPS startup.", file=sys.stderr)
+
+
+def _manage_localhost_certificate(cert, key, enroll):
+    require_certificate_dependency()
+    from cryptography import x509
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    from vtune_lite_tools.browser_trust import certificate_validity
+    from vtune_lite_tools.metrics_access import private_directory
+
+    pem = cert.read_bytes()
+    marker = _certificate_marker(cert.parent, pem, "renew")
+    pending = _certificate_marker(cert.parent, pem, "pending-trust")
+    if not enroll and not marker.is_file():
+        return
+    leaf = x509.load_pem_x509_certificate(pem)
+    if enroll:
+        from ipaddress import ip_address
+        try:
+            san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            if (leaf.subject != leaf.issuer or leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                    or set(san) != {x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))}
+                    or list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) !=
+                    [ExtendedKeyUsageOID.SERVER_AUTH]):
+                raise ValueError("Unexpected certificate subject, names, or usage")
+            leaf.verify_directly_issued_by(leaf)
+        except (x509.ExtensionNotFound, x509.DuplicateExtension, x509.UnsupportedGeneralNameType,
+                InvalidSignature, UnsupportedAlgorithm, TypeError, ValueError) as error:
+            raise ValueError(f"Only a self-signed localhost server certificate can be enrolled: {error}") from error
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+        marker.touch(mode=0o600, exist_ok=True)
+    now = _utc_now()
+    validity = certificate_validity(leaf)
+    if validity is None:
+        print(f"Not checking the expiry of {cert}: renewal needs cryptography >= 41.", file=sys.stderr)
+    if validity is None or validity[1] > now + timedelta(days=30):
+        if pending.is_file():
+            _try_pending_registration(cert, pending)
+        return
+    with private_directory(for_tls=True) as directory:
+        replacement = directory / "localhost.crt"
+        GenerateSelfSignedCertificate(replacement, key, reuse_key=True)
+        if os.name == "posix":
+            replacement.chmod(0o600)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(replacement, key)
+        expired = validity[1] <= now
+        if not expired and not _register_generated_certificate(replacement):
+            print(f"Renewal deferred: keeping {cert}; will retry at next HTTPS startup.", file=sys.stderr)
+            return
+        if cert.read_bytes() != pem:
+            return  # Another launch already renewed this certificate.
+        new_pem = replacement.read_bytes()
+        _certificate_marker(cert.parent, new_pem, "renew").touch(mode=0o600)
+        new_pending = _certificate_marker(cert.parent, new_pem, "pending-trust")
+        if expired:
+            new_pending.touch(mode=0o600)
+        os.replace(replacement, cert)
+        marker.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
+        print(f"Renewed {cert}.", file=sys.stderr)
+        if expired:
+            _try_pending_registration(cert, new_pending)
+
+
+@contextmanager
+def _identity_lock(parent):
+    # Do not mistake a second launch partway through publication for a missing file.
+    # OS locks are released even if the viewer crashes.
+    path = parent / ".localhost.lock"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        created = False
+    else:
+        created = True
+    with os.fdopen(fd, "r+b") as lock:
+        if created and os.name == "posix":
+            os.fchmod(fd, 0o600)
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _move_tls_file_exclusive(source, destination):
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        raise
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        source.unlink()
+        return
+    # Without hard links, reserve the name under the identity lock before
+    # moving the complete file into place on the same filesystem.
+    fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    try:
+        os.replace(source, destination)
+    except OSError:
+        destination.unlink()
+        raise
+
+
+def _prepare_default_pair(parent, cert, key, enroll):
+    from vtune_lite_tools.metrics_access import private_directory
+    existing = [path for path in (cert, key) if os.path.lexists(path)]
+    for path in existing:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Expected a regular file for HTTPS metrics: {path}")
+        if path == key and os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise PermissionError(f"HTTPS metrics key {key} must belong to you and be owner-only (chmod 600).")
+    if len(existing) == 2:
+        _manage_localhost_certificate(cert, key, enroll)
+        return
+    with private_directory(for_tls=True) as directory:
+        new_cert, new_key = directory / cert.name, directory / key.name
+        with os.fdopen(os.open(new_key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            if os.name == "posix":
+                os.fchmod(stream.fileno(), 0o600)
+        GenerateSelfSignedCertificate(new_cert, new_key)
+        if os.name == "posix":
+            new_cert.chmod(0o600)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(new_cert, new_key)
+        if existing:
+            survivor, = existing
+            backup = parent / f"{survivor.name}.{directory.name}.bak"
+            _move_tls_file_exclusive(survivor, backup)
+            print(f"Saved incomplete TLS identity file as {backup}.", file=sys.stderr)
+        pem = new_cert.read_bytes()
+        pending = _certificate_marker(parent, pem, "pending-trust")
+        _certificate_marker(parent, pem, "renew").touch(mode=0o600)
+        pending.touch(mode=0o600)
+        _move_tls_file_exclusive(new_key, key)
+        try:
+            _move_tls_file_exclusive(new_cert, cert)
+        except OSError:
+            key.unlink()
+            raise
+        print(f"Created {cert}.", file=sys.stderr)
+        _try_pending_registration(cert, pending)
+
+
+@contextmanager
+def metrics_certificate(cert=None, key=None, *, enroll=False):
+    if cert is None and key is None:
+        from vtune_lite_tools.metrics_access import tls_directory
+        parent = tls_directory()
+        configured_cert, configured_key = parent / "localhost.crt", parent / "localhost.key"
+        with _identity_lock(parent):
+            _prepare_default_pair(parent, configured_cert, configured_key, enroll)
+        yield str(configured_cert), str(configured_key)
+    elif cert and key:
+        yield cert, key
+    else:
+        raise ValueError("HTTPS requires both a certificate and a private key")
+
 
 def IsId(text):
     """Tell whether text is an id of a metrics link: a non-empty run of ASCII digits that int() converts.
@@ -1450,9 +1723,34 @@ def ParseMetricsRequest(path):
 
     return "invalid", None
 
+def metrics_server_tls_context(cert, key):
+    if not ssl.HAS_TLSv1_3:
+        raise OSError("HTTPS metrics require a Python SSL runtime with TLS 1.3 support")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(cert, key)
+    if sys.platform.startswith("linux"):
+        from vtune_lite_tools.browser_trust import report_browser_trust
+        report_browser_trust(cert)
+    return context
+
+
+class _MetricsPDFServer(HTTPServer):
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            # accept() must return before TLS negotiation so a silent peer cannot
+            # hold the single-threaded matplotlib server indefinitely.
+            connection.settimeout(5)
+            return self.tls_context.wrap_socket(connection, server_side=True), address
+        except BaseException:
+            connection.close()
+            raise
+
+
 def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
-    from vtune_lite_tools import metrics_access
-    grant = metrics_access.new_key()
+    from vtune_lite_tools import metrics_session
+    session = metrics_session.Session(8000)
     try:
         class PerfMetricsRequestHandler(BaseHTTPRequestHandler):
             # A browser can preconnect without sending headers. Do not let an
@@ -1460,7 +1758,7 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
             timeout = 5
 
             def log_request(self, code="-", size="-"):
-                # The private route is a bearer credential.
+                # Do not log request paths containing profiling metadata.
                 pass
 
             def end_headers(self):
@@ -1468,33 +1766,33 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
                 self.send_header("Referrer-Policy", "no-referrer")
                 super().end_headers()
 
-            def do_POST(self):
-                candidate = self.headers.get("X-VTune-Grant", "").encode()
-                valid = self.path == "/_unlock" and secrets.compare_digest(candidate, grant.encode())
-                self.send_response(204 if valid else 403)
-                self.end_headers()
-
             def _send_invalid(self):
                 self.send_header('Content-type', 'text/plain')
                 self.end_headers()
                 self.wfile.write(b'Invalid')
 
+            def do_POST(self):
+                cookie = session.redeem(self.headers.get("X-VTune-Start", ""), self.headers.get("Origin")) \
+                    if self.path == "/_session" else None
+                self.send_response(200 if cookie else 403)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                if cookie:
+                    self.wfile.write(session.prefix.encode())
+
             def do_GET(self):
                 if (self.client_address[0] != "127.0.0.1"):
                     return
-                parts = self.path.split("/", 3)
-                if not (len(parts) == 4 and parts[1] == "_vtl"
-                        and secrets.compare_digest(parts[2].encode(), grant.encode())):
-                    if self.path.startswith("/_vtl/"):
-                        self.send_error(403)
-                        return
-                    body = metrics_access.BRIDGE.encode("utf-8")
-                    self.send_response(200 if self.path == "/_unlock" else 403)
+                path = self.path
+                if not session.allowed(path, self.headers.get("Cookie", "")):
+                    self.send_response(200 if path == "/_session" else 403)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.end_headers()
-                    self.wfile.write(body)
+                    self.wfile.write(metrics_session.PAGE.encode())
                     return
-                status, request = ParseMetricsRequest("/" + parts[3])
+                path = path[len(session.prefix):]
+                status, request = ParseMetricsRequest(path)
                 if (status == "ignore"):
                     self.send_response(204)
                     self.end_headers()
@@ -1557,24 +1855,14 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
                     self.wfile.write(b'No metric data collected or no metrics specified')
 
         # matplotlib does not like ThreadingHTTPServer
-        with HTTPServer(('localhost', 8000), PerfMetricsRequestHandler) as httpd:
-            if args.https:
-                cert, tls_key = args.certificate, args.key
-                with ExitStack() as files:
-                    if cert is None and tls_key is None:
-                        print("Generating a self-signed certificate...")
-                        directory = files.enter_context(tempfile.TemporaryDirectory())
-                        cert = os.path.join(directory, "selfsigned.crt")
-                        tls_key = os.path.join(directory, "private.key")
-                        GenerateSelfSignedCertificate(cert, tls_key)
-                    elif not cert or not tls_key:
-                        print("HTTPS requires both a certificate and a private key", file=sys.stderr)
-                        return 1
-                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                    context.load_cert_chain(cert, tls_key)
-                    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
-            with metrics_access.unlock_link(grant, 8000, https=args.https, trace_path=trace_route):
-                httpd.serve_forever()
+        redirect = args.http
+        with _MetricsPDFServer(('127.0.0.1', 0 if redirect else 8000), PerfMetricsRequestHandler) as httpd:
+            with metrics_certificate(args.certificate, args.key) as (cert, tls_key):
+                httpd.tls_context = metrics_server_tls_context(cert, tls_key)
+            from vtune_lite_tools.metrics_redirect import metrics_redirect
+            with metrics_redirect(httpd.server_port, 8000) if redirect else nullcontext():
+                with session.launch(trace_route):
+                    httpd.serve_forever()
 
     except KeyboardInterrupt:
         print("Goodbye!")
@@ -1645,10 +1933,14 @@ def run(argv=None):
     """Command-line entry point (vtune-lite-perfmetrics)."""
     args = ParseArguments(sys.argv[1:] if argv is None else argv)
     try:
+        if (args.http or args.https) and bool(args.certificate) != bool(args.key):
+            raise ValueError("Supply both --certificate and --key for HTTPS metrics")
         require_dependencies()
-    except ModuleNotFoundError as error:
+        if (args.http or args.https) and not args.certificate:
+            require_certificate_dependency()
+        return main(args)
+    except (OSError, ValueError, ImportError) as error:
         raise SystemExit(f"vtune-lite-perfmetrics: {error}") from error
-    return main(args)
 
 
 if __name__ == "__main__":

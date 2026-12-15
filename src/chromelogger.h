@@ -99,9 +99,9 @@ static std::string pmi_hostname = GetHostName();
 
 // A kernel instance's metrics link, read by vtune-lite-perfmetrics (scripts/vtune_lite_tools). Ids only, no kernel name:
 // a name is long and several kernels can share one (Triton autotune), while
-// pid + kernel id is unique. Same local host, so plain http.
+// pid + kernel id is unique. The viewer serves these links over loopback HTTPS.
 static std::string MetricsLink(uint32_t device_id, uint32_t pid, uint64_t kernel_id, uint64_t instance_id) {
-  static const std::string prefix = "http://localhost:8000/" + EncodeURI(pmi_hostname) + "/";
+  static const std::string prefix = "https://localhost:8000/" + EncodeURI(pmi_hostname) + "/";
   return prefix + std::to_string(device_id) + "/" + std::to_string(pid) + "/" + std::to_string(kernel_id) + "/" +
          std::to_string(instance_id);
 }

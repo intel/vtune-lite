@@ -144,19 +144,28 @@ as a result directory recorded with
 and process the metrics files in it.
 .TP
 .BR \-q ", " \-\-http
-Start the HTTP server on localhost:8000 that answers the per-kernel metrics
-links of a trace opened in the Perfetto UI.
-For HTTP or HTTPS, open the private
-.I unlock.html
-file printed at startup and click the unlock link in your metrics browser.
-Do this once per launch; writing a PDF directly does not require it.
+Serve per-kernel metrics over HTTPS on localhost:8000. For compatibility,
+HTTP GET and HEAD requests receive a temporary redirect to the same path and
+query on https://localhost:8000. No metrics are sent in the HTTP response.
+Both server modes authorize the browser through a private, one-use startup page.
+Open trace links in that same browser profile; an unauthenticated client receives no report.
 .TP
 .BR \-p ", " \-\-https
-Start the same server over HTTPS (for links recorded by older versions);
-needs
+Start the same server over HTTPS for per-kernel links in new recordings.
+Supply
 .B \-c
 and
-.BR \-e .
+.BR \-e
+to override the default pair ~/.vtune_lite/localhost.crt and ~/.vtune_lite/localhost.key.
+If either file is missing, the remaining regular file (if any) is backed up
+in the same private directory and a new self-signed pair is generated there for reuse.
+On Linux, NSS (certutil or libnss3) registers only the newly generated server certificate in
+the current user's Chrome/Chromium trust database. Windows uses the current user's Root
+store; macOS uses the login Keychain for localhost SSL. If registration fails, trust it manually.
+Managed certificates renew on HTTPS startup when 30 days or less remain; the
+private key is retained. Failed trust registration is retried on subsequent starts.
+A still-valid certificate is retained on renewal failure; an expired managed
+certificate is replaced even if trust registration is unavailable.
 .TP
 .BI \-c " file" ", " \-\-certificate " file"
 The certificate of the HTTPS server.
@@ -172,6 +181,8 @@ Needs the Python packages
 and
 .BR matplotlib ;
 without them the tool reports which one is missing.
+Managed localhost HTTPS certificates require Python cryptography 41 or later.
+This dependency is not needed for file-only reports or an explicit certificate/key pair.
 .SH EXIT STATUS
 0 on success; 1 when the input is missing, a kernel or metric is not found,
 or a required Python package is absent.

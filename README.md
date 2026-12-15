@@ -47,10 +47,11 @@ The command-line options are unchanged. The earlier history of the tool, under t
 - CMake 3.22 or above (CMake versions prior to 3.22 are not fully tested or validated)
 - C++ compiler with C++17 support
 - Intel® oneAPI Base Toolkits
-- Python 3.10 or later
+- Python 3.11 or later for running the tools (CMake accepts Python 3.10 or later for building)
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
+- [cryptography](https://cryptography.io/) 41 or later for generating and renewing localhost HTTPS certificates; not required for trace-only viewing
 - Intel® MPI (optional)
 
 ## Build and Install
@@ -86,7 +87,7 @@ or
 make install
 ```
 
-Without `-DCMAKE_INSTALL_PREFIX`, `make install` installs under CMake's default, `/usr/local` (`bin/`, `lib/`, `share/`, `etc/` below it). The installed `vtune-lite-*` commands run with `/usr/bin/python3` (their `#!` line); a distribution whose `python3` is older than the 3.10 they need builds with `-DVTUNE_LITE_PYTHON=/usr/bin/python3.11` (or whichever newer interpreter it ships) and makes the package depend on it. Installing runs that interpreter (when present and new enough, else the one found at configure time) to byte-compile the tools' modules; `-DVTUNE_LITE_BYTE_COMPILE=OFF` skips that.
+Without `-DCMAKE_INSTALL_PREFIX`, `make install` installs under CMake's default, `/usr/local` (`bin/`, `lib/`, `share/`, `etc/` below it). The installed `vtune-lite-*` commands run with `/usr/bin/python3` (their `#!` line); a distribution whose `python3` is older than the 3.11 they need builds with `-DVTUNE_LITE_PYTHON=/usr/bin/python3.11` (or whichever newer interpreter it ships) and makes the package depend on it. Installing runs that interpreter (when present and new enough, else the one found at configure time) to byte-compile the tools' modules; `-DVTUNE_LITE_BYTE_COMPILE=OFF` skips that.
 
 Packaged builds add **-DVTUNE_LITE_INSTALL_MAN_PAGE=ON** to install the manual pages `vtune-lite(1)`, `vtune-lite-view(1)`, `vtune-lite-mergetrace(1)` and `vtune-lite-perfmetrics(1)` (`doc/*.1.in`) under `<installpath>/share/man/man1`; read them with `man -M <installpath>/share/man vtune-lite`. To build a distribution package, configure for the system prefix and stage the install tree with `DESTDIR`:
 
@@ -377,11 +378,13 @@ If metric query (**--metric-query [-q]**) or metric sampling (**--metric-samplin
     
 ![Performance Metrics Through Event Trace!](/doc/images/perfmetricstrace.png)
     
-**No separate sign-in is needed in the default browser.** `vtune-lite-view` authorizes that browser for the current run and opens Perfetto. Select a kernel and follow **Arguments → metrics** to open its PDF report or interactive dashboard (`--dashboard`).
+`vtune-lite-view` authorizes the browser profile it opens, then loads Perfetto. Select a kernel and follow **Arguments → metrics** in that same profile to open its PDF report or interactive dashboard (`--dashboard`). No login or environment variable is needed. A copied metrics link, a private window, or another local account without the launch session cannot read the report.
 
-If the browser does not open automatically, open the private `start.html` link printed in the terminal. To unlock another browser profile or a standalone metrics server, open the printed `unlock.html` link there and click **Unlock VTune Lite metrics for this browser**. Keep the files and unlocked URLs private; they grant access only for that run.
+New kernel metrics links use HTTPS on `localhost:8000`. When viewing an older recording, an `http://localhost:8000/` metrics link redirects to the same path and query on `https://localhost:8000/`; the recording is not rewritten. On first HTTPS use, if neither file exists, the viewer generates `~/.vtune_lite/localhost.crt` and `~/.vtune_lite/localhost.key`. It registers **only the public localhost server certificate** for the current user: Windows uses `CurrentUser\Root`, macOS uses the login Keychain with an SSL policy for `localhost`, and Linux Chrome/Chromium uses NSS `certutil` or the system `libnss3` library. Your OS may ask for approval. The certificate is not a CA and no machine-wide store is changed. If registration is unavailable or your browser uses another trust store, trust the public certificate manually. You can instead supply a trusted pair with `--certificate FILE --key FILE`. Never share the private key.
 
-Viewing a trace without metrics (`vtune-lite-view -t …`) and generating a PDF directly with `vtune-lite-perfmetrics -o …` do not require this step.
+If just one default file is missing, the viewer backs up the remaining regular file in `~/.vtune_lite/` and generates a fresh key and certificate. On HTTPS startup, both viewers renew managed certificates with 30 days or less remaining, retaining the private key. If trust registration fails during renewal, the viewer keeps the old certificate while it is still valid. Once expired, it switches to a new certificate and retries any pending registration on subsequent launches. Failed first-run registration is also retried; a successfully registered certificate is not silently re-imported. New viewer-generated certificates are managed automatically. To enroll an older self-signed localhost test pair, run `vtune-lite-view --enable-cert-renewal` once. Explicitly supplied certificates are never renewed.
+
+If the browser does not open automatically, open the private `start.html` link printed in the terminal. Keep this file private: it contains the one-use URL for the selected trace.
 
 ![Performance Metrics Browser Window!](/doc/images/perfmetricsbrowser.png)
 
@@ -1159,9 +1162,9 @@ Run **vtune-lite-perfmetrics** in a shell window with **-q** option, for example
      XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Stall and Utilizations" -t "Stall and Utilizations" ./perf.metrics.1092768.csv
     ```
 
-The **-q** option starts a http server.
+The **-q** (`--http`) option keeps old HTTP links working by redirecting them to HTTPS on the same `localhost:8000` port. Only the redirect is sent over HTTP; the report is served over TLS.
 
-If you have a .json file that contains https links generated using earlier versions of the tool, please use **-p** instead of **-q**. In this case, if no certificate and private key are provided, a self-signed certificate and private key will be generated and used.
+Use **-p** (`--https`) for HTTPS only. Both modes use the same [localhost certificate](#view), and neither is needed for file-only reports.
     
 Now load the event trace .pftrace file into https://ui.perfetto.dev:
 

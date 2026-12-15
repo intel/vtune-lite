@@ -53,13 +53,10 @@ it analyzes it with
 stall sampling data gets a stall report; query and time-based data a metric
 chart according to a view configuration
 .RB ( \-f ).
-The viewer authorizes the default browser and opens Perfetto automatically;
+The viewer opens Perfetto automatically;
 follow the per-kernel metrics links as usual. If the browser does not open,
-use the private start.html link printed in the terminal. To authorize another
-browser profile, open the printed
-.I unlock.html
-file and click its unlock link in that profile. Viewing a trace
-without metrics does not require unlocking.
+use the private start.html link printed in the terminal. Open metrics links
+in the authorized browser profile. A new launch needs a new session.
 .SH OPTIONS
 .TP
 .BI \-t " trace" ", " \-\-trace " trace"
@@ -115,6 +112,28 @@ Open the interactive Bokeh dashboard for the metrics instead of the static
 PDF chart (needs the Python package
 .BR bokeh ).
 .TP
+.BI \-\-certificate " file" ", " \-\-key " file"
+Use this certificate and its private key for HTTPS kernel links in PDF or
+dashboard mode. Use a certificate trusted by the browser for localhost to
+avoid warnings. Without these flags the viewer uses ~/.vtune_lite/localhost.crt
+and ~/.vtune_lite/localhost.key. If either is missing, it backs up any remaining
+regular file in the same private directory and generates a new self-signed
+pair there for reuse. On Linux, NSS (certutil or libnss3) registers only the newly generated
+server certificate in the current user's Chrome/Chromium trust database.
+Windows uses the current user's Root store; macOS uses the login Keychain for localhost SSL.
+If registration is unavailable, trust the public certificate manually.
+Older HTTP metrics links redirect to HTTPS on the same localhost port (8000),
+without modifying the recording.
+.TP
+.B \-\-enable\-cert\-renewal
+Enable renewal for the default self-signed localhost certificate before opening
+the capture. Used alone, this option enrolls and exits. If no pair exists,
+the viewer creates one. New viewer-generated
+certificates are enrolled automatically. On HTTPS startup, the viewer renews a managed certificate
+when 30 days or less remain. If registration fails it keeps a still-valid certificate,
+but replaces an expired one and retries pending registration on subsequent starts.
+It never renews explicitly supplied certificates.
+.TP
 .BR \-h ", " \-\-help
 Print the options and exit.
 .SH ENVIRONMENT
@@ -123,6 +142,8 @@ The metric analysis needs the Python packages
 and
 .BR matplotlib ;
 viewing a trace does not.
+Managed localhost HTTPS certificates require Python cryptography 41 or later.
+An explicit certificate and key bypass managed certificate generation.
 .SH EXIT STATUS
 0 on success; 1 when a file is missing, a trace cannot be merged or the
 metric analysis fails.

@@ -37,7 +37,7 @@ import re
 if __package__ in (None, ""):
     sys.path.insert(0, osp.dirname(osp.dirname(osp.abspath(__file__))))
 from vtune_lite_tools import perfmetrics as apm
-from vtune_lite_tools import metrics_access
+from vtune_lite_tools import metrics_session
 
 
 # ── Startup arguments (bokeh serve --args --csv PATH) ─────────────────────────
@@ -1202,7 +1202,8 @@ import logging
 import os
 import socket
 import subprocess
-import secrets
+from contextlib import nullcontext
+import ssl
 import time
 import warnings
 from urllib.parse import urlencode
@@ -1215,7 +1216,7 @@ from bokeh.server.server import Server
 from bokeh.server.auth_provider import AuthProvider
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
-from tornado.web import HTTPError, RequestHandler
+from tornado.web import HTTPError, OutputTransform, RequestHandler
 
 
 APP = "perfdashboard"           # name of the dashboard application
@@ -1256,6 +1257,7 @@ class KernelLinkHandler(MetricsHandler):
     # (MetricsLink in src/chromelogger.h), to the dashboard. Host and device are not
     # forwarded: the dashboard serves one process's metrics file.
     def get(self, host, device, pid, kernel_id, instance):
+        require_metrics_session(self)
         for value in (device, pid, kernel_id, instance):
             if not value.isascii() or not value.isdigit():
                 self.set_status(400)
@@ -1269,6 +1271,7 @@ class LegacyKernelLinkHandler(MetricsHandler):
     # A link written before the ids (UNITRACEI-203), /<kernel name>/<instance>[/<device>]:
     # the dashboard then finds the kernel by name, as it did.
     def get(self, kernel_name, instance, device=None):
+        require_metrics_session(self)
         if not instance.isascii() or not instance.isdigit():
             self.set_status(400)
             self.finish("Missing or invalid kernel instance id")
@@ -1277,37 +1280,47 @@ class LegacyKernelLinkHandler(MetricsHandler):
         self.redirect(self.settings["metrics_route"] + "?" + query)
 
 
-class MetricsUnlockHandler(MetricsHandler):
-    def get(self):
-        if self.request.path != "/_unlock":
-            self.set_status(403)
-        self.write(metrics_access.BRIDGE)
-
-    def post(self):
-        supplied = self.request.headers.get("X-VTune-Grant", "").encode()
-        if self.request.path != "/_unlock" or not secrets.compare_digest(supplied, self.settings["metrics_grant"]):
-            raise HTTPError(403)
-        self.set_status(204)
+def require_metrics_session(handler):
+    session = handler.settings["metrics_session"]
+    if not session.allowed(handler.request.path, handler.request.headers.get("Cookie", "")):
+        raise HTTPError(403)
 
 
-class DashboardAuth(AuthProvider):
-    login_url = "/_unlock"
+class MetricsAuth(AuthProvider):
+    login_url = "/_session"
 
     @property
     def get_user_async(self):
         return self.authorize
 
     async def authorize(self, handler):
-        handler.set_header("Referrer-Policy", "no-referrer")
-        handler.set_header("Cache-Control", "no-store")
-        parts = handler.request.path.split("/", 3)
-        if not (len(parts) == 4 and parts[1] == "_vtl"
-                and secrets.compare_digest(parts[2].encode(), handler.settings["metrics_grant"])):
-            raise HTTPError(403)
+        require_metrics_session(handler)
         return "viewer"
 
 
-def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key):
+class SessionPage(MetricsHandler):
+    def get(self):
+        self.set_status(200 if self.request.path == "/_session" else 403)
+        self.write(metrics_session.PAGE)
+
+    def post(self):
+        session = self.settings["metrics_session"]
+        cookie = session.redeem(self.request.headers.get("X-VTune-Start", ""), self.request.headers.get("Origin")) \
+            if self.request.path == "/_session" else None
+        if not cookie:
+            raise HTTPError(403)
+        self.set_header("Set-Cookie", cookie)
+        self.write(session.prefix)
+
+
+class MetricsResponseHeaders(OutputTransform):
+    def transform_first_chunk(self, status_code, headers, chunk, finishing):
+        headers["Cache-Control"] = "no-store"
+        headers["Referrer-Policy"] = "no-referrer"
+        return status_code, headers, chunk
+
+
+def create_server(args, io_loop=None, port=DEFAULT_PORT, *, session, certfile=None, keyfile=None, public_port=None):
     warnings.filterwarnings(
         "ignore", message=r"^reference already known '[^']+'$", category=BokehUserWarning,
     )
@@ -1321,44 +1334,53 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, key):
     if args.eustall or apm.ScanFirstHeader(args.input)[1] == "stall":
         arguments.append("--eustall")
     handler = ScriptHandler(filename=script, argv=arguments)
-    prefix = metrics_access.private_route(key)
+    prefix = session.prefix
+    patterns = [
+        (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
+        (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
+        (r"/(?!static/).*", SessionPage),
+    ]
     return Server(
         {prefix + ROUTE: Application(handler)},
-        metrics_route=prefix + ROUTE,
-        metrics_grant=key.encode(),
-        auth_provider=DashboardAuth(),
-        # Access logs must not include the per-launch capability in the URL.
+        metrics_route=prefix + ROUTE, metrics_session=session,
+        auth_provider=MetricsAuth(), exclude_cookies=["vtl_session"], exclude_headers=["Cookie"],
+        transforms=[MetricsResponseHeaders],
         log_function=lambda h: logging.getLogger(__name__).debug(
             "%s %s", h.request.method, h.get_status()),
         use_index=False,
         io_loop=io_loop,
         address="localhost",
         port=port,
+        http_server_kwargs={"ssl_options": apm.metrics_server_tls_context(certfile, keyfile)} if certfile else None,
         session_token_expiration=3600,
-        allow_websocket_origin=[f"localhost:{port}", f"127.0.0.1:{port}"],
-        extra_patterns=[
-            (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
-            (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
-            (r"/(?!_vtl/|static/|favicon\.ico$).*", MetricsUnlockHandler),
-        ],
+        allow_websocket_origin=[f"localhost:{public_port or port}", f"127.0.0.1:{public_port or port}"],
+        extra_patterns=patterns,
     )
 
 
 def run_server(args, port=DEFAULT_PORT):
+    from vtune_lite_tools.metrics_redirect import metrics_redirect
     check_port_available(port)
     loop = IOLoop()
     server = None
     try:
-        key = metrics_access.new_key()
-        server = create_server(args, io_loop=loop, port=port, key=key)
+        redirect = not args.https
+        session = metrics_session.Session(port)
+        with apm.metrics_certificate(args.certificate, args.key) as (cert, tls_key):
+            server = create_server(args, io_loop=loop, port=0 if redirect else port,
+                                   certfile=cert, keyfile=tls_key, public_port=port, session=session)
+            client_tls = ssl.create_default_context()
+            client_tls.load_verify_locations(cafile=cert)
         server.start()
-        print(f"Server ready at {dashboard_url(port)}", flush=True)
         print("Press Ctrl+C to exit.", flush=True)
-        with metrics_access.unlock_link(key, port, trace_path=os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None),
-                                        directory=os.environ.pop("VTUNE_LITE_VIEW_PRIVATE_DIR", None)):
-            if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
-                loop.run_in_executor(None, lambda: prewarm_session(port, key=key))
-            loop.start()
+        route = os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None)
+        directory = os.environ.pop("VTUNE_LITE_VIEW_PRIVATE_DIR", None)
+        with metrics_redirect(server.port, port) if redirect else nullcontext():
+            print(f"Server ready at {dashboard_url(port, https=True)}", flush=True)
+            with session.launch(route, directory, dashboard=True):
+                if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
+                    loop.run_in_executor(None, lambda: prewarm_session(port, tls_context=client_tls, session=session))
+                loop.start()
     except KeyboardInterrupt:
         pass
     finally:
@@ -1374,13 +1396,14 @@ def run_server(args, port=DEFAULT_PORT):
 # dashboard as a child process of its own, started and awaited below, instead of
 # calling run_server() and giving up its own control flow.
 
-def dashboard_url(port=DEFAULT_PORT):
+def dashboard_url(port=DEFAULT_PORT, *, https=False):
     """Return the URL a kernel link of an event trace redirects to."""
-    return f"http://localhost:{port}{ROUTE}"
+    return f"{'https' if https else 'http'}://localhost:{port}{ROUTE}"
 
 
 def start_server_process(metrics, trace=None, eustall=False,
-                         port=DEFAULT_PORT, timeout=30, prewarm=True, trace_route=None, directory=None):
+                         port=DEFAULT_PORT, timeout=60, prewarm=True, trace_route=None, directory=None,
+                         https=False, certificate=None, tls_key=None):
     """Serve metrics in a child process and return its handle, None if it fails.
 
     The child is this file, run as the program of the command line parse_arguments()
@@ -1392,6 +1415,11 @@ def start_server_process(metrics, trace=None, eustall=False,
         command.extend(["--trace", os.path.abspath(trace)])
     if eustall:
         command.append("--eustall")
+    if https:
+        command.append("--https")
+    # OS approval dialogs are user-paced and must not consume the readiness deadline.
+    with apm.metrics_certificate(certificate, tls_key) as (cert, key):
+        command.extend(["--certificate", os.fspath(cert), "--key", os.fspath(key)])
 
     env = {**os.environ, "VTUNE_LITE_DASHBOARD_PREWARM": str(int(prewarm))}
     if trace_route is not None:
@@ -1400,31 +1428,35 @@ def start_server_process(metrics, trace=None, eustall=False,
         env["VTUNE_LITE_VIEW_PRIVATE_DIR"] = os.fspath(directory)
     proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, env=env)
 
-    for _ in range(2 * timeout):        # wait in steps of half a second
-        if proc.poll() is not None:
-            print(f"[ERROR] Server exited with code {proc.returncode}")
-            return None
-        time.sleep(0.5)
-        try:
-            with socket.create_connection(("localhost", port), timeout=1):
-                print(f"Server ready at {dashboard_url(port)}")
-                return proc
-        except OSError:
-            pass
-
-    print(f"[WARNING] Server did not start within {timeout} seconds.")
+    deadline = time.monotonic() + timeout
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            if proc.poll() is not None:
+                print(f"[ERROR] Server exited with code {proc.returncode}")
+                return None
+            try:
+                with socket.create_connection(("localhost", port), timeout=min(1, remaining)):
+                    print(f"Server ready at {dashboard_url(port, https=True)}")
+                    return proc
+            except OSError:
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        print(f"[WARNING] Server did not start within {timeout} seconds.")
+    except BaseException:
+        stop_owned_process(proc)
+        raise
     stop_owned_process(proc)
     return None
 
 
-def prewarm_session(port=DEFAULT_PORT, timeout=60, *, key):
+def prewarm_session(port=DEFAULT_PORT, timeout=60, *, tls_context, session):
     """Best-effort background warm-up; opening the trace does not wait for it."""
     try:
-        # Connect directly: never forward the private route to a proxy or redirect.
-        from http.client import HTTPConnection
+        # Connect directly: never forward the local request to a proxy or redirect.
+        from http.client import HTTPSConnection
         from contextlib import closing
-        with closing(HTTPConnection("127.0.0.1", port, timeout=timeout)) as conn:
-            conn.request("GET", metrics_access.private_route(key) + ROUTE)
+        connection = HTTPSConnection("localhost", port, timeout=timeout, context=tls_context)
+        with closing(connection) as conn:
+            conn.request("GET", session.prefix + ROUTE, headers={"Cookie": "vtl_session=" + session.cookie})
             conn.getresponse().read()
     # best-effort cache pre-warm of our own server
     except Exception:  # nosec B110
@@ -1444,6 +1476,13 @@ def parse_arguments(argv=None):
                    help="event trace in JSON format, used to resolve EU stall kernel selections")
     p.add_argument("--eustall", action="store_true",
                    help="treat the input file as EU stall sampling data (detected from the file if not specified)")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--https", action="store_true", help="accept only HTTPS metrics links")
+    modes.add_argument("--http", action="store_false", dest="https",
+                       help="also redirect HTTP links to HTTPS on the same port (default)")
+    p.set_defaults(https=False)
+    p.add_argument("--certificate", help="localhost certificate for HTTPS metrics")
+    p.add_argument("--key", help="private key for the HTTPS metrics certificate")
     p.add_argument("input",
                    help="hardware performance metric data file in .csv format generated by vtune-lite -k/-q/--stall-sampling")
     return p.parse_args(argv)
@@ -1453,7 +1492,7 @@ def main(argv=None):
     """Serve the dashboard of a metric data file, see run_server()."""
     try:
         run_server(parse_arguments(argv))
-    except OSError as error:
+    except (OSError, ValueError, ImportError) as error:
         print(f"[ERROR] {error}", file=sys.stderr)
         return 1
     return 0

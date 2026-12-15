@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,6 +17,25 @@ from vtune_lite_tools import view as uniview
 
 
 class RoutingTest(unittest.TestCase):
+    def test_renewal_precedes_view_and_still_works_alone(self):
+        with tempfile.TemporaryDirectory() as capture:
+            for options in ([], ["--result-dir", capture, "--dashboard"]):
+                events = []
+                @contextlib.contextmanager
+                def enroll(*, enroll):
+                    self.assertTrue(enroll)
+                    events.append("enroll")
+                    yield "localhost.crt", "localhost.key"
+                def dashboard_import(name):
+                    events.append("dashboard")
+                    raise ImportError("test stop")
+                with patch.object(sys, "argv", ["vtune-lite-view", "--enable-cert-renewal", *options]), \
+                        patch.object(perfmetrics, "metrics_certificate", enroll), \
+                        patch.object(uniview, "import_module", dashboard_import), \
+                        contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(uniview.main(), 1 if options else 0)
+                    self.assertEqual(events, ["enroll", "dashboard"] if options else ["enroll"])
+
     def test_trace_errors_log_only_status_even_during_request_parsing(self):
         route = "/private-test-route/trace.json"
         for line, code in [(f"GET {route}?v=1 HTTP/1.0", 404),
@@ -106,6 +126,25 @@ class RoutingTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 uniview.ParseArguments()
 
+    def test_dashboard_missing_bokeh_fails_before_reading_trace(self):
+        launcher = Path(__file__).resolve().parents[1] / "scripts" / "vtune-lite-tool"
+        result = subprocess.run([sys.executable, "-I", "-S", str(launcher), "view", "-t", "missing.pftrace", "--dashboard"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("bokeh", result.stderr)
+        self.assertIn(sys.executable, result.stderr)
+        self.assertIn(f'pip install -r "{launcher.parents[1] / "requirements.txt"}"', result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_installed_dashboard_hint_does_not_require_a_checkout(self):
+        manifest = Path(__file__).resolve().parents[1] / "requirements.txt"
+        with patch.object(uniview, "__file__", "/usr/share/vtune-lite/python/vtune_lite_tools/view.py"):
+            hint = uniview._dashboard_install_hint()
+        self.assertNotIn("requirements.txt", hint)
+        for line in manifest.read_text().splitlines():
+            if line.strip() and not line.startswith("#"):
+                self.assertIn(f'"{line.replace(" ", "")}"', hint)
+
     def test_dashboard_stops_before_removing_parent_owned_launch_directory(self):
         dashboard = Mock()
         proc = dashboard.start_server_process.return_value
@@ -122,11 +161,11 @@ class RoutingTest(unittest.TestCase):
         with patch.object(vtune_lite_tools, "perfdashboard", dashboard, create=True), \
                 patch.object(uniview.metrics_access, "private_directory", private_directory):
             with self.assertRaises(KeyboardInterrupt):
-                uniview._run_metrics(Mock(dashboard=True), Mock(), "metrics.csv",
+                uniview._run_metrics(Mock(dashboard=True, certificate=None, key=None), Mock(), "metrics.csv",
                                      "trace.json", "/test/trace.json", True)
         dashboard.start_server_process.assert_called_once_with(
             "metrics.csv", trace="trace.json", eustall=True, trace_route="/test/trace.json",
-            directory=directory)
+            directory=directory, certificate=None, tls_key=None)
 
     def run_pdf_mode(self, directory, metrics_header, link, options, *, result=None,
                      error=None, delivered=False, expected=None, fallback=False):
@@ -191,7 +230,7 @@ class RoutingTest(unittest.TestCase):
                 directory, "GlobalInstanceId,KernelInfoId,Active[%]",
                 "https://localhost:8000/host/0/7/3/9", ["-f", str(config)],
             )
-        self.assertEqual(forwarded, ["-f", str(config), "-p", metrics])
+        self.assertEqual(forwarded, ["-f", str(config), "-q", metrics])
 
 
 if __name__ == "__main__":

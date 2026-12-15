@@ -27,62 +27,14 @@ def new_key():
     return secrets.token_urlsafe(_KEY_BYTES)
 
 
-def private_route(key):
-    if not re.fullmatch(_KEY_PATTERN, key):
-        raise ValueError("Invalid metrics grant")
-    return "/_vtl/" + key
-
-
 def _validate_trace_route(route):
     if not re.fullmatch(_TRACE_PATTERN, route):
         raise ValueError("Invalid trace route for browser launch")
 
 
-# Keep the capability in origin-scoped storage, not a localhost cookie (cookies
-# would also be sent to unrelated services on other localhost ports).
-BRIDGE = """<!doctype html><meta charset=utf-8><meta name=referrer content=no-referrer>
-<title>VTune Lite metrics</title><p id=message>Open the private unlock link printed by VTune Lite.</p>
-<script>
-(async () => {
-    const slot = 'vtune-lite-metrics';
-    const keyPattern = /^@KEY@$/;
-    const tracePattern = /^@TRACE@$/;
-    const message = document.getElementById('message');
-    async function validGrant(key) {
-        if (!keyPattern.test(key)) return false;
-        const response = await fetch('/_unlock', {
-            method: 'POST', headers: {'X-VTune-Grant': key}, mode: 'same-origin',
-            redirect: 'error', credentials: 'omit', cache: 'no-store'
-        });
-        return response.status === 204;
-    }
-    if (location.pathname === '/_unlock') {
-        const [key, trace] = location.hash.slice(1).split(':');
-        history.replaceState(null, '', '/_unlock');
-        if (!await validGrant(key)) return;
-        localStorage.setItem(slot, key);
-        message.textContent =
-            'Unlocked. Open the dashboard or a metrics link from your trace in this browser.';
-        if (trace && tracePattern.test(trace)) location.replace('@PERFETTO@' + trace);
-    } else if (location.protocol === 'http:' && location.hostname === 'localhost') {
-        // Recorded links use localhost; credentials belong only to the bound IPv4 origin.
-        location.replace('http://127.0.0.1:' + location.port + location.pathname + location.search);
-    } else if (!location.pathname.startsWith('/_vtl/')) {
-        const key = localStorage.getItem(slot) || '';
-        if (await validGrant(key)) location.replace('/_vtl/' + key + location.pathname + location.search);
-    }
-})().catch(() => {
-    document.getElementById('message').textContent =
-        'Could not unlock metrics. Open the private unlock link for the current run.';
-});
-</script>""".replace("@KEY@", _KEY_PATTERN).replace(
-    "@TRACE@", _TRACE_PATTERN.replace("/", r"\/")
-).replace("@PERFETTO@", _PERFETTO)
-
-
 def _windows_private_mkdir(path):
-    # Older Python 3.10+ patch releases ignore mkdir's mode on Windows. Set
-    # the protected, inheritable DACL at creation, not after writing a grant.
+    # Older Python 3.11+ patch releases ignore mkdir's mode on Windows. Set
+    # Set the protected, inheritable DACL before writing private files.
     import ctypes
     from ctypes import wintypes as w
 
@@ -128,7 +80,7 @@ def _check_windows_directory(directory):
         raise ctypes.WinError(status)
     try:
         # TOKEN_USER starts with a SID pointer. The process token pseudo-handle
-        # is supported on all versions of Windows that support Python 3.10+.
+        # is supported on all versions of Windows that support Python 3.11+.
         token, size = w.HANDLE(-4), w.DWORD()
         advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
         data = ctypes.create_string_buffer(size.value)
@@ -171,19 +123,52 @@ def _posix_mkdir(parent, name):
     return directory
 
 
+def tls_directory():
+    home = Path.home()
+    try:
+        return _prepare_tls_directory(home.resolve(strict=True))
+    except OSError as error:
+        permissions = ("owned by you with mode 0700 (chmod 700)" if os.name == "posix" else
+                       "protected by a private user ACL on an ACL-capable volume")
+        raise type(error)(f"Cannot use HTTPS certificate directory {home / '.vtune_lite'}: {error}. "
+                          f"Check that the home is accessible and the directory is writable, not a link, "
+                          f"and {permissions}; or supply --certificate and --key.") from error
+
+
+def _prepare_tls_directory(home):
+    parent = home / ".vtune_lite"
+    if os.name == "posix":
+        _check_posix_parent(home)
+    try:
+        if os.name == "nt":
+            _windows_private_mkdir(parent)
+        else:
+            parent.mkdir(mode=0o700)
+    except FileExistsError:
+        pass  # Validate existing directories, never change their permissions.
+    else:
+        if os.name == "posix":
+            parent.chmod(0o700)
+    _check_private_directory(parent)
+    return parent
+
+
 @contextmanager
-def private_directory():
-    """Own a fresh browser-visible directory, optionally on behalf of a child."""
+def private_directory(*, for_tls=False):
+    """Keep transient TLS files under ~/.vtune_lite; browser pages remain visible."""
     # A non-hidden directory under home is also visible to typical snap
     # browser home interfaces (unlike /tmp or a hidden ~/.cache directory).
-    name = _DIR_PREFIX + secrets.token_hex(16)
+    name = ("tls-" if for_tls else _DIR_PREFIX) + secrets.token_hex(16)
+    parent = tls_directory() if for_tls else Path.home()
     if os.name == "nt":
-        directory = Path.home().resolve(strict=True) / name
+        directory = parent.resolve(strict=True) / name
         _windows_private_mkdir(directory)
     elif os.name == "posix":
         try:
-            directory = _posix_mkdir(Path.home(), name)
+            directory = _posix_mkdir(parent, name)
         except OSError as error:
+            if for_tls:
+                raise
             if not isinstance(error, PermissionError) and error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EROFS):
                 raise
             directory = _posix_mkdir(Path(tempfile.gettempdir()), name)
@@ -206,6 +191,11 @@ def _existing_directory(directory):
     if (not trusted_parent or not path.name.startswith(_DIR_PREFIX)
             or path.resolve(strict=True) != path):
         raise PermissionError("Expected a private browser directory created by the viewer")
+    _check_private_directory(path)
+    return path
+
+
+def _check_private_directory(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(path)
@@ -219,7 +209,6 @@ def _existing_directory(directory):
         _check_windows_directory(path)
     else:
         raise OSError("Private browser pages are unsupported on this platform")
-    return path
 
 
 def _write_page(page, html):
@@ -241,30 +230,10 @@ def _start_browser(directory, url):
 
 
 @contextmanager
-def open_trace_page(trace_route):
+def open_trace_page(trace_route, *, directory=None):
     """Automatically open Perfetto without passing the trace capability on argv."""
     _validate_trace_route(trace_route)
-    with private_directory() as directory:
-        _start_browser(directory, _PERFETTO + trace_route)
-        yield
-
-
-@contextmanager
-def unlock_link(key, port, https=False, trace_path=None, *, directory=None):
-    private_route(key)  # validate before interpolating into HTML
-    if not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("Invalid metrics port")
-    if trace_path is not None:
-        _validate_trace_route(trace_path)
-    scheme = "https" if https else "http"
-    host = "localhost" if https else "127.0.0.1"  # legacy TLS certificates name localhost
-    unlock = f"{scheme}://{host}:{port}/_unlock#{key}"
     pages = private_directory() if directory is None else nullcontext(_existing_directory(directory))
     with pages as directory:
-        page = directory / "unlock.html"
-        _write_page(page, f'<a href="{unlock}">Unlock VTune Lite metrics for this browser</a>')
-        prompt = "Manual unlock for another browser" if trace_path else "Open this private link once in your metrics browser"
-        print(f"{prompt}: {page.as_uri()}", file=sys.stderr, flush=True)
-        if trace_path is not None:
-            _start_browser(directory, f"{unlock}:{trace_path}")
+        _start_browser(directory, _PERFETTO + trace_route)
         yield

@@ -6,6 +6,7 @@
 
 import argparse
 import http.server
+from importlib import import_module
 import os
 import shutil
 import signal
@@ -24,6 +25,11 @@ from vtune_lite_tools.mergetrace import merge_trace_files, MergePerfettoTraces
 
 def parse_args(argparser):
     args = argparser.parse_args()
+    if args.enable_cert_renewal:
+        if args.certificate or args.key:
+            argparser.error("--enable-cert-renewal manages only the default localhost certificate, not --certificate/--key")
+        if len(sys.argv) == 2:
+            return args
     if args.result_dir:
         if not os.path.exists(args.result_dir):
             argparser.error(f"Result directory '{args.result_dir}' does not exist")
@@ -48,6 +54,10 @@ def ParseArguments():
     argparser.add_argument('-m', '--metrics', help = "hardware performance metrics file (stall sampling, or query/time-based with -f)")
     argparser.add_argument('-n', '--numtopstalls', type = int, default = 10, help = "number of top most expensive stalls of each type to report for stall analysis(10 default, -1 unlimited)")
     argparser.add_argument('--dashboard', action = 'store_true', help = "open the interactive Bokeh dashboard instead of the default static matplotlib PDF")
+    argparser.add_argument('--certificate', help="localhost certificate for HTTPS metrics (use with --key)")
+    argparser.add_argument('--key', help="private key for the HTTPS metrics certificate")
+    argparser.add_argument('--enable-cert-renewal', action='store_true',
+                           help="enable renewal for the default localhost certificate before viewing; use alone to enroll and exit")
     argparser.add_argument('--result-dir', help = "directory that holds metrics files and trace file")
     argparser.add_argument('--ranks', type=int, nargs='+', help='list of MPI ranks to include in merge (e.g., --ranks 0 1 2)')
     
@@ -259,33 +269,25 @@ def get_metrics_files_paths(args):
 
 def _run_metrics(args, apm, metrics_file, trace_file_path, trace_route, eustall):
     apm.require_dependencies()
+    if bool(args.certificate) != bool(args.key):
+        raise ValueError("Supply both --certificate and --key for HTTPS metrics")
     if args.dashboard:
         from vtune_lite_tools import perfdashboard
         with ExitStack() as servers:
             directory = servers.enter_context(metrics_access.private_directory())
             proc = perfdashboard.start_server_process(
                 metrics_file, trace=trace_file_path, eustall=eustall, trace_route=trace_route,
-                directory=directory)
+                directory=directory, certificate=args.certificate, tls_key=args.key)
             if proc is None:
                 return 1
             servers.callback(perfdashboard.stop_owned_process, proc)
             status = perfdashboard.wait_for_exit(proc)
             return 0 if status in (-signal.SIGINT, 128 + signal.SIGINT) else status
 
-    https = False
-    # Binary traces carry the metrics URL in an annotation and use the local
-    # (-q) path. In JSON, the embedded link determines the protocol.
-    if not trace_file_path.endswith(".pftrace"):
-        with open(trace_file_path, 'r') as fp:
-            for line in fp:
-                if "https://" in line:
-                    https = True
-                    break
-                if "http://" in line:
-                    break
-
     options = ['-n', str(args.numtopstalls)] if eustall else ['-f', str(args.config)]
-    options.append('-p' if https else '-q')
+    options.append('-q')  # HTTPS metrics, with same-port redirects for legacy HTTP links.
+    if args.certificate:
+        options.extend(['--certificate', args.certificate, '--key', args.key])
     if args.result_dir:
         options.extend(['--result-dir', str(args.result_dir)])
     else:
@@ -293,8 +295,43 @@ def _run_metrics(args, apm, metrics_file, trace_file_path, trace_route, eustall)
     return apm.main(apm.ParseArguments(options), trace_route=trace_route)
 
 
+def _dashboard_install_hint():
+    scripts = Path(__file__).resolve().parents[1]
+    manifest = scripts.parent / "requirements.txt"
+    if scripts.name == "scripts" and manifest.is_file():
+        return f'python -m pip install -r "{manifest}"'
+    return 'python -m pip install "pandas>=2.2.1" "matplotlib>=3.8.0" "bokeh>=3.9" "cryptography>=41"'
+
+
 def main():
     args = ParseArguments();
+    if args.enable_cert_renewal:
+        from vtune_lite_tools.perfmetrics import metrics_certificate
+        try:
+            with metrics_certificate(enroll=True) as (cert, _):
+                print(f"Automatic renewal enabled for {cert}", flush=True)
+        except (ValueError, OSError, ImportError) as error:
+            print(f"Cannot enable certificate renewal: {error}", file=sys.stderr)
+            return 1
+        if not (args.result_dir or args.trace):
+            return 0
+
+    if args.dashboard or (args.metrics and not args.certificate):
+        try:
+            from vtune_lite_tools import perfmetrics
+            if args.dashboard:
+                import_module("vtune_lite_tools.perfdashboard")
+                perfmetrics.require_dependencies()
+            if not args.certificate:
+                perfmetrics.require_certificate_dependency()
+        except ImportError as error:
+            mode = "--dashboard" if args.dashboard else "HTTPS metrics"
+            print(f"Cannot start {mode} with {sys.executable}: {error}.\n"
+                  "In a Python 3.11+ virtual environment, run:\n"
+                  f"  {_dashboard_install_hint()}\n"
+                  "Then run the viewer with that environment's Python.",
+                  file=sys.stderr)
+            return 1
 
     trace_file_path = get_trace_file_path(args)
     metrics_files_paths = get_metrics_files_paths(args)
@@ -313,6 +350,12 @@ def main():
         # reading, so ask it rather than keeping a second copy of the format here.
         first_metrics_file = metrics_files_paths[0]
         from vtune_lite_tools import perfmetrics as apm
+        if not (args.dashboard or args.metrics or args.certificate):
+            try:
+                apm.require_certificate_dependency()
+            except ImportError as error:
+                print(f"Cannot start HTTPS metrics with {sys.executable}: {error}", file=sys.stderr)
+                return 1
         kind = None
         with first_metrics_file.open('r') as fp:
             for line in fp:
