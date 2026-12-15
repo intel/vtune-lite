@@ -326,6 +326,24 @@ class BridgeTest(unittest.TestCase):
             client.request("GET", "/kernel/1")
             self.assertEqual(client.getresponse().getheader("Location"), f"https://localhost:{port}/kernel/1")
 
+    def test_redirect_stops_while_a_connection_is_open(self):
+        with socket.create_server(("127.0.0.1", 0)) as backend:
+            closed = threading.Event()
+
+            def leave():
+                with metrics_redirect(backend.getsockname()[1], 0) as port:
+                    client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    self.addCleanup(client.close)
+                    client.sendall(b"\x16")
+                    upstream, _ = backend.accept()
+                    self.addCleanup(upstream.close)
+                    self.assertEqual(upstream.recv(1), b"\x16")
+                closed.set()
+
+            thread = threading.Thread(target=leave, daemon=True)
+            thread.start()
+            self.assertTrue(closed.wait(10), "the redirect did not stop with a connection open")
+
     def setUp(self):
         if sys.platform in ("win32", "darwin"):
             registration = patch.object(analyzeperfmetrics, "_register_generated_certificate")
