@@ -142,7 +142,7 @@ The metric analysis needs the Python packages
 and
 .BR matplotlib ;
 viewing a trace does not.
-Managed localhost HTTPS certificates require Python cryptography 42 or later.
+Managed localhost HTTPS certificates require Python cryptography 41 or later.
 An explicit certificate and key bypass managed certificate generation.
 .SH EXIT STATUS
 0 on success; 1 when a file is missing, a trace cannot be merged or the

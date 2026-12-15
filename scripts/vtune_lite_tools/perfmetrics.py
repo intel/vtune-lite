@@ -51,7 +51,7 @@ def require_certificate_dependency():
     try:
         from cryptography import x509
     except ImportError as error:
-        raise ImportError("Managed HTTPS certificates need cryptography >= 42; install it in the viewer's "
+        raise ImportError("Managed HTTPS certificates need cryptography >= 41; install it in the viewer's "
                           "Python environment or supply --certificate and --key.") from error
 
 
@@ -1504,6 +1504,7 @@ def _manage_localhost_certificate(cert, key, enroll):
     from cryptography import x509
     from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
     from cryptography.x509.oid import ExtendedKeyUsageOID
+    from vtune_lite_tools.browser_trust import certificate_validity
     from vtune_lite_tools.metrics_access import private_directory
 
     pem = cert.read_bytes()
@@ -1528,7 +1529,10 @@ def _manage_localhost_certificate(cert, key, enroll):
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
         marker.touch(mode=0o600, exist_ok=True)
     now = _utc_now()
-    if leaf.not_valid_after_utc > now + timedelta(days=30):
+    validity = certificate_validity(leaf)
+    if validity is None:
+        print(f"Not checking the expiry of {cert}: renewal needs cryptography >= 41.", file=sys.stderr)
+    if validity is None or validity[1] > now + timedelta(days=30):
         if pending.is_file():
             _try_pending_registration(cert, pending)
         return
@@ -1538,7 +1542,7 @@ def _manage_localhost_certificate(cert, key, enroll):
         if os.name == "posix":
             replacement.chmod(0o600)
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(replacement, key)
-        expired = leaf.not_valid_after_utc <= now
+        expired = validity[1] <= now
         if not expired and not _register_generated_certificate(replacement):
             print(f"Renewal deferred: keeping {cert}; will retry at next HTTPS startup.", file=sys.stderr)
             return

@@ -14,6 +14,22 @@ import subprocess
 import sys
 
 
+def certificate_validity(leaf):
+    """Return (not before, not after) of leaf in UTC, or None when the dates are not checked.
+
+    cryptography 42 added the timezone-aware attributes; 41 has only the naive
+    ones, which are UTC. Older releases are not supported for this check.
+    """
+    import cryptography
+    major = int(cryptography.__version__.split(".")[0])
+    if major >= 42:
+        return leaf.not_valid_before_utc, leaf.not_valid_after_utc
+    if major == 41:
+        return (leaf.not_valid_before.replace(tzinfo=timezone.utc),
+                leaf.not_valid_after.replace(tzinfo=timezone.utc))
+    return None
+
+
 def nss_install_hint():
     try:
         distro = platform.freedesktop_os_release()
@@ -68,7 +84,8 @@ def _trust_hint(cert):
 
     leaf = x509.load_pem_x509_certificate(cert.read_bytes())
     now = datetime.now(timezone.utc)
-    if now < leaf.not_valid_before_utc or now >= leaf.not_valid_after_utc:
+    validity = certificate_validity(leaf)
+    if validity and not validity[0] <= now < validity[1]:
         return f"{cert} is expired or not yet valid. Check the system clock and renew or replace the certificate."
     try:
         names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
