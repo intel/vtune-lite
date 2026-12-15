@@ -1360,7 +1360,7 @@ def dashboard_url(port=DEFAULT_PORT, *, https=False):
 
 
 def start_server_process(metrics, trace=None, eustall=False,
-                         port=DEFAULT_PORT, timeout=30, prewarm=True, trace_route=None, directory=None,
+                         port=DEFAULT_PORT, timeout=60, prewarm=True, trace_route=None, directory=None,
                          https=False, certificate=None, tls_key=None):
     """Serve metrics in a child process and return its handle, None if it fails.
 
@@ -1375,8 +1375,9 @@ def start_server_process(metrics, trace=None, eustall=False,
         command.append("--eustall")
     if https:
         command.append("--https")
-    if certificate and tls_key:
-        command.extend(["--certificate", certificate, "--key", tls_key])
+    # OS approval dialogs are user-paced and must not consume the readiness deadline.
+    with apm.metrics_certificate(certificate, tls_key) as (cert, key):
+        command.extend(["--certificate", os.fspath(cert), "--key", os.fspath(key)])
 
     env = {**os.environ, "VTUNE_LITE_DASHBOARD_PREWARM": str(int(prewarm))}
     if trace_route is not None:
@@ -1385,19 +1386,22 @@ def start_server_process(metrics, trace=None, eustall=False,
         env["VTUNE_LITE_VIEW_PRIVATE_DIR"] = os.fspath(directory)
     proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, env=env)
 
-    for _ in range(2 * timeout):        # wait in steps of half a second
-        if proc.poll() is not None:
-            print(f"[ERROR] Server exited with code {proc.returncode}")
-            return None
-        time.sleep(0.5)
-        try:
-            with socket.create_connection(("localhost", port), timeout=1):
-                print(f"Server ready at {dashboard_url(port, https=True)}")
-                return proc
-        except OSError:
-            pass
-
-    print(f"[WARNING] Server did not start within {timeout} seconds.")
+    deadline = time.monotonic() + timeout
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            if proc.poll() is not None:
+                print(f"[ERROR] Server exited with code {proc.returncode}")
+                return None
+            try:
+                with socket.create_connection(("localhost", port), timeout=min(1, remaining)):
+                    print(f"Server ready at {dashboard_url(port, https=True)}")
+                    return proc
+            except OSError:
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        print(f"[WARNING] Server did not start within {timeout} seconds.")
+    except BaseException:
+        stop_owned_process(proc)
+        raise
     stop_owned_process(proc)
     return None
 
@@ -1447,7 +1451,7 @@ def main(argv=None):
     """Serve the dashboard of a metric data file, see run_server()."""
     try:
         run_server(parse_arguments(argv))
-    except OSError as error:
+    except (OSError, ValueError, ImportError) as error:
         print(f"[ERROR] {error}", file=sys.stderr)
         return 1
     return 0

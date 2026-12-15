@@ -124,7 +124,18 @@ def _posix_mkdir(parent, name):
 
 
 def tls_directory():
-    home = Path.home().resolve(strict=True)
+    home = Path.home()
+    try:
+        return _prepare_tls_directory(home.resolve(strict=True))
+    except OSError as error:
+        permissions = ("owned by you with mode 0700 (chmod 700)" if os.name == "posix" else
+                       "protected by a private user ACL on an ACL-capable volume")
+        raise type(error)(f"Cannot use HTTPS certificate directory {home / '.vtune_lite'}: {error}. "
+                          f"Check that the home is accessible and the directory is writable, not a link, "
+                          f"and {permissions}; or supply --certificate and --key.") from error
+
+
+def _prepare_tls_directory(home):
     parent = home / ".vtune_lite"
     if os.name == "posix":
         _check_posix_parent(home)

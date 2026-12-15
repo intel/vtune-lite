@@ -316,15 +316,17 @@ def main():
         if not (args.result_dir or args.trace):
             return 0
 
-    if args.dashboard:
+    if args.dashboard or (args.metrics and not args.certificate):
         try:
             from vtune_lite_tools import perfmetrics
-            import_module("vtune_lite_tools.perfdashboard")
-            perfmetrics.require_dependencies()
+            if args.dashboard:
+                import_module("vtune_lite_tools.perfdashboard")
+                perfmetrics.require_dependencies()
             if not args.certificate:
-                import_module("cryptography.x509")
+                perfmetrics.require_certificate_dependency()
         except ImportError as error:
-            print(f"Cannot start --dashboard with {sys.executable}: {error}.\n"
+            mode = "--dashboard" if args.dashboard else "HTTPS metrics"
+            print(f"Cannot start {mode} with {sys.executable}: {error}.\n"
                   "In a Python 3.11+ virtual environment, run:\n"
                   f"  {_dashboard_install_hint()}\n"
                   "Then run the viewer with that environment's Python.",
@@ -348,6 +350,12 @@ def main():
         # reading, so ask it rather than keeping a second copy of the format here.
         first_metrics_file = metrics_files_paths[0]
         from vtune_lite_tools import perfmetrics as apm
+        if not (args.dashboard or args.metrics or args.certificate):
+            try:
+                apm.require_certificate_dependency()
+            except ImportError as error:
+                print(f"Cannot start HTTPS metrics with {sys.executable}: {error}", file=sys.stderr)
+                return 1
         kind = None
         with first_metrics_file.open('r') as fp:
             for line in fp:
