@@ -79,6 +79,7 @@ def metrics_redirect(backend, port):
         async with AsyncExitStack() as listeners:
             server = await asyncio.start_server(accept, "127.0.0.1", port, limit=16384)
             await listeners.enter_async_context(server)
+            servers = [server]
             public_port = server.sockets[0].getsockname()[1]
             if socket.has_ipv6:
                 try:
@@ -88,13 +89,18 @@ def metrics_redirect(backend, port):
                         raise  # In particular, do not mask an occupied port.
                 else:
                     await listeners.enter_async_context(ipv6)
+                    servers.append(ipv6)
             ready.set_result((asyncio.get_running_loop(), stopped, public_port))
             await stopped.wait()
-            await listeners.aclose()
+            # Stop accepting, then end the open connections: since Python 3.12
+            # wait_closed() (in aclose) returns only once they have all finished.
+            for listener in servers:
+                listener.close()
             pending = list(active)
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            await listeners.aclose()
 
     def run():
         try:
