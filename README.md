@@ -374,7 +374,7 @@ If metric query (**--metric-query [-q]**) or metric sampling (**--metric-samplin
     
 ![Performance Metrics Through Event Trace!](/doc/images/perfmetricstrace.png)
     
-`vtune-lite-view` opens Perfetto. Select a kernel and follow **Arguments → metrics** to open its PDF report or interactive dashboard (`--dashboard`) directly. Metrics are not authenticated: use an isolated or trusted host when the profiling data is sensitive.
+`vtune-lite-view` authorizes the browser profile it opens, then loads Perfetto. Select a kernel and follow **Arguments → metrics** in that same profile to open its PDF report or interactive dashboard (`--dashboard`). No login or environment variable is needed. A copied metrics link, a private window, or another local account without the launch session cannot read the report.
 
 New kernel metrics links use HTTPS on `localhost:8000`. When viewing an older recording, an `http://localhost:8000/` metrics link redirects to the same path and query on `https://localhost:8000/`; the recording is not rewritten. On first HTTPS use, if neither file exists, the viewer generates `~/.vtune_lite/localhost.crt` and `~/.vtune_lite/localhost.key`. It registers **only the public localhost server certificate** for the current user: Windows uses `CurrentUser\Root`, macOS uses the login Keychain with an SSL policy for `localhost`, and Linux Chrome/Chromium uses NSS `certutil` or the system `libnss3` library. Your OS may ask for approval. The certificate is not a CA and no machine-wide store is changed. If registration is unavailable or your browser uses another trust store, trust the public certificate manually. You can instead supply a trusted pair with `--certificate FILE --key FILE`. Never share the private key.
 

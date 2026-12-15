@@ -1641,7 +1641,8 @@ class _MetricsPDFServer(HTTPServer):
 
 
 def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
-    from vtune_lite_tools import metrics_access
+    from vtune_lite_tools import metrics_session
+    session = metrics_session.Session(8000)
     try:
         class PerfMetricsRequestHandler(BaseHTTPRequestHandler):
             # A browser can preconnect without sending headers. Do not let an
@@ -1662,10 +1663,28 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
                 self.end_headers()
                 self.wfile.write(b'Invalid')
 
+            def do_POST(self):
+                cookie = session.redeem(self.headers.get("X-VTune-Start", ""), self.headers.get("Origin")) \
+                    if self.path == "/_session" else None
+                self.send_response(200 if cookie else 403)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                if cookie:
+                    self.wfile.write(session.prefix.encode())
+
             def do_GET(self):
                 if (self.client_address[0] != "127.0.0.1"):
                     return
-                status, request = ParseMetricsRequest(self.path)
+                path = self.path
+                if not session.allowed(path, self.headers.get("Cookie", "")):
+                    self.send_response(200 if path == "/_session" else 403)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(metrics_session.PAGE.encode())
+                    return
+                path = path[len(session.prefix):]
+                status, request = ParseMetricsRequest(path)
                 if (status == "ignore"):
                     self.send_response(204)
                     self.end_headers()
@@ -1734,7 +1753,7 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
                 httpd.tls_context = metrics_server_tls_context(cert, tls_key)
             from vtune_lite_tools.metrics_redirect import metrics_redirect
             with metrics_redirect(httpd.server_port, 8000) if redirect else nullcontext():
-                with metrics_access.open_trace_page(trace_route) if trace_route else nullcontext():
+                with session.launch(trace_route):
                     httpd.serve_forever()
 
     except KeyboardInterrupt:

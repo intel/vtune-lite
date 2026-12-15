@@ -55,8 +55,8 @@ chart according to a view configuration
 .RB ( \-f ).
 The viewer opens Perfetto automatically;
 follow the per-kernel metrics links as usual. If the browser does not open,
-use the private start.html link printed in the terminal. Metrics links
-need no login; other accounts on the same host may be able to read reports.
+use the private start.html link printed in the terminal. Open metrics links
+in the authorized browser profile. A new launch needs a new session.
 .SH OPTIONS
 .TP
 .BI \-t " trace" ", " \-\-trace " trace"

@@ -4,6 +4,7 @@ import http.client
 import io
 import ipaddress
 import os
+import re
 import stat
 import socket
 import shutil
@@ -14,22 +15,24 @@ import tempfile
 import threading
 import unittest
 import warnings
+from http.cookies import SimpleCookie
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
-from bokeh.client import pull_session
 from bokeh.models import Div
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
-from tornado.httpclient import HTTPRequest
+from tornado.httpclient import HTTPClientError, HTTPRequest
 from tornado.websocket import websocket_connect
 from bokeh.util.token import generate_jwt_token, generate_session_id
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vtune_lite_tools import perfdashboard
 from vtune_lite_tools import perfmetrics as analyzeperfmetrics
-from vtune_lite_tools import browser_trust
+from vtune_lite_tools import browser_trust, metrics_session
 from vtune_lite_tools.metrics_redirect import metrics_redirect
 from vtune_lite_tools.perfdashboard import (check_port_available, create_server, prewarm_session,
                            start_server_process, stop_owned_process)
@@ -229,6 +232,48 @@ class CertificateRegistrationTest(unittest.TestCase):
 
 
 class BridgeTest(unittest.TestCase):
+    @staticmethod
+    def ephemeral_port():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def request(port, tls, path, *, method="GET", headers=None):
+        with contextlib.closing(http.client.HTTPSConnection("localhost", port, context=tls, timeout=10)) as client:
+            client.request(method, path, headers=headers or {})
+            response = client.getresponse()
+            return response.status, response.headers, response.read()
+
+    def authorize(self, port, tls, origin, nonce):
+        def redeem(origin):
+            return self.request(port, tls, "/_session", method="POST",
+                                headers={"Origin": origin, "X-VTune-Start": nonce})
+
+        status, headers, _ = redeem("https://other.invalid")
+        self.assertEqual(status, 403)
+        self.assertNotIn("Set-Cookie", headers)
+        status, headers, body = redeem(origin)
+        self.assertEqual(status, 200)
+        prefix = body.decode()
+        cookie = SimpleCookie(headers["Set-Cookie"])["vtl_session"]
+        self.assertEqual(cookie["path"], prefix + "/")
+        self.assertTrue(cookie["secure"])
+        self.assertTrue(cookie["httponly"])
+        self.assertEqual(cookie["samesite"].lower(), "lax")
+        status, headers, _ = redeem(origin)
+        self.assertEqual(status, 403)
+        self.assertNotIn("Set-Cookie", headers)
+        return prefix, {"Cookie": f"{cookie.key}={cookie.value}"}
+
+    def launch_nonce(self, page_uri, origin, destination=""):
+        source = urlsplit(page_uri)
+        self.assertEqual(source.scheme, "file")
+        page = Path(url2pathname(source.path)).read_text(encoding="utf-8")
+        match = re.search(r'href="' + re.escape(origin) + r'/_session#([\w-]+):' + re.escape(destination) + '"', page)
+        self.assertIsNotNone(match, "expected a private session start link")
+        return match[1]
+
     def test_pdf_bounds_handshake_before_wrapping_client(self):
         server = object.__new__(analyzeperfmetrics._MetricsPDFServer)
         client = MagicMock()
@@ -275,7 +320,7 @@ class BridgeTest(unittest.TestCase):
         server = None
         try:
             with patch.object(socket.socket, "bind", record_bind):
-                server = create_server(args, loop, port=0)
+                server = create_server(args, loop, port=0, session=metrics_session.Session(0))
             self.assertTrue(addresses, "server did not bind any sockets")
             self.assertTrue(all(ipaddress.ip_address(a).is_loopback for a in addresses), addresses)
         finally:
@@ -283,10 +328,7 @@ class BridgeTest(unittest.TestCase):
                 server.stop()
             loop.close(all_fds=True)
 
-    def test_metrics_listener_is_loopback_only(self):
-        addresses = []
-        requests = [("/host/0/7/3/9", 200)]
-        responses = []
+    def run_pdf_probe(self, redirect, probe):
         public_port = None
 
         @contextlib.contextmanager
@@ -297,98 +339,71 @@ class BridgeTest(unittest.TestCase):
 
         class ProbeServer(analyzeperfmetrics._MetricsPDFServer):
             def __init__(self, address, handler):
-                # Preserve the production bind address, but let the OS choose a free port.
                 super().__init__((address[0], 0), handler)
-                self.timeout = 5
 
-            def serve_forever(self):
-                addresses.append(self.socket.getsockname()[0])
-                def serve_requests():
-                    for _ in requests:
-                        self.handle_request()
-                worker = threading.Thread(target=serve_requests)
+            def serve_forever(server):
+                self.assertTrue(ipaddress.ip_address(server.socket.getsockname()[0]).is_loopback)
+                launch.assert_called_once()
+                nonce = self.launch_nonce(launch.call_args.args[0], "https://localhost:8000")
+                cert = Path.home() / ".vtune_lite/localhost.crt"
+                worker = threading.Thread(target=super().serve_forever)
                 worker.start()
                 try:
-                    for path, code in requests:
-                        with contextlib.closing(http.client.HTTPConnection("localhost", public_port, timeout=5)) as client:
-                            client.request("GET", path)
-                            resp = client.getresponse()
-                            assert (resp.status, resp.getheader("Location"), resp.read()) == (
-                                307, f"https://localhost:{public_port}{path}", b"")
-                        with contextlib.closing(http.client.HTTPSConnection(
-                                "localhost", public_port, timeout=5, context=ssl.create_default_context(
-                                    cafile=Path.home() / ".vtune_lite/localhost.crt"))) as client:
-                            client.request("GET", path)
-                            resp = client.getresponse()
-                            responses.append((resp.status, code, resp.read()))
+                    probe(public_port or server.server_port, server.server_port, cert, nonce)
                 finally:
+                    server.shutdown()
                     worker.join(timeout=5)
 
         metrics = MagicMock(is_eustall=False)
         metrics.get_device.return_value.get_device_data.return_value.shape = (1, 1)
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch("webbrowser.open_new_tab") as launch, \
                 patch("vtune_lite_tools.metrics_redirect.metrics_redirect", ephemeral_redirect), \
                 patch.object(analyzeperfmetrics, "_MetricsPDFServer", ProbeServer), patch.object(
             analyzeperfmetrics, "HttpAnalyzePerfMetrics",
                         return_value=(None, io.BytesIO(b"test report"))) as render:
-            analyzeperfmetrics.PerfMetricsHTTPServer(analyzeperfmetrics.ParseArguments(["--http", "metrics.csv"]), metrics)
+            mode = "--http" if redirect else "--https"
+            analyzeperfmetrics.PerfMetricsHTTPServer(analyzeperfmetrics.ParseArguments([mode, "metrics.csv"]), metrics)
         render.assert_called_once()
-        self.assertEqual(responses, [(200, 200, b"test report")])
-        self.assertTrue(addresses, "server did not bind any sockets")
-        self.assertTrue(all(ipaddress.ip_address(a).is_loopback for a in addresses), addresses)
+
+    def test_metrics_listener_is_loopback_only(self):
+        def probe(public, backend, cert, nonce):
+            path = "/host/0/7/3/9"
+            with contextlib.closing(http.client.HTTPConnection("localhost", public, timeout=5)) as client:
+                client.request("GET", path)
+                response = client.getresponse()
+                self.assertEqual((response.status, response.getheader("Location"), response.read()),
+                                 (307, f"https://localhost:{public}{path}", b""))
+            tls = ssl.create_default_context(cafile=cert)
+            prefix, profile = self.authorize(public, tls, "https://localhost:8000", nonce)
+            for port in (public, backend):
+                for target, headers in ((path, {}), (prefix + path, {}), (path, profile)):
+                    self.assertEqual(self.request(port, tls, target, headers=headers)[0], 403)
+            status, _, body = self.request(public, tls, prefix + path, headers=profile)
+            self.assertEqual((status, body), (200, b"test report"))
+
+        self.run_pdf_probe(True, probe)
 
     def test_https_serves_direct_kernel_link(self):
-        requests = []
-        real_generate = analyzeperfmetrics.GenerateSelfSignedCertificate
-        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
-            trust = Path(tmp) / "server.crt"
-            def generate(cert, key):
-                real_generate(cert, key)
-                trust.write_bytes(Path(cert).read_bytes())
+        def probe(port, backend, cert, nonce):
+            self.assertEqual(port, backend)
+            legacy = ssl.create_default_context(cafile=cert)
+            legacy.maximum_version = ssl.TLSVersion.TLSv1_2
+            with self.assertRaises(ssl.SSLError):
+                self.request(port, legacy, "/_session")
+            tls = ssl.create_default_context(cafile=cert)
+            prefix, profile = self.authorize(port, tls, "https://localhost:8000", nonce)
+            status, headers, body = self.request(port, tls, prefix + "/host/0/7/3/9", headers=profile)
+            self.assertEqual((status, headers["Referrer-Policy"], body), (200, "no-referrer", b"test report"))
 
-            class LocalServer(analyzeperfmetrics._MetricsPDFServer):
-                def __init__(self, address, handler):
-                    super().__init__((address[0], 0), handler)
-                    self.timeout = 3
-
-                def serve_forever(server):
-                    def serve_both():
-                        server.handle_request()
-                        server.handle_request()
-                    worker = threading.Thread(target=serve_both)
-                    worker.start()
-                    try:
-                        legacy = ssl.create_default_context(cafile=str(trust))
-                        legacy.maximum_version = ssl.TLSVersion.TLSv1_2
-                        with self.assertRaises(ssl.SSLError), contextlib.closing(http.client.HTTPSConnection(
-                                "localhost", server.server_port, timeout=5, context=legacy)) as client:
-                            client.connect()
-                        with contextlib.closing(http.client.HTTPSConnection(
-                                "localhost", server.server_port, timeout=5,
-                                context=ssl.create_default_context(cafile=str(trust)))) as client:
-                            client.connect()
-                            self.assertEqual(client.sock.version(), "TLSv1.3")
-                            client.request("GET", "/host/0/7/3/9")
-                            response = client.getresponse()
-                            requests.append((response.status, response.getheader("Referrer-Policy"), response.read()))
-                    finally:
-                        worker.join(timeout=5)
-
-            metrics = MagicMock(is_eustall=False)
-            metrics.get_device.return_value.get_device_data.return_value.shape = (1, 1)
-            with patch.object(analyzeperfmetrics, "_MetricsPDFServer", LocalServer), patch.object(
-                analyzeperfmetrics, "GenerateSelfSignedCertificate", side_effect=generate
-            ), patch.object(analyzeperfmetrics, "HttpAnalyzePerfMetrics", return_value=(None, io.BytesIO(b"report"))):
-                analyzeperfmetrics.PerfMetricsHTTPServer(
-                    SimpleNamespace(https=True, http=False, certificate=None, key=None), metrics)
-            self.assertEqual(requests, [(200, "no-referrer", b"report")])
+        self.run_pdf_probe(False, probe)
 
     def test_duplicate_reference_warning_filter(self):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             with patch("vtune_lite_tools.perfdashboard.Server"), patch("vtune_lite_tools.perfdashboard.ScriptHandler"):
-                create_server(args)
+                create_server(args, port=0, session=metrics_session.Session(0))
             for reference in ("p1358", "p1540", "p1722"):
                 warnings.warn(f"reference already known '{reference}'", BokehUserWarning)
             warnings.warn("Other Bokeh warning", BokehUserWarning)
@@ -448,13 +463,30 @@ class BridgeTest(unittest.TestCase):
                 with analyzeperfmetrics.metrics_certificate():
                     self.assertEqual(register.call_count, 2)
 
+    def test_standalone_dashboard_launches_private_start_page(self):
+        port = self.ephemeral_port()
+        args = perfdashboard.parse_arguments(["metrics.csv", "--https", "--eustall"])
+        loop = IOLoop()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch("webbrowser.open_new_tab", side_effect=lambda uri: self.launch_nonce(
+                    uri, f"https://localhost:{port}", "dashboard")) as launch, \
+                patch.object(perfdashboard, "IOLoop", return_value=loop), patch.object(loop, "start"), patch.dict(os.environ):
+            for name in ("VTUNE_LITE_PRIVATE_METRICS", "VTUNE_LITE_VIEW_TRACE_ROUTE", "VTUNE_LITE_VIEW_PRIVATE_DIR",
+                         "VTUNE_LITE_DASHBOARD_PREWARM"):
+                os.environ.pop(name, None)
+            perfdashboard.run_server(args, port=port)
+        launch.assert_called_once()
+
     def test_dashboard_direct_https_and_secure_websocket(self):
         args = SimpleNamespace(input="metrics.csv", trace=None, eustall=True)
         loop = IOLoop()
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
                 analyzeperfmetrics.metrics_certificate() as (cert, tls_key):
             context = ssl.create_default_context(cafile=cert)
-            server = create_server(args, loop, port=0, certfile=cert, keyfile=tls_key)
+            public = self.ephemeral_port()
+            session = metrics_session.Session(public)
+            server = create_server(args, loop, port=0, certfile=cert, keyfile=tls_key,
+                                   public_port=public, session=session)
             server.start()
             worker = threading.Thread(target=loop.start)
             worker.start()
@@ -463,7 +495,7 @@ class BridgeTest(unittest.TestCase):
                 stack.callback(worker.join, 5)
                 stack.callback(loop.add_callback, loop.stop)
                 stack.callback(loop.add_callback, server.stop)
-                public = stack.enter_context(metrics_redirect(server.port, 0))
+                stack.enter_context(metrics_redirect(server.port, public))
                 legacy = ssl.create_default_context(cafile=cert)
                 legacy.maximum_version = ssl.TLSVersion.TLSv1_2
                 with self.assertRaises(ssl.SSLError), contextlib.closing(http.client.HTTPSConnection(
@@ -479,17 +511,31 @@ class BridgeTest(unittest.TestCase):
                         self.assertEqual(response.read(), b"")
                         self.assertEqual(response.getheader("Location"),
                                          f"https://localhost:{public}{path}" if status == 307 else None)
-                with contextlib.closing(http.client.HTTPSConnection(
-                        "localhost", public, context=context, timeout=5)) as client:
-                    client.request("GET", "/host/0/7/3/9")
-                    self.assertEqual(client.getresponse().status, 302)
+                origin = f"https://localhost:{public}"
+                prefix, profile = self.authorize(public, context, origin, session.nonce)
+                kernel = "/host/0/7/3/9"
+                for port in (public, server.port):
+                    for target, headers in ((kernel, {}), (prefix + kernel, {}), (kernel, profile), ("/perfdashboard", {}),
+                                            (prefix + "/perfdashboard", {})):
+                        self.assertEqual(self.request(port, context, target, headers=headers)[0], 403)
+                    status, headers, _ = self.request(port, context, prefix + kernel, headers=profile)
+                    self.assertEqual((status, headers["Location"]),
+                                     (302, prefix + "/perfdashboard?gid=9&pid=7&kernel_id=3"))
 
                 async def connect():
-                    request = HTTPRequest(f"wss://localhost:{public}/perfdashboard/ws",
-                                          ssl_options=context, connect_timeout=5)
-                    ws = await websocket_connect(request, subprotocols=["bokeh", generate_jwt_token(generate_session_id())])
+                    protocols = ["bokeh", generate_jwt_token(generate_session_id())]
+                    for port in (public, server.port):
+                        url = f"wss://localhost:{port}{prefix}/perfdashboard/ws"
+                        for headers in ({"Origin": origin}, {**profile, "Origin": "https://other.invalid"}):
+                            with self.assertRaises(HTTPClientError) as denied:
+                                await websocket_connect(HTTPRequest(url, headers=headers, ssl_options=context,
+                                                                    connect_timeout=5), subprotocols=protocols)
+                            self.assertEqual(denied.exception.code, 403)
+                    request = HTTPRequest(f"wss://localhost:{public}{prefix}/perfdashboard/ws",
+                                          headers={**profile, "Origin": origin}, ssl_options=context, connect_timeout=5)
+                    ws = await websocket_connect(request, subprotocols=protocols)
                     try:
-                        self.assertIsNotNone(await asyncio.wait_for(ws.read_message(), timeout=5))
+                        self.assertIn("ACK", await asyncio.wait_for(ws.read_message(), timeout=5))
                     finally:
                         ws.close()
                 asyncio.run(connect())
@@ -531,8 +577,13 @@ class BridgeTest(unittest.TestCase):
 
     def test_prewarm_is_quiet(self):
         output = io.StringIO()
-        with patch("http.client.HTTPConnection"), contextlib.redirect_stdout(output):
-            prewarm_session()
+        session = metrics_session.Session(0)
+        with patch("http.client.HTTPSConnection") as connection, contextlib.redirect_stdout(output):
+            prewarm_session(0, tls_context=ssl.create_default_context(), session=session)
+        request = connection.return_value.request.call_args
+        method, path = request.args[:2]
+        self.assertEqual((method, path), ("GET", session.prefix + "/perfdashboard"))
+        self.assertTrue(session.allowed(path, request.kwargs["headers"]["Cookie"]))
         self.assertEqual(output.getvalue(), "")
 
     def test_server_process_command(self):
@@ -559,7 +610,8 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("https://localhost:8000/perfdashboard", output.getvalue())
 
     def test_idle_connection_does_not_block_kernel_redirect(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)), \
+                analyzeperfmetrics.metrics_certificate() as (cert, key):
             metrics = Path(directory) / "metrics.csv"
             metrics.write_text(
                 'Kernel, GlobalInstanceId\n"kernel", 9\nSubDeviceId, QueryBeginTime[ns], Counter[%]\n0, 100, 42\n'
@@ -567,52 +619,44 @@ class BridgeTest(unittest.TestCase):
             )
             args = SimpleNamespace(input=str(metrics), trace=None, eustall=False)
             loop = IOLoop()
-            server = create_server(args, loop, port=0)
+            tls = ssl.create_default_context(cafile=cert)
+            port = self.ephemeral_port()
+            session = metrics_session.Session(port)
+            server = create_server(args, loop, port=port, session=session, certfile=cert, keyfile=key)
             server.start()
             worker = threading.Thread(target=loop.start)
             worker.start()
             idle = socket.create_connection(("localhost", server.port), timeout=2)
             try:
+                prefix, profile = self.authorize(port, tls, f"https://localhost:{port}", session.nonce)
+                self.assertEqual(self.request(port, tls, "/favicon.ico")[0], 200)
                 for path, expected in (("/host/0/7/3/9", 302),
                                        ("/host.example.com/1/7/3/9", 302),
-                                       ("/perfdashboard?gid=9", 200),
                                        ("/host/0/7/3/invalid", 400),
-                                       ("/host/0/7/x/9", 400),
-                                       ("/favicon.ico", 200)):
+                                       ("/host/0/7/x/9", 400)):
                     with self.subTest(path=path):
-                        client = http.client.HTTPConnection("localhost", server.port, timeout=10)
-                        try:
-                            client.request("GET", path)
-                            response = client.getresponse()
-                            self.assertEqual(response.status, expected)
-                            if expected in (200, 302) and path != "/favicon.ico":
-                                self.assertEqual(response.getheader("Referrer-Policy"), "no-referrer")
-                            if expected == 302:
-                                self.assertEqual(response.getheader("Location"),
-                                                 "/perfdashboard?gid=9&pid=7&kernel_id=3")
-                            response.read()
-                        finally:
-                            client.close()
-                session = pull_session(url=f"http://localhost:{server.port}/perfdashboard",
-                                       arguments={"gid": "9"})
-                try:
-                    messages = [model.text for model in session.document.select({"type": Div})]
-                    self.assertFalse(any("samples selected" in text for text in messages), messages)
-                    self.assertFalse(any("Kernel 9:" in text for text in messages), messages)
-                finally:
-                    session.close()
-                session = pull_session(url=f"http://localhost:{server.port}/perfdashboard",
-                                       arguments={"gid": "2"})
-                try:
-                    messages = [model.text for model in session.document.select({"type": Div})]
-                    self.assertIn("No metric data collected or no metrics specified", messages)
-                    root = session.document.roots[0]
-                    self.assertEqual(len(root.children), 1)
-                    self.assertIsInstance(root.children[0], Div)
-                    self.assertEqual(root.children[0].text,
-                                     "No metric data collected or no metrics specified")
-                finally:
-                    session.close()
+                        status, headers, _ = self.request(port, tls, prefix + path, headers=profile)
+                        self.assertEqual(status, expected)
+                        if expected == 302:
+                            self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+                            self.assertEqual(headers["Location"], prefix + "/perfdashboard?gid=9&pid=7&kernel_id=3")
+
+                def document(gid):
+                    app = prefix + "/perfdashboard"
+                    sid = generate_session_id()
+                    status, headers, _ = self.request(port, tls, f"{app}?gid={gid}",
+                                                      headers={**profile, "Bokeh-Session-Id": sid})
+                    self.assertEqual(status, 200)
+                    self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+                    return server.get_session(app, sid).document
+
+                messages = [model.text for model in document(9).select({"type": Div})]
+                self.assertFalse(any("samples selected" in text for text in messages), messages)
+                self.assertFalse(any("Kernel 9:" in text for text in messages), messages)
+                root = document(2).roots[0]
+                self.assertEqual(len(root.children), 1)
+                self.assertIsInstance(root.children[0], Div)
+                self.assertEqual(root.children[0].text, "No metric data collected or no metrics specified")
             finally:
                 idle.close()
                 loop.add_callback(server.stop)
