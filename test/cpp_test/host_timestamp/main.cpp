@@ -45,5 +45,31 @@ int main(int argc, char *argv[]) {
         std::cout << "WARNING: drift vs system clock = " << (double)diff_ns1 / dt <<  " ns/sec" << std::endl;
     }
 
+    // UNITRACEI-332: trace "ts" (us) must keep sub-us precision. A double of an absolute epoch
+    // in us cannot (0.25 us at 1.8e15), so it is relative to a base. Check that ts*1000 is an
+    // exact ns count and that nearby instants stay distinguishable.
+    uint64_t base_ns = UniTimer::TraceTsBaseNs();
+    for (uint64_t off : {0ULL, 1ULL, 63ULL, 250ULL, 999ULL, 123456789ULL}) {
+        uint64_t sys = UniTimer::GetHostTimestamp() + off;
+        uint64_t abs_ns = UniTimer::GetEpochTime(sys);
+        double ts_us = UniTimer::GetEpochTimeInUs(sys);
+        double expect_ns = double(abs_ns - base_ns);
+        double got_ns = ts_us * 1000.0;
+        if (ts_us > 1e13 || got_ns - expect_ns > 0.5 || expect_ns - got_ns > 0.5) {
+            std::cout << "ERROR: ts " << ts_us << " us is not ns-exact (expected " << expect_ns << " ns, got " << got_ns << ")" << std::endl;
+            ret = -1;
+        }
+    }
+    // The ticket case: a 2.187 us barrier, then a slice 2.250 us later (63 ns gap) must not overlap.
+    {
+        uint64_t sys = UniTimer::GetHostTimestamp();
+        double b_end = UniTimer::GetEpochTimeInUs(sys) + UniTimer::GetTimeInUs(2187);
+        double m_ts = UniTimer::GetEpochTimeInUs(sys + 2250);
+        if (b_end > m_ts) {
+            std::cout << "ERROR: adjacent slices overlap by " << (b_end - m_ts) * 1000 << " ns" << std::endl;
+            ret = -1;
+        }
+    }
+
     return ret;
 }

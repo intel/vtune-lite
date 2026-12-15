@@ -69,11 +69,23 @@ public:
         return epoch_start_time_ + systime;
     }
 
+    // Trace "ts" in microseconds, relative to a fixed epoch-aligned base instead of the Unix epoch.
+    // An absolute epoch in us is ~1.8e15, where a double has only 0.25 us resolution: sub-us parts
+    // were quantized, and Perfetto's us->ns conversion (~1.8e18 ns, above 2^53) then rounded to 256 ns,
+    // making back-to-back slices on one track overlap (SLICE_SPILL_OVERLAPPING_COMPLETE_EVENT).
+    // Relative to the base (< ~1e16 ns) the double keeps sub-ns resolution.
+    // The base is a multiple of kTraceTsBaseAlignNs, so processes of one run (same boot/epoch offset)
+    // share it and stay aligned when their traces are merged.
     static double GetEpochTimeInUs(uint64_t systime) {
-        // (double(1.0) * (epoch_start_time_ + systime) / 1000.0);
-        uint64_t us = (epoch_start_time_ + systime) / 1000;
-        uint64_t ns = (epoch_start_time_ + systime) % 1000;
+        uint64_t t = epoch_start_time_ + systime - TraceTsBaseNs();
+        uint64_t us = t / 1000;
+        uint64_t ns = t % 1000;
         return double(us) + (double(ns) * 0.001);
+    }
+
+    // Base subtracted from every trace "ts", in ns since the Unix epoch.
+    static uint64_t TraceTsBaseNs() {
+        return (epoch_start_time_ / kTraceTsBaseAlignNs) * kTraceTsBaseAlignNs;
     }
 
     static double GetTimeInUs(uint64_t systime) {
@@ -145,6 +157,7 @@ public:
 #endif /* _WIN32 */
     }
 private:
+    static constexpr uint64_t kTraceTsBaseAlignNs = 30ULL * 24 * 3600 * 1000000000ULL;  // 30 days
     inline static uint64_t epoch_start_time_ = 0;
     inline static int64_t boot_monotonic_raw_time_diff_ = 0;
     inline static int64_t tai_monotonic_raw_time_diff_ = 0;
