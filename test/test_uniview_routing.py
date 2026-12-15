@@ -195,7 +195,7 @@ class RoutingTest(unittest.TestCase):
         return parse.call_args[0][0], str(metrics)
 
     def test_metrics_failure_falls_back_only_if_trace_still_pending(self):
-        header = "Pid,KernelId,Source,Offset,Instruction,Dependency,Active[Events]"
+        header = 'Kernel,Pid,KernelId\n"kernel",1,2\nSource,Offset,Instruction,Dependency,Active[Events]'
         for result, error, delivered, expected, fallback in [
                 (1, None, False, 1, True), (None, OSError("bind failed"), False, 1, True),
                 (1, None, True, 1, False), (None, KeyboardInterrupt(), False, 0, False)]:
