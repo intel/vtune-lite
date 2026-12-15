@@ -40,7 +40,8 @@ def partial_overlaps(events, key):
             stack.pop()
         if stack and e > key(stack[-1])[1]:
             out.append((stack[-1], ev))
-            continue
+        # Keep a crossing event on the stack too: dropping it would hide a later overlap
+        # against it (a rounding-only one in particular) and let the checker exit 0.
         stack.append(ev)
     return out
 
