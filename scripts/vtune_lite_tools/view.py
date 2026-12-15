@@ -300,7 +300,7 @@ def _dashboard_install_hint():
     manifest = scripts.parent / "requirements.txt"
     if scripts.name == "scripts" and manifest.is_file():
         return f'python -m pip install -r "{manifest}"'
-    return 'python -m pip install "pandas>=2.2.1" "matplotlib>=3.8.0" "bokeh>=3.9" "cryptography>=42"'
+    return 'python -m pip install "pandas>=2.2.1" "matplotlib>=3.8.0" "bokeh>=3.9" "cryptography>=41"'
 
 
 def main():

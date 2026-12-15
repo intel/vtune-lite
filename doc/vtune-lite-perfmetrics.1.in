@@ -181,7 +181,7 @@ Needs the Python packages
 and
 .BR matplotlib ;
 without them the tool reports which one is missing.
-Managed localhost HTTPS certificates require Python cryptography 42 or later.
+Managed localhost HTTPS certificates require Python cryptography 41 or later.
 This dependency is not needed for file-only reports or an explicit certificate/key pair.
 .SH EXIT STATUS
 0 on success; 1 when the input is missing, a kernel or metric is not found,

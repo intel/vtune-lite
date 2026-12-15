@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vtune_lite_tools import perfdashboard
 from vtune_lite_tools import perfmetrics as analyzeperfmetrics
 from vtune_lite_tools import browser_trust, metrics_session
+from vtune_lite_tools.browser_trust import certificate_validity
 from vtune_lite_tools.metrics_redirect import metrics_redirect
 from vtune_lite_tools.perfdashboard import (check_port_available, create_server, prewarm_session,
                            start_server_process, stop_owned_process)
@@ -65,13 +66,13 @@ class CertificateRegistrationTest(unittest.TestCase):
             with analyzeperfmetrics.metrics_certificate() as pair:
                 cert, key = map(Path, pair)
                 original_key = key.read_bytes()
-                expiry = x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc
+                expiry = certificate_validity(x509.load_pem_x509_certificate(cert.read_bytes()))[1]
             with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiry + timedelta(days=1)):
                 with analyzeperfmetrics.metrics_certificate():
                     renewed = cert.read_bytes()
                     leaf = x509.load_pem_x509_certificate(renewed)
-                    self.assertLessEqual(leaf.not_valid_before_utc, analyzeperfmetrics._utc_now())
-                    self.assertGreater(leaf.not_valid_after_utc, analyzeperfmetrics._utc_now())
+                    self.assertLessEqual(certificate_validity(leaf)[0], analyzeperfmetrics._utc_now())
+                    self.assertGreater(certificate_validity(leaf)[1], analyzeperfmetrics._utc_now())
                     self.assertEqual(key.read_bytes(), original_key)
                     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*pair)
                 with analyzeperfmetrics.metrics_certificate():
@@ -80,6 +81,30 @@ class CertificateRegistrationTest(unittest.TestCase):
                     self.assertEqual(cert.read_bytes(), renewed)
                 with analyzeperfmetrics.metrics_certificate():
                     self.assertEqual(trust.call_count, 3)
+
+    def test_expiry_is_read_with_cryptography_41_and_not_checked_before_it(self):
+        from datetime import timedelta
+        import cryptography
+        from cryptography import x509
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(analyzeperfmetrics, "_register_generated_certificate", return_value=True) as trust:
+            with analyzeperfmetrics.metrics_certificate() as pair:
+                cert = Path(pair[0])
+                original = cert.read_bytes()
+                expiry = certificate_validity(x509.load_pem_x509_certificate(original))[1]
+            self.assertEqual(expiry.utcoffset(), timedelta(0))
+            with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiry + timedelta(days=1)), \
+                    warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # newer releases deprecate the attributes 41 has
+                with patch.object(cryptography, "__version__", "40.0.2"), \
+                        contextlib.redirect_stderr(io.StringIO()) as notice, \
+                        analyzeperfmetrics.metrics_certificate():
+                    self.assertEqual(cert.read_bytes(), original)
+                    self.assertIn("Not checking the expiry", notice.getvalue())
+                with patch.object(cryptography, "__version__", "41.0.7"), \
+                        analyzeperfmetrics.metrics_certificate():
+                    self.assertNotEqual(cert.read_bytes(), original)
+            self.assertEqual(trust.call_count, 2)
 
     def test_enrollment_rejects_missing_extensions_and_invalid_signature(self):
         from cryptography import x509
@@ -98,7 +123,7 @@ class CertificateRegistrationTest(unittest.TestCase):
             private = serialization.load_pem_private_key(key.read_bytes(), password=None)
             no_extensions = (x509.CertificateBuilder().subject_name(leaf.subject).issuer_name(leaf.issuer)
                              .public_key(leaf.public_key()).serial_number(leaf.serial_number)
-                             .not_valid_before(leaf.not_valid_before_utc).not_valid_after(leaf.not_valid_after_utc)
+                             .not_valid_before(certificate_validity(leaf)[0]).not_valid_after(certificate_validity(leaf)[1])
                              .sign(private, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
             for pem in (broken, no_extensions):
                 cert.write_bytes(pem)
@@ -189,7 +214,7 @@ class CertificateRegistrationTest(unittest.TestCase):
             if os.name == "posix":
                 key.chmod(0o600)
             original = cert.read_bytes()
-            expiration = x509.load_pem_x509_certificate(original).not_valid_after_utc
+            expiration = certificate_validity(x509.load_pem_x509_certificate(original))[1]
             with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiration), \
                     analyzeperfmetrics.metrics_certificate():
                 register.assert_not_called()
@@ -208,7 +233,7 @@ class CertificateRegistrationTest(unittest.TestCase):
                     analyzeperfmetrics.metrics_certificate():
                 self.assertEqual(register.call_count, 2)
                 renewed = x509.load_pem_x509_certificate(cert.read_bytes())
-                self.assertGreater(renewed.not_valid_after_utc, expiration)
+                self.assertGreater(certificate_validity(renewed)[1], expiration)
                 self.assertNotEqual(cert.read_bytes(), original)
                 ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
             with analyzeperfmetrics.metrics_certificate():
