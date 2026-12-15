@@ -64,6 +64,14 @@ public:
                 smallest_delta = delta;
             }
         }
+        InitTraceTsBase();
+    }
+
+    // Pin the trace ts base to the current wall clock, aligned down; later calls keep it.
+    static void InitTraceTsBase() {
+        if (trace_ts_base_ns_ == 0) {
+            trace_ts_base_ns_ = ((epoch_start_time_ + GetHostTimestamp()) / kTraceTsBaseAlignNs) * kTraceTsBaseAlignNs;
+        }
     }
 
     static uint64_t GetEpochTime(uint64_t systime) {
@@ -74,14 +82,19 @@ public:
     // An absolute epoch in us is ~1.8e15, where a double has only 0.25 us resolution: sub-us parts
     // were quantized, and Perfetto's us->ns conversion (~1.8e18 ns, above 2^53) then rounded to 256 ns,
     // making back-to-back slices on one track overlap (SLICE_SPILL_OVERLAPPING_COMPLETE_EVENT).
-    // Relative to the base (< ~1e16 ns) the double keeps sub-ns resolution.
-    // The base is a multiple of kTraceTsBaseAlignNs, so processes of one run (same boot/epoch offset)
-    // share it and stay aligned when their traces are merged.
+    // The base is taken from the wall clock when the timer starts, so ts is at most ~30 days plus the
+    // trace length however long the host has been up (epoch_start_time_ alone would keep the uptime
+    // in ts). It is a multiple of kTraceTsBaseAlignNs so processes of one run share it and stay
+    // aligned when merged. An event older than the base (recorded before the timer started) gets a
+    // negative ts.
     static double GetEpochTimeInUs(uint64_t systime) {
-        uint64_t t = epoch_start_time_ + systime - TraceTsBaseNs();
-        uint64_t us = t / 1000;
-        uint64_t ns = t % 1000;
-        return double(us) + (double(ns) * 0.001);
+        int64_t t = int64_t(epoch_start_time_ + systime) - int64_t(TraceTsBaseNs());
+        bool neg = t < 0;
+        uint64_t m = neg ? uint64_t(-t) : uint64_t(t);
+        uint64_t us = m / 1000;
+        uint64_t ns = m % 1000;
+        double v = double(us) + (double(ns) * 0.001);
+        return neg ? -v : v;
     }
 
     // The metadata event every Chrome JSON trace carries so absolute time can be recovered:
@@ -93,8 +106,9 @@ public:
     }
 
     // Base subtracted from every trace "ts", in ns since the Unix epoch.
+    // Fixed once per process (see InitTraceTsBase), 0 until the timer has started.
     static uint64_t TraceTsBaseNs() {
-        return (epoch_start_time_ / kTraceTsBaseAlignNs) * kTraceTsBaseAlignNs;
+        return trace_ts_base_ns_;
     }
 
     static double GetTimeInUs(uint64_t systime) {
@@ -169,6 +183,7 @@ private:
     static constexpr const char* kTraceTsBaseEventName = "trace_ts_base_ns";
     static constexpr uint64_t kTraceTsBaseAlignNs = 30ULL * 24 * 3600 * 1000000000ULL;  // 30 days
     inline static uint64_t epoch_start_time_ = 0;
+    inline static uint64_t trace_ts_base_ns_ = 0;
     inline static int64_t boot_monotonic_raw_time_diff_ = 0;
     inline static int64_t tai_monotonic_raw_time_diff_ = 0;
 #if defined(_WIN32)

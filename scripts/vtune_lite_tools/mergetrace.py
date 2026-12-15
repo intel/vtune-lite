@@ -125,6 +125,13 @@ def RealignEvents(events, from_base_ns, to_base_ns):
         if e.get("ph") == "M" and e.get("name") == TS_BASE_EVENT:
             e["args"]["base_ns"] = to_base_ns
 
+def WriteEvents(ofp, events):
+    """Append events to the open output as comma-terminated lines; True if any were written."""
+    for e in events:
+        ofp.write(json.dumps(e))
+        ofp.write(',\n')
+    return len(events) > 0
+
 def merge_trace_files(input_files, output_file):
     """
     Merge multiple vtune-lite JSON files into a single output file.
@@ -141,7 +148,8 @@ def merge_trace_files(input_files, output_file):
             ofp.write('{\n')
             ofp.write('"traceEvents": [\n')
             has_events = False
-            target_base = None  # the first file's base; files with another base are realigned to it
+            target_base = None  # the first based file's base; files with another base are realigned to it
+            pending_legacy = []  # metadata-less (absolute ts) events seen before any base is known
 
             for i in range(0, len(input_files)):
                 fsize = os.stat(input_files[i]).st_size
@@ -183,16 +191,28 @@ def merge_trace_files(input_files, output_file):
                             print("File " + input_files[i] + " is modified with proper closing tags added")
 
                     if 'traceEvents' in data:
-                        base = GetTsBaseNs(data['traceEvents'])
-                        if base is not None:
+                        events = data['traceEvents']
+                        base = GetTsBaseNs(events)
+                        if base is None:
+                            # A legacy trace carries absolute ts, i.e. base 0. Next to a based trace
+                            # it must be realigned too, or it lands an epoch away from it.
                             if target_base is None:
-                                target_base = base
-                            elif base != target_base:
-                                RealignEvents(data['traceEvents'], base, target_base)
-                        for e in data['traceEvents']:
-                            ofp.write(json.dumps(e))
-                            ofp.write(',\n')
-                            has_events = True
+                                pending_legacy.append(events)  # target not known yet
+                                continue
+                            RealignEvents(events, 0, target_base)
+                        elif target_base is None:
+                            target_base = base
+                            for held in pending_legacy:
+                                RealignEvents(held, 0, target_base)
+                                has_events |= WriteEvents(ofp, held)
+                            pending_legacy = []
+                        elif base != target_base:
+                            RealignEvents(events, base, target_base)
+                        has_events |= WriteEvents(ofp, events)
+
+            # only legacy inputs (no base anywhere): merged as they are
+            for held in pending_legacy:
+                has_events |= WriteEvents(ofp, held)
 
             if has_events:
                 pos = ofp.tell() - 2  # undo last ',\n'

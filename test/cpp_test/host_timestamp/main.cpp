@@ -55,10 +55,24 @@ int main(int argc, char *argv[]) {
         uint64_t sys = UniTimer::GetHostTimestamp() + off;
         uint64_t abs_ns = UniTimer::GetEpochTime(sys);
         double ts_us = UniTimer::GetEpochTimeInUs(sys);
-        double expect_ns = double(abs_ns - base_ns);
+        double expect_ns = double(int64_t(abs_ns) - int64_t(base_ns));
         double got_ns = ts_us * 1000.0;
         if (ts_us > 1e13 || got_ns - expect_ns > 0.5 || expect_ns - got_ns > 0.5) {
             std::cout << "ERROR: ts " << ts_us << " us is not ns-exact (expected " << expect_ns << " ns, got " << got_ns << ")" << std::endl;
+            ret = -1;
+        }
+    }
+    // The base is pinned to the wall clock at start, so ts stays small however long the host was up
+    // (<= 30 days of base slack), and an event older than the base gets a negative ts.
+    {
+        double now_us = UniTimer::GetEpochTimeInUs(UniTimer::GetHostTimestamp());
+        if (now_us < 0 || now_us > 31.0 * 24 * 3600 * 1e6) {
+            std::cout << "ERROR: ts " << now_us << " us is not within one base period of the base" << std::endl;
+            ret = -1;
+        }
+        double before = UniTimer::GetEpochTimeInUs(UniTimer::GetHostTimestamp() - 40ULL * 24 * 3600 * 1000000000ULL);
+        if (before >= 0) {
+            std::cout << "ERROR: event older than the base should have a negative ts, got " << before << std::endl;
             ret = -1;
         }
     }

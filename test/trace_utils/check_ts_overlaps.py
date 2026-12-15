@@ -75,7 +75,7 @@ def main():
     print(f"rounding-induced overlaps (Perfetto double/256ns): {len(rounding)}")
     for title, lst in (("real", real), ("rounding", rounding)):
         for p, c in lst[:a.show]:
-            print(f"  [{title}] {p['name']} ts={p['ts']} dur={p['dur']}  vs  {c['name']} ts={c['ts']} dur={c['dur']}")
+            print(f"  [{title}] {p.get('name', '<unnamed>')} ts={p['ts']} dur={p['dur']}  vs  {c.get('name', '<unnamed>')} ts={c['ts']} dur={c['dur']}")
     return 1 if rounding else 0
 
 
