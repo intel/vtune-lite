@@ -72,13 +72,18 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
 * The metrics server (`vtune-lite-perfmetrics` with a web view) and the Bokeh
   dashboard bind to **`localhost`** only and never to all interfaces. To view
   from another machine, tunnel the port (e.g. `ssh -L 8000:localhost:8000`)
-  rather than changing the bind address. Reports and dashboard sessions do
-  not authenticate local users. Another account sharing the network namespace
-  can read profiling data while either service runs; use a trusted or isolated
-  host and stop the service when finished. For a headless viewer,
+  rather than changing the bind address. The private start page authorizes
+  one browser profile using a one-time secret in a URL fragment. Over HTTPS
+  the browser exchanges it for a per-launch `Secure`, `HttpOnly` cookie scoped
+  to a random path. That path is kept in origin-scoped browser storage; neither
+  credential is embedded in the capture or needed in a plaintext redirect.
+  The backend requires both for reports, dashboard sessions and WebSockets,
+  even on its ephemeral port. This is proof of possession, not an OS username
+  check: protect the start page and browser profile. For a headless viewer,
   forward the trace port (9001) as well as the metrics port (8000) and copy
   the printed private `start.html` file securely to the browser machine.
-  `localhost` kernel links open directly for the lifetime of the service.
+  Use the authorized browser profile for `localhost` metrics links; restarting
+  the server invalidates the previous credentials.
   Only the local file URI, not the private trace URL, is passed to the browser
   launcher. The pages live in a fresh `vtune-lite-view-*` directory directly
   under your home so browsers with a private temporary directory can read

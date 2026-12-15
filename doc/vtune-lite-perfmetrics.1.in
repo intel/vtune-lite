@@ -147,6 +147,8 @@ and process the metrics files in it.
 Serve per-kernel metrics over HTTPS on localhost:8000. For compatibility,
 HTTP GET and HEAD requests receive a temporary redirect to the same path and
 query on https://localhost:8000. No metrics are sent in the HTTP response.
+Both server modes authorize the browser through a private, one-use startup page.
+Open trace links in that same browser profile; an unauthenticated client receives no report.
 .TP
 .BR \-p ", " \-\-https
 Start the same server over HTTPS for per-kernel links in new recordings.

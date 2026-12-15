@@ -37,7 +37,7 @@ import re
 if __package__ in (None, ""):
     sys.path.insert(0, osp.dirname(osp.dirname(osp.abspath(__file__))))
 from vtune_lite_tools import perfmetrics as apm
-from vtune_lite_tools import metrics_access
+from vtune_lite_tools import metrics_session
 
 
 # ── Startup arguments (bokeh serve --args --csv PATH) ─────────────────────────
@@ -1213,9 +1213,10 @@ from bokeh.application.handlers.script import ScriptHandler
 from bokeh.core.validation import silence
 from bokeh.core.validation.warnings import EMPTY_LAYOUT
 from bokeh.server.server import Server
+from bokeh.server.auth_provider import AuthProvider
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
-from tornado.web import OutputTransform, RequestHandler
+from tornado.web import HTTPError, OutputTransform, RequestHandler
 
 
 APP = "perfdashboard"           # name of the dashboard application
@@ -1256,25 +1257,60 @@ class KernelLinkHandler(MetricsHandler):
     # (MetricsLink in src/chromelogger.h), to the dashboard. Host and device are not
     # forwarded: the dashboard serves one process's metrics file.
     def get(self, host, device, pid, kernel_id, instance):
+        require_metrics_session(self)
         for value in (device, pid, kernel_id, instance):
             if not value.isascii() or not value.isdigit():
                 self.set_status(400)
                 self.finish("Missing or invalid id in the metrics link")
                 return
         query = urlencode({"gid": instance, "pid": pid, "kernel_id": kernel_id})
-        self.redirect(ROUTE + "?" + query)
+        self.redirect(self.settings["metrics_route"] + "?" + query)
 
 
 class LegacyKernelLinkHandler(MetricsHandler):
     # A link written before the ids (UNITRACEI-203), /<kernel name>/<instance>[/<device>]:
     # the dashboard then finds the kernel by name, as it did.
     def get(self, kernel_name, instance, device=None):
+        require_metrics_session(self)
         if not instance.isascii() or not instance.isdigit():
             self.set_status(400)
             self.finish("Missing or invalid kernel instance id")
             return
         query = urlencode({"gid": instance, "kernel": kernel_name.strip('"')})
-        self.redirect(ROUTE + "?" + query)
+        self.redirect(self.settings["metrics_route"] + "?" + query)
+
+
+def require_metrics_session(handler):
+    session = handler.settings["metrics_session"]
+    if not session.allowed(handler.request.path, handler.request.headers.get("Cookie", "")):
+        raise HTTPError(403)
+
+
+class MetricsAuth(AuthProvider):
+    login_url = "/_session"
+
+    @property
+    def get_user_async(self):
+        return self.authorize
+
+    async def authorize(self, handler):
+        require_metrics_session(handler)
+        return "viewer"
+
+
+class SessionPage(MetricsHandler):
+    def get(self):
+        self.set_status(200 if self.request.path == "/_session" else 403)
+        self.write(metrics_session.PAGE)
+
+    def post(self):
+        session = self.settings["metrics_session"]
+        cookie = session.redeem(self.request.headers.get("X-VTune-Start", ""), self.request.headers.get("Origin")) \
+            if self.request.path == "/_session" else None
+        if not cookie:
+            raise HTTPError(403)
+        self.set_header("Set-Cookie", cookie)
+        self.write(session.prefix)
 
 
 class MetricsResponseHeaders(OutputTransform):
@@ -1284,7 +1320,7 @@ class MetricsResponseHeaders(OutputTransform):
         return status_code, headers, chunk
 
 
-def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfile=None, public_port=None):
+def create_server(args, io_loop=None, port=DEFAULT_PORT, *, session, certfile=None, keyfile=None, public_port=None):
     warnings.filterwarnings(
         "ignore", message=r"^reference already known '[^']+'$", category=BokehUserWarning,
     )
@@ -1298,8 +1334,16 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfi
     if args.eustall or apm.ScanFirstHeader(args.input)[1] == "stall":
         arguments.append("--eustall")
     handler = ScriptHandler(filename=script, argv=arguments)
+    prefix = session.prefix
+    patterns = [
+        (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
+        (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
+        (r"/(?!static/).*", SessionPage),
+    ]
     return Server(
-        {ROUTE: Application(handler)},
+        {prefix + ROUTE: Application(handler)},
+        metrics_route=prefix + ROUTE, metrics_session=session,
+        auth_provider=MetricsAuth(), exclude_cookies=["vtl_session"], exclude_headers=["Cookie"],
         transforms=[MetricsResponseHeaders],
         log_function=lambda h: logging.getLogger(__name__).debug(
             "%s %s", h.request.method, h.get_status()),
@@ -1310,10 +1354,7 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT, *, certfile=None, keyfi
         http_server_kwargs={"ssl_options": apm.metrics_server_tls_context(certfile, keyfile)} if certfile else None,
         session_token_expiration=3600,
         allow_websocket_origin=[f"localhost:{public_port or port}", f"127.0.0.1:{public_port or port}"],
-        extra_patterns=[
-            (rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
-            (rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
-        ],
+        extra_patterns=patterns,
     )
 
 
@@ -1324,9 +1365,10 @@ def run_server(args, port=DEFAULT_PORT):
     server = None
     try:
         redirect = not args.https
+        session = metrics_session.Session(port)
         with apm.metrics_certificate(args.certificate, args.key) as (cert, tls_key):
             server = create_server(args, io_loop=loop, port=0 if redirect else port,
-                                   certfile=cert, keyfile=tls_key, public_port=port)
+                                   certfile=cert, keyfile=tls_key, public_port=port, session=session)
             client_tls = ssl.create_default_context()
             client_tls.load_verify_locations(cafile=cert)
         server.start()
@@ -1335,9 +1377,9 @@ def run_server(args, port=DEFAULT_PORT):
         directory = os.environ.pop("VTUNE_LITE_VIEW_PRIVATE_DIR", None)
         with metrics_redirect(server.port, port) if redirect else nullcontext():
             print(f"Server ready at {dashboard_url(port, https=True)}", flush=True)
-            with metrics_access.open_trace_page(route, directory=directory) if route else nullcontext():
+            with session.launch(route, directory, dashboard=True):
                 if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
-                    loop.run_in_executor(None, lambda: prewarm_session(port, tls_context=client_tls))
+                    loop.run_in_executor(None, lambda: prewarm_session(port, tls_context=client_tls, session=session))
                 loop.start()
     except KeyboardInterrupt:
         pass
@@ -1406,16 +1448,15 @@ def start_server_process(metrics, trace=None, eustall=False,
     return None
 
 
-def prewarm_session(port=DEFAULT_PORT, timeout=60, *, tls_context=None):
+def prewarm_session(port=DEFAULT_PORT, timeout=60, *, tls_context, session):
     """Best-effort background warm-up; opening the trace does not wait for it."""
     try:
         # Connect directly: never forward the local request to a proxy or redirect.
-        from http.client import HTTPConnection, HTTPSConnection
+        from http.client import HTTPSConnection
         from contextlib import closing
-        connection = (HTTPSConnection("localhost", port, timeout=timeout, context=tls_context)
-                      if tls_context else HTTPConnection("127.0.0.1", port, timeout=timeout))
+        connection = HTTPSConnection("localhost", port, timeout=timeout, context=tls_context)
         with closing(connection) as conn:
-            conn.request("GET", ROUTE)
+            conn.request("GET", session.prefix + ROUTE, headers={"Cookie": "vtl_session=" + session.cookie})
             conn.getresponse().read()
     # best-effort cache pre-warm of our own server
     except Exception:  # nosec B110
