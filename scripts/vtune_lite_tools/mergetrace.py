@@ -8,6 +8,7 @@ import os
 import sys
 import argparse
 import json
+import tempfile
 import math
 import shutil
 from pathlib import Path
@@ -149,7 +150,7 @@ def merge_trace_files(input_files, output_file):
             ofp.write('"traceEvents": [\n')
             has_events = False
             target_base = None  # the first based file's base; files with another base are realigned to it
-            pending_legacy = []  # metadata-less (absolute ts) events seen before any base is known
+            pending_legacy = tempfile.TemporaryFile(mode='w+')  # JSON lines of metadata-less (absolute ts) events seen before any base is known; on disk to keep memory at one input
 
             for i in range(0, len(input_files)):
                 fsize = os.stat(input_files[i]).st_size
@@ -197,22 +198,29 @@ def merge_trace_files(input_files, output_file):
                             # A legacy trace carries absolute ts, i.e. base 0. Next to a based trace
                             # it must be realigned too, or it lands an epoch away from it.
                             if target_base is None:
-                                pending_legacy.append(events)  # target not known yet
+                                for e in events:
+                                    pending_legacy.write(json.dumps(e) + '\n')
                                 continue
                             RealignEvents(events, 0, target_base)
                         elif target_base is None:
                             target_base = base
-                            for held in pending_legacy:
+                            pending_legacy.seek(0)
+                            for line in pending_legacy:
+                                held = [json.loads(line)]
                                 RealignEvents(held, 0, target_base)
                                 has_events |= WriteEvents(ofp, held)
-                            pending_legacy = []
+                            pending_legacy.seek(0)
+                            pending_legacy.truncate()
                         elif base != target_base:
                             RealignEvents(events, base, target_base)
                         has_events |= WriteEvents(ofp, events)
 
             # only legacy inputs (no base anywhere): merged as they are
-            for held in pending_legacy:
-                has_events |= WriteEvents(ofp, held)
+            pending_legacy.seek(0)
+            for line in pending_legacy:
+                ofp.write(line.rstrip('\n') + ',\n')
+                has_events = True
+            pending_legacy.close()
 
             if has_events:
                 pos = ofp.tell() - 2  # undo last ',\n'
