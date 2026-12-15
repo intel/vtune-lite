@@ -10,6 +10,7 @@
 #include "utils/utils.h"
 #include <chrono>
 #include <iostream>
+#include <string>
 
 class UniTimer {
 public:
@@ -81,6 +82,14 @@ public:
         uint64_t us = t / 1000;
         uint64_t ns = t % 1000;
         return double(us) + (double(ns) * 0.001);
+    }
+
+    // The metadata event every Chrome JSON trace carries so absolute time can be recovered:
+    // wall-clock ns = base_ns + ts_us * 1000. vtune-lite-mergetrace reads it to realign files
+    // whose bases differ (e.g. ranks started on opposite sides of a base boundary).
+    static std::string TraceTsBaseMetadataJson(uint64_t pid) {
+        return std::string("{\"ph\": \"M\", \"name\": \"") + kTraceTsBaseEventName + "\", \"pid\": " +
+               std::to_string(pid) + ", \"args\": {\"base_ns\": " + std::to_string(TraceTsBaseNs()) + "}}";
     }
 
     // Base subtracted from every trace "ts", in ns since the Unix epoch.
@@ -157,6 +166,7 @@ public:
 #endif /* _WIN32 */
     }
 private:
+    static constexpr const char* kTraceTsBaseEventName = "trace_ts_base_ns";
     static constexpr uint64_t kTraceTsBaseAlignNs = 30ULL * 24 * 3600 * 1000000000ULL;  // 30 days
     inline static uint64_t epoch_start_time_ = 0;
     inline static int64_t boot_monotonic_raw_time_diff_ = 0;

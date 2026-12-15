@@ -5,6 +5,8 @@
 // =============================================================
 
 #include <chrono>
+#include <cmath>
+#include <string>
 #include <thread>
 #include <iostream>
 #include "unitimer.h"
@@ -67,6 +69,24 @@ int main(int argc, char *argv[]) {
         double m_ts = UniTimer::GetEpochTimeInUs(sys + 2250);
         if (b_end > m_ts) {
             std::cout << "ERROR: adjacent slices overlap by " << (b_end - m_ts) * 1000 << " ns" << std::endl;
+            ret = -1;
+        }
+    }
+
+    // The base metadata event: valid JSON-ish shape, base equals TraceTsBaseNs(), and absolute
+    // time is recoverable as base_ns + ts_us * 1000.
+    {
+        std::string meta = UniTimer::TraceTsBaseMetadataJson(42);
+        std::string want = "\"base_ns\": " + std::to_string(base_ns) + "}";
+        if (meta.find("\"name\": \"trace_ts_base_ns\"") == std::string::npos || meta.find("\"ph\": \"M\"") == std::string::npos ||
+            meta.find("\"pid\": 42") == std::string::npos || meta.find(want) == std::string::npos) {
+            std::cout << "ERROR: bad trace_ts_base_ns metadata: " << meta << std::endl;
+            ret = -1;
+        }
+        uint64_t sys = UniTimer::GetHostTimestamp();
+        double recovered_ns = double(base_ns) + UniTimer::GetEpochTimeInUs(sys) * 1000.0;
+        if (std::abs(recovered_ns - double(UniTimer::GetEpochTime(sys))) > 512.0 /* double(1.8e18) ulp */) {
+            std::cout << "ERROR: base_ns + ts does not recover the wall clock" << std::endl;
             ret = -1;
         }
     }

@@ -102,6 +102,29 @@ def ParseFiniteFloat(text):
         raise ValueError(f"{text} does not fit a float")
     return value
 
+TS_BASE_EVENT = "trace_ts_base_ns"
+
+def GetTsBaseNs(events):
+    """The base (ns since the Unix epoch) a trace's "ts" values are relative to, from its
+    trace_ts_base_ns metadata event, or None for traces written before it existed."""
+    for e in events:
+        if e.get("ph") == "M" and e.get("name") == TS_BASE_EVENT:
+            base = e.get("args", {}).get("base_ns")
+            if isinstance(base, int):
+                return base
+    return None
+
+def RealignEvents(events, from_base_ns, to_base_ns):
+    """Re-express every "ts" (us) relative to to_base_ns instead of from_base_ns, and
+    update the base metadata. Whole-microsecond multiples of the base shift are exact;
+    the result is rounded to the ns to drop float noise."""
+    shift_us = (from_base_ns - to_base_ns) / 1000.0
+    for e in events:
+        if "ts" in e and isinstance(e["ts"], (int, float)):
+            e["ts"] = round(e["ts"] + shift_us, 3)
+        if e.get("ph") == "M" and e.get("name") == TS_BASE_EVENT:
+            e["args"]["base_ns"] = to_base_ns
+
 def merge_trace_files(input_files, output_file):
     """
     Merge multiple vtune-lite JSON files into a single output file.
@@ -118,6 +141,7 @@ def merge_trace_files(input_files, output_file):
             ofp.write('{\n')
             ofp.write('"traceEvents": [\n')
             has_events = False
+            target_base = None  # the first file's base; files with another base are realigned to it
 
             for i in range(0, len(input_files)):
                 fsize = os.stat(input_files[i]).st_size
@@ -159,6 +183,12 @@ def merge_trace_files(input_files, output_file):
                             print("File " + input_files[i] + " is modified with proper closing tags added")
 
                     if 'traceEvents' in data:
+                        base = GetTsBaseNs(data['traceEvents'])
+                        if base is not None:
+                            if target_base is None:
+                                target_base = base
+                            elif base != target_base:
+                                RealignEvents(data['traceEvents'], base, target_base)
                         for e in data['traceEvents']:
                             ofp.write(json.dumps(e))
                             ofp.write(',\n')

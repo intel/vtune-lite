@@ -1429,6 +1429,7 @@ static void DumpKmdTraceData(std::string& raw_data_file) {
   }
 
   oskmd_logger->Log(str);
+  oskmd_logger->Log(",\n" + UniTimer::TraceTsBaseMetadataJson(0));
 
   KmdEvent event;
   while (ReadKmdEvent(inf, event)) {
