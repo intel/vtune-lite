@@ -2006,6 +2006,7 @@ class ChromeLogger {
       str += host_proc_name + "\"}}";
 
       logger_->Log(str);
+      logger_->Log(",\n" + UniTimer::TraceTsBaseMetadataJson(utils::GetPid()));
       emitHostThreadTrackHeader(utils::GetPid(), utils::GetTid(), nullptr);
       logger_->SetEmptyPosition();
     }

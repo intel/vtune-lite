@@ -75,6 +75,43 @@ class MergetraceCliTest(unittest.TestCase):
         merged = json.loads((self.root / "all.json").read_text())
         self.assertEqual(len(merged["traceEvents"]), 2)
 
+    def test_json_inputs_with_different_ts_bases_are_realigned(self):
+        # UNITRACEI-332: ts is relative to a per-file base; the same instant must get the same ts.
+        day = 30 * 24 * 3600 * 10**9
+        meta = lambda b: {"ph": "M", "name": "trace_ts_base_ns", "pid": 1, "args": {"base_ns": b}}
+        a = [meta(5 * day), {"ph": "X", "name": "a", "ts": 10.5, "dur": 1, "pid": 1, "tid": 1}]
+        # same instant as a's event, expressed against the base one period earlier
+        b = [meta(4 * day), {"ph": "X", "name": "b", "ts": 10.5 + day / 1000.0, "dur": 1, "pid": 2, "tid": 2}]
+        (self.root / "a.json").write_text(json.dumps({"traceEvents": a}))
+        (self.root / "b.json").write_text(json.dumps({"traceEvents": b}))
+        self.assertEqual(run_cli([str(self.root / "a.json"), str(self.root / "b.json"), "-o", "all.json"]), 0)
+        ev = json.loads((self.root / "all.json").read_text())["traceEvents"]
+        xs = {e["name"]: e["ts"] for e in ev if e["ph"] == "X"}
+        self.assertEqual(xs["a"], xs["b"])
+        self.assertTrue(all(e["args"]["base_ns"] == 5 * day for e in ev if e["ph"] == "M"))
+
+    def test_legacy_and_based_inputs_are_aligned_in_either_order(self):
+        # a legacy trace has absolute ts (base 0); it must meet a based trace on the same axis
+        base = 5 * 30 * 24 * 3600 * 10**9
+        meta = {"ph": "M", "name": "trace_ts_base_ns", "pid": 1, "args": {"base_ns": base}}
+        based = [meta, {"ph": "X", "name": "new", "ts": 10.5, "dur": 1, "pid": 1, "tid": 1}]
+        legacy = [{"ph": "X", "name": "old", "ts": base / 1000.0 + 10.5, "dur": 1, "pid": 2, "tid": 2}]
+        (self.root / "n.json").write_text(json.dumps({"traceEvents": based}))
+        (self.root / "l.json").write_text(json.dumps({"traceEvents": legacy}))
+        for order in (("n.json", "l.json"), ("l.json", "n.json")):
+            argv = [str(self.root / f) for f in order] + ["-o", "all.json"]
+            self.assertEqual(run_cli(argv), 0)
+            ev = json.loads((self.root / "all.json").read_text())["traceEvents"]
+            xs = {e["name"]: e["ts"] for e in ev if e["ph"] == "X"}
+            self.assertEqual(xs["old"], xs["new"])
+            self.assertEqual(len(ev), 3)
+
+    def test_json_inputs_without_ts_base_are_left_alone(self):
+        ev = [{"ph": "X", "name": "k", "ts": 7.25, "dur": 1, "pid": 1, "tid": 1}]
+        (self.root / "a.json").write_text(json.dumps({"traceEvents": ev}))
+        self.assertEqual(run_cli([str(self.root / "a.json"), "-o", "all.json"]), 0)
+        self.assertEqual(json.loads((self.root / "all.json").read_text())["traceEvents"][0]["ts"], 7.25)
+
 
 if __name__ == "__main__":
     unittest.main()

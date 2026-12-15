@@ -56,10 +56,13 @@ def load_trace(filename):
   kernels = {}  # device pid -> [(start, end)]
   signals = []  # [(start, end)]
   epoch_signal_us = []
+  base_ns = 0  # trace "ts" is relative to this; legacy traces carry no base and are absolute
   for e in events:
     ph = e.get("ph")
     if ph == "M" and e.get("name") == "process_name":
       process_names[e["pid"]] = e["args"]["name"]
+    elif ph == "M" and e.get("name") == "trace_ts_base_ns":
+      base_ns = e["args"]["base_ns"]
     elif ph == "X":
       name = e.get("name", "")
       if e.get("cat") == "gpu_op" and name.startswith(KERNEL_NAME):
@@ -71,7 +74,8 @@ def load_trace(filename):
   for pid in kernels:
     kernels[pid].sort()
   signals.sort()
-  epoch_signal_us.sort()
+  # the app's epoch_signal is absolute wall-clock ns: put it on the trace's time base
+  epoch_signal_us = sorted(t - base_ns / 1000.0 for t in epoch_signal_us)
   return {process_names.get(pid, str(pid)): v for pid, v in kernels.items()}, signals, epoch_signal_us
 
 

@@ -8,6 +8,7 @@ import os
 import sys
 import argparse
 import json
+import tempfile
 import math
 import shutil
 from pathlib import Path
@@ -102,6 +103,36 @@ def ParseFiniteFloat(text):
         raise ValueError(f"{text} does not fit a float")
     return value
 
+TS_BASE_EVENT = "trace_ts_base_ns"
+
+def GetTsBaseNs(events):
+    """The base (ns since the Unix epoch) a trace's "ts" values are relative to, from its
+    trace_ts_base_ns metadata event, or None for traces written before it existed."""
+    for e in events:
+        if e.get("ph") == "M" and e.get("name") == TS_BASE_EVENT:
+            base = e.get("args", {}).get("base_ns")
+            if isinstance(base, int):
+                return base
+    return None
+
+def RealignEvents(events, from_base_ns, to_base_ns):
+    """Re-express every "ts" (us) relative to to_base_ns instead of from_base_ns, and
+    update the base metadata. Whole-microsecond multiples of the base shift are exact;
+    the result is rounded to the ns to drop float noise."""
+    shift_us = (from_base_ns - to_base_ns) / 1000.0
+    for e in events:
+        if "ts" in e and isinstance(e["ts"], (int, float)):
+            e["ts"] = round(e["ts"] + shift_us, 3)
+        if e.get("ph") == "M" and e.get("name") == TS_BASE_EVENT:
+            e["args"]["base_ns"] = to_base_ns
+
+def WriteEvents(ofp, events):
+    """Append events to the open output as comma-terminated lines; True if any were written."""
+    for e in events:
+        ofp.write(json.dumps(e))
+        ofp.write(',\n')
+    return len(events) > 0
+
 def merge_trace_files(input_files, output_file):
     """
     Merge multiple vtune-lite JSON files into a single output file.
@@ -118,6 +149,8 @@ def merge_trace_files(input_files, output_file):
             ofp.write('{\n')
             ofp.write('"traceEvents": [\n')
             has_events = False
+            target_base = None  # the first based file's base; files with another base are realigned to it
+            pending_legacy = tempfile.TemporaryFile(mode='w+')  # JSON lines of metadata-less (absolute ts) events seen before any base is known; on disk to keep memory at one input
 
             for i in range(0, len(input_files)):
                 fsize = os.stat(input_files[i]).st_size
@@ -159,10 +192,35 @@ def merge_trace_files(input_files, output_file):
                             print("File " + input_files[i] + " is modified with proper closing tags added")
 
                     if 'traceEvents' in data:
-                        for e in data['traceEvents']:
-                            ofp.write(json.dumps(e))
-                            ofp.write(',\n')
-                            has_events = True
+                        events = data['traceEvents']
+                        base = GetTsBaseNs(events)
+                        if base is None:
+                            # A legacy trace carries absolute ts, i.e. base 0. Next to a based trace
+                            # it must be realigned too, or it lands an epoch away from it.
+                            if target_base is None:
+                                for e in events:
+                                    pending_legacy.write(json.dumps(e) + '\n')
+                                continue
+                            RealignEvents(events, 0, target_base)
+                        elif target_base is None:
+                            target_base = base
+                            pending_legacy.seek(0)
+                            for line in pending_legacy:
+                                held = [json.loads(line)]
+                                RealignEvents(held, 0, target_base)
+                                has_events |= WriteEvents(ofp, held)
+                            pending_legacy.seek(0)
+                            pending_legacy.truncate()
+                        elif base != target_base:
+                            RealignEvents(events, base, target_base)
+                        has_events |= WriteEvents(ofp, events)
+
+            # only legacy inputs (no base anywhere): merged as they are
+            pending_legacy.seek(0)
+            for line in pending_legacy:
+                ofp.write(line.rstrip('\n') + ',\n')
+                has_events = True
+            pending_legacy.close()
 
             if has_events:
                 pos = ofp.tell() - 2  # undo last ',\n'
