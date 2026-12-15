@@ -36,6 +36,102 @@ from vtune_lite_tools.perfdashboard import (check_port_available, create_server,
 
 
 class CertificateRegistrationTest(unittest.TestCase):
+    def test_only_exact_generated_leaf_retries_failed_import(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(analyzeperfmetrics, "_register_generated_certificate", side_effect=[False, True]) as trust:
+            with analyzeperfmetrics.metrics_certificate() as pair:
+                cert, key = map(Path, pair)
+                original = cert.read_bytes()
+            with analyzeperfmetrics.metrics_certificate(*pair):
+                self.assertEqual(trust.call_count, 1)
+            analyzeperfmetrics.GenerateSelfSignedCertificate(cert, key, reuse_key=True)
+            with analyzeperfmetrics.metrics_certificate():
+                self.assertEqual(trust.call_count, 1)
+            cert.write_bytes(original)
+            with analyzeperfmetrics.metrics_certificate():
+                self.assertEqual(trust.call_count, 2)
+                trust.assert_called_with(cert)
+            with analyzeperfmetrics.metrics_certificate():
+                self.assertEqual(trust.call_count, 2)
+
+    def test_expired_leaf_replaced_before_registration_succeeds(self):
+        from datetime import timedelta
+        from cryptography import x509
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(analyzeperfmetrics, "_register_generated_certificate", side_effect=[True, False, True]) as trust:
+            with analyzeperfmetrics.metrics_certificate() as pair:
+                cert, key = map(Path, pair)
+                original_key = key.read_bytes()
+                expiry = x509.load_pem_x509_certificate(cert.read_bytes()).not_valid_after_utc
+            with patch.object(analyzeperfmetrics, "_utc_now", return_value=expiry + timedelta(days=1)):
+                with analyzeperfmetrics.metrics_certificate():
+                    renewed = cert.read_bytes()
+                    leaf = x509.load_pem_x509_certificate(renewed)
+                    self.assertLessEqual(leaf.not_valid_before_utc, analyzeperfmetrics._utc_now())
+                    self.assertGreater(leaf.not_valid_after_utc, analyzeperfmetrics._utc_now())
+                    self.assertEqual(key.read_bytes(), original_key)
+                    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*pair)
+                with analyzeperfmetrics.metrics_certificate():
+                    trust.assert_called_with(cert)
+                    self.assertEqual(trust.call_count, 3)
+                    self.assertEqual(cert.read_bytes(), renewed)
+                with analyzeperfmetrics.metrics_certificate():
+                    self.assertEqual(trust.call_count, 3)
+
+    def test_enrollment_rejects_missing_extensions_and_invalid_signature(self):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from vtune_lite_tools.metrics_access import tls_directory
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(analyzeperfmetrics, "_register_generated_certificate") as trust:
+            parent = tls_directory()
+            cert, key = parent / "localhost.crt", parent / "localhost.key"
+            analyzeperfmetrics.GenerateSelfSignedCertificate(cert, key)
+            if os.name == "posix":
+                key.chmod(0o600)
+            leaf = x509.load_pem_x509_certificate(cert.read_bytes())
+            der = leaf.public_bytes(serialization.Encoding.DER)
+            broken = ssl.DER_cert_to_PEM_cert(der[:-1] + bytes([der[-1] ^ 1])).encode("ascii")
+            private = serialization.load_pem_private_key(key.read_bytes(), password=None)
+            no_extensions = (x509.CertificateBuilder().subject_name(leaf.subject).issuer_name(leaf.issuer)
+                             .public_key(leaf.public_key()).serial_number(leaf.serial_number)
+                             .not_valid_before(leaf.not_valid_before_utc).not_valid_after(leaf.not_valid_after_utc)
+                             .sign(private, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+            for pem in (broken, no_extensions):
+                cert.write_bytes(pem)
+                with self.assertRaisesRegex(ValueError, "self-signed localhost"), \
+                        analyzeperfmetrics.metrics_certificate(enroll=True):
+                    self.fail("enrolled invalid certificate")
+                self.assertFalse(list(parent.glob("renew-*")))
+            trust.assert_not_called()
+            with patch.dict(sys.modules, {"cryptography": None}), \
+                    self.assertRaisesRegex(ImportError, "install.*--certificate"), \
+                    analyzeperfmetrics.metrics_certificate(enroll=True):
+                self.fail("enrolled without cryptography")
+
+    def test_publish_without_hardlinks_does_not_overwrite_existing_file(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(os, "link", side_effect=OSError("no hard links")):
+            source, existing = Path(home) / "key", Path(home) / "backup"
+            source.write_bytes(b"key data")
+            existing.write_bytes(b"older backup")
+            with self.assertRaises(FileExistsError):
+                analyzeperfmetrics._move_tls_file_exclusive(source, existing)
+            self.assertEqual(source.read_bytes(), b"key data")
+            self.assertEqual(existing.read_bytes(), b"older backup")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_restrictive_umask_allows_second_https_launch(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)), \
+                patch.object(analyzeperfmetrics, "_register_generated_certificate", return_value=True) as trust:
+            mask = os.umask(0o777)
+            try:
+                for _ in range(2):
+                    with analyzeperfmetrics.metrics_certificate() as pair:
+                        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(*pair)
+            finally:
+                os.umask(mask)
+            trust.assert_called_once()
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux NSS")
     def test_chromium_leaf_without_certutil(self):
         import ctypes
@@ -133,6 +229,33 @@ class CertificateRegistrationTest(unittest.TestCase):
 
 
 class BridgeTest(unittest.TestCase):
+    def test_pdf_bounds_handshake_before_wrapping_client(self):
+        server = object.__new__(analyzeperfmetrics._MetricsPDFServer)
+        client = MagicMock()
+        def handshake(connection, *, server_side):
+            connection.settimeout.assert_called_once_with(5)
+            self.assertTrue(server_side)
+            raise TimeoutError("handshake deadline")
+        server.tls_context = MagicMock()
+        server.tls_context.wrap_socket.side_effect = handshake
+        with patch.object(analyzeperfmetrics.HTTPServer, "get_request", return_value=(client, ("127.0.0.1", 1))):
+            with self.assertRaises(TimeoutError):
+                server.get_request()
+        client.close.assert_called_once()
+
+    def test_redirect_keeps_ipv4_when_ipv6_unavailable(self):
+        import errno
+        start = asyncio.start_server
+        async def ipv4_only(callback, host, port, **kwargs):
+            if host == "::1":
+                raise OSError(errno.EADDRNOTAVAIL, "IPv6 unavailable")
+            return await start(callback, host, port, **kwargs)
+        with patch.object(asyncio, "start_server", ipv4_only), patch.object(socket, "has_ipv6", True), \
+                metrics_redirect(0, 0) as port, contextlib.closing(http.client.HTTPConnection(
+                    "127.0.0.1", port, timeout=5)) as client:
+            client.request("GET", "/kernel/1")
+            self.assertEqual(client.getresponse().getheader("Location"), f"https://localhost:{port}/kernel/1")
+
     def setUp(self):
         if sys.platform in ("win32", "darwin"):
             registration = patch.object(analyzeperfmetrics, "_register_generated_certificate")
@@ -172,7 +295,7 @@ class BridgeTest(unittest.TestCase):
             with metrics_redirect(backend, 0) as public_port:
                 yield
 
-        class ProbeServer(analyzeperfmetrics.HTTPServer):
+        class ProbeServer(analyzeperfmetrics._MetricsPDFServer):
             def __init__(self, address, handler):
                 # Preserve the production bind address, but let the OS choose a free port.
                 super().__init__((address[0], 0), handler)
@@ -205,7 +328,7 @@ class BridgeTest(unittest.TestCase):
         metrics.get_device.return_value.get_device_data.return_value.shape = (1, 1)
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
                 patch("vtune_lite_tools.metrics_redirect.metrics_redirect", ephemeral_redirect), \
-                patch.object(analyzeperfmetrics, "HTTPServer", ProbeServer), patch.object(
+                patch.object(analyzeperfmetrics, "_MetricsPDFServer", ProbeServer), patch.object(
             analyzeperfmetrics, "HttpAnalyzePerfMetrics",
                         return_value=(None, io.BytesIO(b"test report"))) as render:
             analyzeperfmetrics.PerfMetricsHTTPServer(analyzeperfmetrics.ParseArguments(["--http", "metrics.csv"]), metrics)
@@ -223,7 +346,7 @@ class BridgeTest(unittest.TestCase):
                 real_generate(cert, key)
                 trust.write_bytes(Path(cert).read_bytes())
 
-            class LocalServer(analyzeperfmetrics.HTTPServer):
+            class LocalServer(analyzeperfmetrics._MetricsPDFServer):
                 def __init__(self, address, handler):
                     super().__init__((address[0], 0), handler)
                     self.timeout = 3
@@ -253,7 +376,7 @@ class BridgeTest(unittest.TestCase):
 
             metrics = MagicMock(is_eustall=False)
             metrics.get_device.return_value.get_device_data.return_value.shape = (1, 1)
-            with patch.object(analyzeperfmetrics, "HTTPServer", LocalServer), patch.object(
+            with patch.object(analyzeperfmetrics, "_MetricsPDFServer", LocalServer), patch.object(
                 analyzeperfmetrics, "GenerateSelfSignedCertificate", side_effect=generate
             ), patch.object(analyzeperfmetrics, "HttpAnalyzePerfMetrics", return_value=(None, io.BytesIO(b"report"))):
                 analyzeperfmetrics.PerfMetricsHTTPServer(
@@ -295,7 +418,7 @@ class BridgeTest(unittest.TestCase):
             finally:
                 os.umask(previous)
             (Path(home) / ".vtune_lite").chmod(0o755)
-            with self.assertRaises(PermissionError), analyzeperfmetrics.metrics_certificate():
+            with self.assertRaisesRegex(PermissionError, r"\.vtune_lite.*chmod 700"), analyzeperfmetrics.metrics_certificate():
                 self.fail("used an insecure existing TLS parent")
             with patch.object(Path, "home", return_value=Path(home) / "missing"), \
                     patch.object(analyzeperfmetrics, "GenerateSelfSignedCertificate") as generate:
@@ -308,6 +431,7 @@ class BridgeTest(unittest.TestCase):
         for missing in ("localhost.crt", "localhost.key"):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp, \
                     patch.object(Path, "home", return_value=Path(tmp)), \
+                    patch.object(os, "link", side_effect=OSError("filesystem does not support hard links")), \
                     patch.object(analyzeperfmetrics, "_register_generated_certificate", return_value=True) as register:
                 with analyzeperfmetrics.metrics_certificate() as pair:
                     cert, key = map(Path, pair)
@@ -418,8 +542,11 @@ class BridgeTest(unittest.TestCase):
             "vtune_lite_tools.perfdashboard.subprocess.Popen", return_value=proc
         ) as spawn, patch("vtune_lite_tools.perfdashboard.socket.create_connection"), patch(
             "vtune_lite_tools.perfdashboard.time.sleep"
-        ), patch("vtune_lite_tools.perfdashboard.prewarm_session") as prewarm, contextlib.redirect_stdout(output):
+        ), patch.object(analyzeperfmetrics, "metrics_certificate", return_value=contextlib.nullcontext(
+            ("localhost.crt", "localhost.key"))) as prepare, patch(
+            "vtune_lite_tools.perfdashboard.prewarm_session") as prewarm, contextlib.redirect_stdout(output):
             started = start_server_process("metrics.csv", trace="trace.json", eustall=True)
+        prepare.assert_called_once_with(None, None)
         self.assertIs(started, proc)
         check.assert_called_once_with(8000)
         prewarm.assert_not_called()
@@ -427,7 +554,8 @@ class BridgeTest(unittest.TestCase):
         command = spawn.call_args[0][0]
         self.assertEqual(command[1], str(Path(perfdashboard.__file__).resolve()))
         self.assertEqual(command[2:], [str(Path("metrics.csv").resolve()),
-                                       "--trace", str(Path("trace.json").resolve()), "--eustall"])
+                                       "--trace", str(Path("trace.json").resolve()), "--eustall",
+                                       "--certificate", "localhost.crt", "--key", "localhost.key"])
         self.assertIn("https://localhost:8000/perfdashboard", output.getvalue())
 
     def test_idle_connection_does_not_block_kernel_redirect(self):

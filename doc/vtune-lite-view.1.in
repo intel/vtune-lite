@@ -129,8 +129,10 @@ without modifying the recording.
 Enable renewal for the default self-signed localhost certificate before opening
 the capture. Used alone, this option enrolls and exits. If no pair exists,
 the viewer creates one. New viewer-generated
-certificates are enrolled automatically. On HTTPS startup, the viewer registers a replacement
-before switching when 30 days or less remain. It never renews explicitly supplied certificates.
+certificates are enrolled automatically. On HTTPS startup, the viewer renews a managed certificate
+when 30 days or less remain. If registration fails it keeps a still-valid certificate,
+but replaces an expired one and retries pending registration on subsequent starts.
+It never renews explicitly supplied certificates.
 .TP
 .BR \-h ", " \-\-help
 Print the options and exit.
@@ -140,6 +142,8 @@ The metric analysis needs the Python packages
 and
 .BR matplotlib ;
 viewing a trace does not.
+Managed localhost HTTPS certificates require Python cryptography 42 or later.
+An explicit certificate and key bypass managed certificate generation.
 .SH EXIT STATUS
 0 on success; 1 when a file is missing, a trace cannot be merged or the
 metric analysis fails.

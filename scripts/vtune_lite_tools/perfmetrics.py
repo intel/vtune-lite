@@ -47,6 +47,14 @@ def require_dependencies():
             "(install python3-pandas and python3-matplotlib)",
             name=_MISSING_DEPENDENCY.name) from _MISSING_DEPENDENCY
 
+def require_certificate_dependency():
+    try:
+        from cryptography import x509
+    except ImportError as error:
+        raise ImportError("Managed HTTPS certificates need cryptography >= 42; install it in the viewer's "
+                          "Python environment or supply --certificate and --key.") from error
+
+
 from itertools import islice
 
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -1284,6 +1292,7 @@ def _utc_now():
 
 
 def GenerateSelfSignedCertificate(cert, key, *, reuse_key=False):
+    require_certificate_dependency()
     from ipaddress import ip_address
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -1332,7 +1341,7 @@ def _register_generated_certificate(cert):
                   file=sys.stderr, flush=True)
             subprocess.run(cmd, check=True)
         except (OSError, KeyError, subprocess.CalledProcessError) as error:
-            print(f"Certificate registration failed: {error}. Trust {cert} manually.", file=sys.stderr)
+            print(f"Certificate registration failed: {error}.", file=sys.stderr)
             return False
         return True
     if not sys.platform.startswith("linux"):
@@ -1366,62 +1375,99 @@ def _register_generated_certificate(cert):
             native_chromium_trust(database, der, nickname)
     except (OSError, subprocess.SubprocessError) as error:
         hint = f"\nTo install NSS certutil:\n{nss_install_hint()}" if not tool else ""
-        print_trust_warning(f"Could not register the certificate in {database}: {error}.{hint}\nTrust {cert} manually.")
+        print_trust_warning(f"Could not register the certificate in {database}: {error}.{hint}")
         return False
     else:
         print(f"Trusted {nickname} in your NSS database ({database}).", file=sys.stderr)
         return True
 
 
-def _renewal_marker(parent, pem):
-    return parent / ("renew-" + hashlib.sha256(pem).hexdigest())
+def _certificate_marker(parent, pem, kind):
+    return parent / (kind + "-" + hashlib.sha256(pem).hexdigest())
+
+
+def _try_pending_registration(cert, pending):
+    # Consume authorization before touching the store. A crash after a successful
+    # import must not cause a later launch to undo a user's revocation.
+    pending.unlink()
+    if not _register_generated_certificate(cert):
+        pending.touch(mode=0o600)
+        print(f"Trust registration for {cert} is pending; will retry at next HTTPS startup.", file=sys.stderr)
 
 
 def _manage_localhost_certificate(cert, key, enroll):
+    require_certificate_dependency()
     from cryptography import x509
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
     from cryptography.x509.oid import ExtendedKeyUsageOID
     from vtune_lite_tools.metrics_access import private_directory
 
     pem = cert.read_bytes()
-    marker = _renewal_marker(cert.parent, pem)
+    marker = _certificate_marker(cert.parent, pem, "renew")
+    pending = _certificate_marker(cert.parent, pem, "pending-trust")
     if not enroll and not marker.is_file():
         return
     leaf = x509.load_pem_x509_certificate(pem)
     if enroll:
         from ipaddress import ip_address
-        san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        if (leaf.subject != leaf.issuer or leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
-                or set(san) != {x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))}
-                or list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) !=
-                [ExtendedKeyUsageOID.SERVER_AUTH]):
-            raise ValueError("Only a self-signed localhost server certificate can be enrolled")
-        leaf.verify_directly_issued_by(leaf)
+        try:
+            san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            if (leaf.subject != leaf.issuer or leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                    or set(san) != {x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))}
+                    or list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) !=
+                    [ExtendedKeyUsageOID.SERVER_AUTH]):
+                raise ValueError("Unexpected certificate subject, names, or usage")
+            leaf.verify_directly_issued_by(leaf)
+        except (x509.ExtensionNotFound, x509.DuplicateExtension, x509.UnsupportedGeneralNameType,
+                InvalidSignature, UnsupportedAlgorithm, TypeError, ValueError) as error:
+            raise ValueError(f"Only a self-signed localhost server certificate can be enrolled: {error}") from error
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
         marker.touch(mode=0o600, exist_ok=True)
-    if leaf.not_valid_after_utc > _utc_now() + timedelta(days=30):
+    now = _utc_now()
+    if leaf.not_valid_after_utc > now + timedelta(days=30):
+        if pending.is_file():
+            _try_pending_registration(cert, pending)
         return
     with private_directory(for_tls=True) as directory:
         replacement = directory / "localhost.crt"
         GenerateSelfSignedCertificate(replacement, key, reuse_key=True)
+        if os.name == "posix":
+            replacement.chmod(0o600)
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(replacement, key)
-        if not _register_generated_certificate(replacement):
+        expired = leaf.not_valid_after_utc <= now
+        if not expired and not _register_generated_certificate(replacement):
             print(f"Renewal deferred: keeping {cert}; will retry at next HTTPS startup.", file=sys.stderr)
             return
         if cert.read_bytes() != pem:
             return  # Another launch already renewed this certificate.
-        if os.name == "posix":
-            replacement.chmod(0o600)
-        _renewal_marker(cert.parent, replacement.read_bytes()).touch(mode=0o600)
+        new_pem = replacement.read_bytes()
+        _certificate_marker(cert.parent, new_pem, "renew").touch(mode=0o600)
+        new_pending = _certificate_marker(cert.parent, new_pem, "pending-trust")
+        if expired:
+            new_pending.touch(mode=0o600)
         os.replace(replacement, cert)
         marker.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
         print(f"Renewed {cert}.", file=sys.stderr)
+        if expired:
+            _try_pending_registration(cert, new_pending)
 
 
 @contextmanager
 def _identity_lock(parent):
     # Do not mistake a second launch partway through publication for a missing file.
     # OS locks are released even if the viewer crashes.
-    with (parent / ".localhost.lock").open("a+b") as lock:
+    path = parent / ".localhost.lock"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        created = False
+    else:
+        created = True
+    with os.fdopen(fd, "r+b") as lock:
+        if created and os.name == "posix":
+            os.fchmod(fd, 0o600)
         if os.name == "nt":
             import msvcrt
             lock.seek(0)
@@ -1432,6 +1478,27 @@ def _identity_lock(parent):
         yield
 
 
+def _move_tls_file_exclusive(source, destination):
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        raise
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        source.unlink()
+        return
+    # Without hard links, reserve the name under the identity lock before
+    # moving the complete file into place on the same filesystem.
+    fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    try:
+        os.replace(source, destination)
+    except OSError:
+        destination.unlink()
+        raise
+
+
 def _prepare_default_pair(parent, cert, key, enroll):
     from vtune_lite_tools.metrics_access import private_directory
     existing = [path for path in (cert, key) if os.path.lexists(path)]
@@ -1440,7 +1507,7 @@ def _prepare_default_pair(parent, cert, key, enroll):
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError(f"Expected a regular file for HTTPS metrics: {path}")
         if path == key and os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
-            raise PermissionError(f"HTTPS metrics key must be owner-only: {key}")
+            raise PermissionError(f"HTTPS metrics key {key} must belong to you and be owner-only (chmod 600).")
     if len(existing) == 2:
         _manage_localhost_certificate(cert, key, enroll)
         return
@@ -1456,18 +1523,20 @@ def _prepare_default_pair(parent, cert, key, enroll):
         if existing:
             survivor, = existing
             backup = parent / f"{survivor.name}.{directory.name}.bak"
-            os.link(survivor, backup)
-            survivor.unlink()
+            _move_tls_file_exclusive(survivor, backup)
             print(f"Saved incomplete TLS identity file as {backup}.", file=sys.stderr)
-        os.link(new_key, key)
+        pem = new_cert.read_bytes()
+        pending = _certificate_marker(parent, pem, "pending-trust")
+        _certificate_marker(parent, pem, "renew").touch(mode=0o600)
+        pending.touch(mode=0o600)
+        _move_tls_file_exclusive(new_key, key)
         try:
-            os.link(new_cert, cert)
+            _move_tls_file_exclusive(new_cert, cert)
         except OSError:
             key.unlink()
             raise
-        _renewal_marker(parent, cert.read_bytes()).touch(mode=0o600)
         print(f"Created {cert}.", file=sys.stderr)
-        _register_generated_certificate(cert)
+        _try_pending_registration(cert, pending)
 
 
 @contextmanager
@@ -1556,6 +1625,19 @@ def metrics_server_tls_context(cert, key):
         from vtune_lite_tools.browser_trust import report_browser_trust
         report_browser_trust(cert)
     return context
+
+
+class _MetricsPDFServer(HTTPServer):
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            # accept() must return before TLS negotiation so a silent peer cannot
+            # hold the single-threaded matplotlib server indefinitely.
+            connection.settimeout(5)
+            return self.tls_context.wrap_socket(connection, server_side=True), address
+        except BaseException:
+            connection.close()
+            raise
 
 
 def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
@@ -1647,10 +1729,9 @@ def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
 
         # matplotlib does not like ThreadingHTTPServer
         redirect = args.http
-        with HTTPServer(('localhost', 0 if redirect else 8000), PerfMetricsRequestHandler) as httpd:
+        with _MetricsPDFServer(('127.0.0.1', 0 if redirect else 8000), PerfMetricsRequestHandler) as httpd:
             with metrics_certificate(args.certificate, args.key) as (cert, tls_key):
-                context = metrics_server_tls_context(cert, tls_key)
-                httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+                httpd.tls_context = metrics_server_tls_context(cert, tls_key)
             from vtune_lite_tools.metrics_redirect import metrics_redirect
             with metrics_redirect(httpd.server_port, 8000) if redirect else nullcontext():
                 with metrics_access.open_trace_page(trace_route) if trace_route else nullcontext():
@@ -1725,10 +1806,14 @@ def run(argv=None):
     """Command-line entry point (vtune-lite-perfmetrics)."""
     args = ParseArguments(sys.argv[1:] if argv is None else argv)
     try:
+        if (args.http or args.https) and bool(args.certificate) != bool(args.key):
+            raise ValueError("Supply both --certificate and --key for HTTPS metrics")
         require_dependencies()
-    except ModuleNotFoundError as error:
+        if (args.http or args.https) and not args.certificate:
+            require_certificate_dependency()
+        return main(args)
+    except (OSError, ValueError, ImportError) as error:
         raise SystemExit(f"vtune-lite-perfmetrics: {error}") from error
-    return main(args)
 
 
 if __name__ == "__main__":

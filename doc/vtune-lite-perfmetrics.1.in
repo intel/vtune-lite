@@ -161,7 +161,9 @@ On Linux, NSS (certutil or libnss3) registers only the newly generated server ce
 the current user's Chrome/Chromium trust database. Windows uses the current user's Root
 store; macOS uses the login Keychain for localhost SSL. If registration fails, trust it manually.
 Managed certificates renew on HTTPS startup when 30 days or less remain; the
-private key is retained and the certificate is replaced only after registration succeeds.
+private key is retained. Failed trust registration is retried on subsequent starts.
+A still-valid certificate is retained on renewal failure; an expired managed
+certificate is replaced even if trust registration is unavailable.
 .TP
 .BI \-c " file" ", " \-\-certificate " file"
 The certificate of the HTTPS server.
@@ -177,6 +179,8 @@ Needs the Python packages
 and
 .BR matplotlib ;
 without them the tool reports which one is missing.
+Managed localhost HTTPS certificates require Python cryptography 42 or later.
+This dependency is not needed for file-only reports or an explicit certificate/key pair.
 .SH EXIT STATUS
 0 on success; 1 when the input is missing, a kernel or metric is not found,
 or a required Python package is absent.

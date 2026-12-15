@@ -4,8 +4,10 @@
 
 import asyncio
 from concurrent.futures import Future
-from contextlib import contextmanager, suppress
+from contextlib import AsyncExitStack, contextmanager, suppress
+import errno
 import re
+import socket
 import threading
 
 
@@ -35,7 +37,13 @@ async def _connection(reader, writer, backend):
         # Forward the original TLS stream (including WSS) without decrypting it.
         source, upstream = await asyncio.open_connection("127.0.0.1", backend)
         upstream.write(first)
-        pumps = [asyncio.create_task(_copy(reader, upstream)), asyncio.create_task(_copy(source, writer))]
+        async def replies():
+            # Bound the wait for the first TLS reply, not the lifetime of a PDF or WSS session.
+            writer.write(await asyncio.wait_for(source.readexactly(1), 10))
+            await writer.drain()
+            await _copy(source, writer)
+
+        pumps = [asyncio.create_task(_copy(reader, upstream)), asyncio.create_task(replies())]
         try:
             await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -68,11 +76,21 @@ def metrics_redirect(backend, port):
             active.add(task)
             task.add_done_callback(active.discard)
 
-        server = await asyncio.start_server(accept, "localhost", port, limit=16384)
-        async with server:
-            ready.set_result((asyncio.get_running_loop(), stopped, server.sockets[0].getsockname()[1]))
+        async with AsyncExitStack() as listeners:
+            server = await asyncio.start_server(accept, "127.0.0.1", port, limit=16384)
+            await listeners.enter_async_context(server)
+            public_port = server.sockets[0].getsockname()[1]
+            if socket.has_ipv6:
+                try:
+                    ipv6 = await asyncio.start_server(accept, "::1", public_port, limit=16384)
+                except OSError as error:
+                    if error.errno not in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                        raise  # In particular, do not mask an occupied port.
+                else:
+                    await listeners.enter_async_context(ipv6)
+            ready.set_result((asyncio.get_running_loop(), stopped, public_port))
             await stopped.wait()
-            server.close()
+            await listeners.aclose()
             pending = list(active)
             for task in pending:
                 task.cancel()
@@ -90,10 +108,11 @@ def metrics_redirect(backend, port):
     thread = threading.Thread(target=run, name="metrics-redirect")
     thread.start()
     try:
-        loop, stopped, public_port = ready.result()
-        try:
-            yield public_port
-        finally:
-            loop.call_soon_threadsafe(stopped.set)
+        yield ready.result()[2]
     finally:
+        def stop_when_ready(result):
+            if not result.exception():
+                loop, stopped, _ = result.result()
+                loop.call_soon_threadsafe(stopped.set)
+        ready.add_done_callback(stop_when_ready)
         thread.join()

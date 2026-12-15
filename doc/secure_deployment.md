@@ -116,14 +116,21 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
   (not Local Machine); macOS uses the login Keychain with SSL trust limited to
   `localhost`. Both import only the generated public end-entity certificate
   (`CA:FALSE`, server authentication, no certificate-signing key usage).
-  Existing pairs and explicit overrides are never imported. If registration fails
-  or a browser uses another trust store, trust the public certificate manually.
+  Supplied certificates and explicit overrides are never imported. If importing
+  a generated leaf fails, the viewer serves it and retries on subsequent HTTPS
+  startups. A `pending-trust-<SHA256 of certificate file>` marker authorizes
+  retry only for that exact managed leaf. After a successful import the viewer
+  does not re-import that leaf, even if you remove it from the trust store.
+  For a browser using another trust store, trust the public certificate manually.
   Renewal checks run on HTTPS startup, not in the background. At 30 days or less
-  before expiry, the viewer registers a replacement leaf before switching to it.
+  before expiry, the viewer registers a replacement leaf using the existing key
+  before switching to it. If registration fails, the still-valid leaf stays in
+  use. Once expired, a managed leaf is replaced even if the trust store is
+  unavailable; the fresh leaf then has pending registration.
   Removing the matching `renew-<SHA256 of certificate file>` marker under
   `~/.vtune_lite/` disables renewal for that certificate. To revoke trust,
   disable renewal and remove the exact certificate(s) from the user store.
-  No system trust store is changed.
+  The viewer does not remove old trust entries or change any system trust store.
   On POSIX the directory is `0700` and the key is `0600`; on Windows the
   directory uses the protected ACL described above. If a private home
   directory cannot be created, generation fails rather than falling back.
