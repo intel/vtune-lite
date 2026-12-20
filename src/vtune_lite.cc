@@ -39,12 +39,14 @@
 #endif /* !defined(_WIN32) && (defined(__gnu_linux__) || defined(__unix__)) */
 
 #include <atomic>
+#include <system_error>
 
 #ifdef _WIN32
 // Random folder name (BCryptGenRandom) and owner-only DACL (see CreatePrivateTempDir).
 #include <windows.h>
 #include <bcrypt.h>
 #include <sddl.h>
+#include "utils/win_child_follow.h"
 #include <vector>
 #endif /* _WIN32 */
 
@@ -434,6 +436,10 @@ inline constexpr CliOption kCliOptions[] = {
         "Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs",
         OnStallSampling)
       .Conflicts("--metric-query,--metric-sampling"),
+  Opt::Bool("--skip-def-analysis", nullptr, "metrics",
+       "Skip the dependency analysis behind the stall report's Dependency column and the .asm files' defs, which can take long for large kernels. Needs EU stall sampling (--stall-sampling, or -k -g EuStallSampling) or --capture-assembly",
+       "VTUNE_LITE_SkipDefAnalysis")
+      .Requires("--stall-sampling,--metric-sampling,--capture-assembly"),
   Opt::Bool("--capture-assembly", nullptr, "metrics",
        "Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling",
        "VTUNE_LITE_CaptureAssembly")
@@ -491,7 +497,7 @@ inline constexpr CliOption kCliOptions[] = {
   Opt::Bool("--start-paused", nullptr, "session",
        "Start the tool with tracing and profiling paused", "VTUNE_LITE_StartPaused"),
   Opt::Value("--follow-child-process", nullptr, "enum", "session", "0/1",
-        "0: Do not follow or profile child processes on Linux; 1: Follow and profile child processes on Linux (default)",
+        "0: Do not follow or profile child processes; 1: Follow and profile child processes (default)",
         "VTUNE_LITE_FollowChildProcess", IsZeroOrOne, "1", "0,1"),
   Opt::Value("--session", nullptr, "string", "session", "session",
         "Name this session for dynamic control. The argument <session> is an alphanumeric string",
@@ -515,6 +521,11 @@ inline constexpr CliOption kCliOptions[] = {
   Opt::Bool("--demangle", nullptr, "misc",
        "Demangle kernel names. For OpenCL backend only. Kernel names are always demangled for Level Zero backend",
        "VTUNE_LITE_Demangle"),
+  Opt::Bool("--no-kernel-signature", nullptr, "misc",
+       "Show kernel names without their signatures, e.g. allreduce_small_impl() instead of "
+       "allreduce_small_impl(void const**, ...)::{lambda...}. Kernel shapes are kept. "
+       "Full signatures are shown by default",
+       "VTUNE_LITE_NoKernelSignature"),
 #if BUILD_WITH_L0 || BUILD_WITH_OPENCL
   Opt::Bool("--separate-tiles", nullptr, "misc",
        "Trace each tile separately in case of implicit scaling", "VTUNE_LITE_KernelOnSeparateTiles"),
@@ -668,6 +679,37 @@ static int FinalizeParse(ArgParseState& st) {
     utils::SetEnv("VTUNE_LITE_FollowChildProcess", "1");  // default is to follow child processes
   }
 
+#ifdef _WIN32
+  // A followed child can start in another directory: export the paths of the
+  // output and filter files absolute so every process names the same files.
+  // GetFullPathNameA is MBCS aware (a DBCS trail byte 0x5C is not a separator)
+  // and resolves drive-relative and root-relative forms.
+  // Always set explicitly: a value inherited from an outer launcher must not leak in.
+  utils::SetEnv("VTUNE_LITE_LogFilenameBare", "0");
+  if (utils::GetEnv("VTUNE_LITE_FollowChildProcess") != "0") {
+    for (const char* name : {"VTUNE_LITE_LogFilename", "VTUNE_LITE_TraceOutputDir", "VTUNE_LITE_ResultDirectory",
+                             "VTUNE_LITE_IncludeKernelsFile", "VTUNE_LITE_ExcludeKernelsFile",
+                             "VTUNE_LITE_MetricConfig"}) {
+      const std::string value = utils::GetEnv(name);
+      if (value.empty()) {
+        continue;
+      }
+      // The reports use -o relative to the working directory, but the asm output
+      // treats a bare -o name as "in the --output-dir-path directory". Export -o
+      // absolute and remember that it was bare (LegacyLoggerFactory::GetReportDirPath()).
+      if (std::string(name) == "VTUNE_LITE_LogFilename" &&
+          !CXX_STD_FILESYSTEM_NAMESPACE::path(value).has_parent_path()) {
+        utils::SetEnv("VTUNE_LITE_LogFilenameBare", "1");
+      }
+      char full[MAX_PATH];
+      const DWORD n = GetFullPathNameA(value.c_str(), MAX_PATH, full, nullptr);
+      if (n > 0 && n < MAX_PATH) {
+        utils::SetEnv(name, full);
+      }
+    }
+  }
+#endif /* _WIN32 */
+
   if (st.stall_sampling_) {
     if (st.metric_sampling_ && (utils::GetEnv("VTUNE_LITE_MetricGroup") != "EuStallSampling")) {
       std::cerr << "[ERROR] Stall sampling cannot be enabled together with other metric group sampling" << std::endl;
@@ -684,6 +726,15 @@ static int FinalizeParse(ArgParseState& st) {
   if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1" && !st.stall_sampling_ &&
       utils::GetEnv("VTUNE_LITE_MetricQuery") != "1" && !st.metric_sampling_) {
     std::cerr << "[ERROR] Option --capture-assembly requires --metric-query (-q) or --metric-sampling (-k)" << std::endl;
+    return kParseErrorReported;
+  }
+
+  // The dependency analysis runs only where kernels are disassembled: EU stall sampling
+  // (--stall-sampling, or -k -g EuStallSampling, whichever sets the mode IsStallSampling() tests)
+  // and --capture-assembly. Checked before MPI rank gating, so all ranks agree.
+  if (utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") == "1" && !IsStallSampling() &&
+      utils::GetEnv("VTUNE_LITE_CaptureAssembly") != "1") {
+    std::cerr << "[ERROR] Option --skip-def-analysis requires EU stall sampling (--stall-sampling, or -k -g EuStallSampling) or --capture-assembly" << std::endl;
     return kParseErrorReported;
   }
 
@@ -763,6 +814,14 @@ static int FinalizeParse(ArgParseState& st) {
        (utils::GetEnv("VTUNE_LITE_MetricQuery") != "1" && utils::GetEnv("VTUNE_LITE_KernelMetrics") != "1"))) {
     utils::SetEnv("VTUNE_LITE_CaptureAssembly", "");
   }
+
+  // --skip-def-analysis is read only here, in the launcher, where the kernels are disassembled
+  // after the run. Validated above, before the rank gating; it applies only while kernels are
+  // still disassembled on this rank. Then it is taken out of the environment, so that a
+  // vtune-lite the application starts does not inherit it and reject its own command line.
+  SkipDefAnalysis() = utils::GetEnv("VTUNE_LITE_SkipDefAnalysis") == "1" &&
+                      (IsStallSampling() || utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1");
+  utils::SetEnv("VTUNE_LITE_SkipDefAnalysis", "");
 
   if ((utils::GetEnv("VTUNE_LITE_MetricQuery") == "1") || (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1")) {
     if (NeedsImplicitDeviceTiming()) {
@@ -1056,12 +1115,16 @@ static char *CreatePrivateTempDir(const char *tpath) {
 #endif /* _WIN32 */
 
 static char *data_dir = nullptr;
+// Set when a followed child is still running at exit: its data files must survive.
+static bool keep_data_dir = false;
 
 void TearDown() {
   if (data_dir == nullptr) {
     return;
   }
-  if (CXX_STD_FILESYSTEM_NAMESPACE::exists(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir))) {
+  if (keep_data_dir) {
+    std::cerr << "[WARNING] " << data_dir << " is kept because a child process is still running. Please remove it manually." << std::endl;
+  } else if (CXX_STD_FILESYSTEM_NAMESPACE::exists(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir))) {
     for (const auto& e: CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir))) {
       CXX_STD_FILESYSTEM_NAMESPACE::remove_all(e.path());
     }
@@ -1366,6 +1429,7 @@ static void DumpKmdTraceData(std::string& raw_data_file) {
   }
 
   oskmd_logger->Log(str);
+  oskmd_logger->Log(",\n" + UniTimer::TraceTsBaseMetadataJson(0));
 
   KmdEvent event;
   while (ReadKmdEvent(inf, event)) {
@@ -1551,6 +1615,23 @@ int main(int argc, char *argv[]) {
     app_args.push_back(argv[i]);
   }
   app_args.push_back(nullptr);
+
+  // The application's name, for the default metric file names (no -o). Set before any
+  // LoggerFactory is created: the -k and stall reports are written here, where the
+  // process name is vtune-lite, and the -q report in the application, which inherits it.
+  {
+    CXX_STD_FILESYSTEM_NAMESPACE::path app_path(app_args[0]);
+    std::string app_name = app_path.filename().string();
+#ifdef _WIN32
+    // Drop the .exe extension, in any case (".EXE"), as ComputeAppName() does.
+    std::string ext = app_path.extension().string();
+    for (auto& c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (ext == ".exe") {
+      app_name = app_path.stem().string();
+    }
+#endif /* _WIN32 */
+    utils::SetEnv("VTUNE_LITE_AppName", app_name.c_str());
+  }
 
   CreateConfigLog(vtune_lite_version, vtune_lite_args, app_args);
 
@@ -1899,6 +1980,12 @@ int main(int argc, char *argv[]) {
   bool metrics_sampling_enabled = (utils::GetEnv("VTUNE_LITE_KernelMetrics") == "1");
   bool metrics_query_enabled = (utils::GetEnv("VTUNE_LITE_MetricQuery") == "1");
 
+  // Without a data directory of our own, do not hand the children one inherited from
+  // an outer launcher (the hook leaves its child markers there).
+  if (!metrics_sampling_enabled && !metrics_query_enabled) {
+    utils::SetEnv("VTUNE_LITE_DataDir", "");
+  }
+
   // metric data collection
   if (metrics_sampling_enabled || metrics_query_enabled) {
     char tpath[MAX_PATH];
@@ -1941,59 +2028,37 @@ int main(int argc, char *argv[]) {
 
   if (CreateProcessA(app_args[0], cmdline.data(), nullptr, nullptr, false, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
     BOOL success = FALSE;
-    HANDLE init_done = nullptr;
+    // The job tracks the application and the children it creates (they join it
+    // implicitly), so metric post-processing can wait until they all exited and
+    // flushed their data. Failure is not fatal: the wait is then skipped.
+    HANDLE job = nullptr;
+    const bool track_children =
+        utils::GetEnv("VTUNE_LITE_FollowChildProcess") != "0" && (metrics_sampling_enabled || metrics_query_enabled);
+    if (track_children) {
+      job = CreateJobObjectA(nullptr, nullptr);
+      if (job != nullptr) {
+        // Let the application keep using CREATE_BREAKAWAY_FROM_JOB; such
+        // children are still followed by the hook but not waited for.
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+          std::cerr << "[WARNING] Failed to allow job breakaway: " << GetLastError() << std::endl;
+        }
+      }
+      if (job != nullptr && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = nullptr;
+      }
+    }
     do {
-      // Created before injection; the collector signals it once Init() finishes (see tracer.cc).
+      // The collector signals it once Init() finishes (see tracer.cc).
       const std::string init_done_name =
         std::string(VTUNE_LITE_INIT_DONE_EVENT_PREFIX) + std::to_string(pi.dwProcessId);
-      init_done = CreateEventA(nullptr, TRUE, FALSE, init_done_name.c_str());
-      if (init_done == nullptr) {
-        std::cerr << "[ERROR] Failed to create initialization event: " << GetLastError() << std::endl;
-        break;
-      }
 
-      void *pathname = VirtualAllocEx(pi.hProcess, nullptr, lib_path.size() + 1, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-      if (pathname == nullptr) {
-        std::cerr << "[ERROR] Failed to allocate memory: " << GetLastError() << std::endl;
+      std::string inject_error;
+      if (!utils::childfollow::InjectCollector(pi.hProcess, lib_path, init_done_name, inject_error)) {
+        std::cerr << "[ERROR] " << inject_error << std::endl;
         break;
-      }
-
-      if (!WriteProcessMemory(pi.hProcess, pathname, lib_path.c_str(), lib_path.size() + 1, nullptr)) {
-        std::cerr << "[ERROR] Failed to write target process memory: " << GetLastError() << std::endl;
-        break;
-      }
-
-      LPTHREAD_START_ROUTINE loadlibrary = reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA"));
-      if (!loadlibrary) {
-        std::cerr << "[ERROR] Failed to get address of LoadLibraryA: " << GetLastError() << std::endl;
-        break;
-      }
-
-      HANDLE thr = CreateRemoteThread(pi.hProcess, nullptr, CREATE_SUSPENDED, loadlibrary, pathname, 0, nullptr);
-      if (!thr) {
-        std::cerr << "[ERROR] Failed to create thread for initialization: " << GetLastError() << std::endl;
-        break;
-      }
-
-      if (WaitForSingleObject(thr, INFINITE) != WAIT_OBJECT_0) {
-        std::cerr << "[ERROR] Failed to wait for thread to complete the initialization: " << GetLastError() << std::endl;
-        break;
-      }
-      DWORD ret = 0;
-      GetExitCodeThread(thr, &ret);
-      if (ret == 0) {
-        std::cerr << "[ERROR] Initialization thread failed: " << GetLastError() << std::endl;
-        break;
-      }
-
-      CloseHandle(thr);
-
-      // Keep the application suspended until the collector has initialized. Bounded so a
-      // stuck driver gives a warning instead of a silent hang.
-      constexpr DWORD kInitTimeoutMs = 120000;
-      if (WaitForSingleObject(init_done, kInitTimeoutMs) != WAIT_OBJECT_0) {
-        std::cerr << "[WARNING] Timed out waiting for vtune-lite initialization to complete."
-          " Starting the application anyway; early activity may be missed" << std::endl;
       }
 
       DWORD app_pid = pi.dwProcessId;
@@ -2060,10 +2125,37 @@ int main(int argc, char *argv[]) {
         else {
           WaitForSingleObject(pi.hProcess, INFINITE);
         }
+        if (job != nullptr && !session_stopped) {
+          // The application exited; wait for the children it left running to
+          // finish and flush their metric data.
+          constexpr DWORD kChildWaitMs = 30000;
+          const ULONGLONG deadline = GetTickCount64() + kChildWaitMs;
+          JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct = {};
+          while (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acct, sizeof(acct), nullptr) &&
+                 acct.ActiveProcesses > 0) {
+            if (GetTickCount64() >= deadline) {
+              std::cerr << "[WARNING] Timed out waiting for child process(es) to exit. Metric data may be incomplete." << std::endl;
+              keep_data_dir = true;  // the child still writes there; TearDown() leaves it
+              break;
+            }
+            Sleep(100);
+          }
+        }
         DisableProfiling();
         if (metrics_query_enabled) {
-          // compute metrics
-          ZeMetricProfiler::ComputeMetricsQueried(app_pid);
+          // compute metrics of the application and of every child it created
+          std::vector<uint32_t> pids;
+          pids.push_back(app_pid);
+          std::error_code ec;
+          for (const auto& entry : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir), ec)) {
+            uint32_t pid = 0;
+            if (utils::childfollow::ParseMetricQueryFilePid(entry.path().filename().string(), pid) && pid != app_pid) {
+              pids.push_back(pid);
+            }
+          }
+          for (uint32_t pid : pids) {
+            ZeMetricProfiler::ComputeMetricsQueried(pid);
+          }
         }
         if (utils::GetEnv("VTUNE_LITE_CaptureAssembly") == "1") {
           DumpKernelAssembly(LoggerFactory::Create(app_pid), data_dir);
@@ -2079,8 +2171,44 @@ int main(int argc, char *argv[]) {
     }
     while (0);
 
-    if (init_done != nullptr) {
-      CloseHandle(init_done);
+    if (track_children && success && !keep_data_dir) {
+      // Children are not confirmed drained after --stop, or when the job could
+      // not be created or assigned: keep the data directory they may still use.
+      JOBOBJECT_BASIC_ACCOUNTING_INFORMATION left = {};
+      if (job == nullptr ||
+          !QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &left, sizeof(left), nullptr) ||
+          left.ActiveProcesses > 0) {
+        std::cerr << "[WARNING] Child processes could not be confirmed to have exited." << std::endl;
+        keep_data_dir = true;
+      }
+      // Every followed child leaves a marker; the job does not see breakaway
+      // children or their descendants.
+      std::error_code ec;
+      for (const auto& entry : CXX_STD_FILESYSTEM_NAMESPACE::directory_iterator(CXX_STD_FILESYSTEM_NAMESPACE::path(data_dir), ec)) {
+        uint32_t bpid = 0;
+        if (!utils::childfollow::ParseChildMarkerPid(entry.path().filename().string(), bpid)) {
+          continue;
+        }
+        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, bpid);
+        DWORD code = 0;
+        // Only an invalid pid (no such process) or a confirmed exit counts as
+        // drained; a denied or failed query leaves the directory in place.
+        bool alive = true;
+        if (proc != nullptr) {
+          alive = !GetExitCodeProcess(proc, &code) || code == STILL_ACTIVE;
+          CloseHandle(proc);
+        } else if (GetLastError() == ERROR_INVALID_PARAMETER) {
+          alive = false;
+        }
+        if (alive) {
+          std::cerr << "[WARNING] Child process " << bpid << " may still be running." << std::endl;
+          keep_data_dir = true;
+        }
+      }
+    }
+
+    if (job != nullptr) {
+      CloseHandle(job);
     }
 
     if (!success) {

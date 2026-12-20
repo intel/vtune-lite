@@ -47,10 +47,11 @@ The command-line options are unchanged. The earlier history of the tool, under t
 - CMake 3.22 or above (CMake versions prior to 3.22 are not fully tested or validated)
 - C++ compiler with C++17 support
 - Intel® oneAPI Base Toolkits
-- Python 3.10 or later
+- Python 3.11 or later for running the tools (CMake accepts Python 3.10 or later for building)
 - Matplotlib 3.8 or later (https://matplotlib.org/)
 - Pandas 2.2.1 or later (https://pandas.pydata.org/)
 - Bokeh 3.9 or later (https://bokeh.org/)
+- [cryptography](https://cryptography.io/) 41 or later for generating and renewing localhost HTTPS certificates; not required for trace-only viewing
 - Intel® MPI (optional)
 
 ## Build and Install
@@ -86,7 +87,7 @@ or
 make install
 ```
 
-Without `-DCMAKE_INSTALL_PREFIX`, `make install` installs under CMake's default, `/usr/local` (`bin/`, `lib/`, `share/`, `etc/` below it). The installed `vtune-lite-*` commands run with `/usr/bin/python3` (their `#!` line); a distribution whose `python3` is older than the 3.10 they need builds with `-DVTUNE_LITE_PYTHON=/usr/bin/python3.11` (or whichever newer interpreter it ships) and makes the package depend on it. Installing runs that interpreter (when present and new enough, else the one found at configure time) to byte-compile the tools' modules; `-DVTUNE_LITE_BYTE_COMPILE=OFF` skips that.
+Without `-DCMAKE_INSTALL_PREFIX`, `make install` installs under CMake's default, `/usr/local` (`bin/`, `lib/`, `share/`, `etc/` below it). The installed `vtune-lite-*` commands run with `/usr/bin/python3` (their `#!` line); a distribution whose `python3` is older than the 3.11 they need builds with `-DVTUNE_LITE_PYTHON=/usr/bin/python3.11` (or whichever newer interpreter it ships) and makes the package depend on it. Installing runs that interpreter (when present and new enough, else the one found at configure time) to byte-compile the tools' modules; `-DVTUNE_LITE_BYTE_COMPILE=OFF` skips that.
 
 Packaged builds add **-DVTUNE_LITE_INSTALL_MAN_PAGE=ON** to install the manual pages `vtune-lite(1)`, `vtune-lite-view(1)`, `vtune-lite-mergetrace(1)` and `vtune-lite-perfmetrics(1)` (`doc/*.1.in`) under `<installpath>/share/man/man1`; read them with `man -M <installpath>/share/man vtune-lite`. To build a distribution package, configure for the system prefix and stage the install tree with `DESTDIR`:
 
@@ -171,7 +172,7 @@ In addition to BUILD_WITH_MPI, one or more of the following settings can also be
 
 All of these settings also accept ON/OFF (case-insensitive).
 
-The build needs the Level Zero, compute-runtime and IGA API headers (and the ITT sources if **BUILD_WITH_ITT** is on). Level Zero, OpenCL and IGA headers installed on the system are used when they are new enough; otherwise the pinned versions are fetched from GitHub at build time. The pinned revisions and the minimum installed versions of all third-party dependencies are listed in one place, [cmake/ThirdPartyVersions.cmake](cmake/ThirdPartyVersions.cmake). The compute-runtime headers are not part of any public package: they are taken from the source tree given by **-DVTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR=<path>**, or fetched if it is not set. To build without network access, pass **-DVTUNE_LITE_FETCH_THIRD_PARTY=OFF** (default is ON): nothing is fetched, and the configuration fails with a message naming whatever is missing. With fetching off, also pass **-DBUILD_WITH_ITT=0**.
+The build needs the Level Zero, compute-runtime and IGA API headers (and the ITT sources if **BUILD_WITH_ITT** is on). Level Zero, OpenCL and IGA headers installed on the system are used when they are new enough; otherwise the pinned versions are fetched from GitHub at build time. The pinned revisions and the minimum installed versions of all third-party dependencies are listed in one place, [cmake/ThirdPartyVersions.cmake](cmake/ThirdPartyVersions.cmake). The Level Zero driver extension headers of compute-runtime come from the driver's development package when it is installed and new enough (`libze-intel-gpu-dev` on Debian/Ubuntu, `intel-level-zero-gpu-devel` on RPM distributions, declaring `zetIntelMetricTypeIpBitsExp`, i.e. driver 26.49 or newer); otherwise they are taken from the source tree given by **-DVTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR=<path>**, or fetched if it is not set. The OpenCL tracing headers of compute-runtime, which no package ships, are vendored under [third_party/compute-runtime/include](third_party/compute-runtime/include). To build without network access, pass **-DVTUNE_LITE_FETCH_THIRD_PARTY=OFF** (default is ON): nothing is fetched, and the configuration fails with a message naming whatever is missing. With fetching off, also pass **-DBUILD_WITH_ITT=0**.
 
 For Perfetto output, point the build at existing checkouts instead of fetching: **VTUNE_LITE_PERFETTO_SRC_DIR** (google/perfetto at **PERFETTO_TAG**) and **VTUNE_LITE_PROTOBUF_SRC_DIR** (protobuf at **PROTOBUF_TAG**). Like **VTUNE_LITE_COMPUTE_RUNTIME_SRC_DIR**, each can be passed with **-D** or set as an environment variable. protobuf is built into the build directory, never inside its source tree. An installed protobuf is used if found: `protoc` and the CMake package with a position-independent static `libprotobuf` of the same release (from v22 also static Abseil), at least **VTUNE_LITE_MIN_PROTOBUF_VERSION**; otherwise protobuf is built from source. If Perfetto or protobuf is unavailable with fetching off, the build produces JSON traces only.
 
@@ -303,6 +304,9 @@ The options can be one or more of the following:
 --verbose [-v]                                Enable verbose mode to show kernel shapes
                                               Kernel shapes are always enabled in timelines for Level Zero backend
 --demangle                                    Demangle kernel names. For OpenCL backend only. Kernel names are always demangled for Level Zero backend
+--no-kernel-signature                         Show kernel names without their signatures, e.g. allreduce_small_impl() instead of
+                                              allreduce_small_impl(void const**, ...)::{lambda...}. Kernel shapes are kept
+                                              Full signatures are shown if this option is not present
 --separate-tiles                              Trace each tile separately in case of implicit scaling
 --tid                                         Output TID in host API trace
 --pid                                         Output PID in host API and device activity trace
@@ -320,12 +324,13 @@ The options can be one or more of the following:
 --metric-config <filename>                    Configuration file with metrics to collect
 --gen-metric-config <filename>                Generate a metric configuration file template with all supported predefined and programmable metrics
 --stall-sampling                              Sample hardware execution unit stalls. Valid for Intel(R) Data Center GPU Max Series and later GPUs
+--skip-def-analysis                           Skip the dependency analysis behind the stall report's Dependency column and the .asm files' defs, which can take long for large kernels. Needs EU stall sampling (--stall-sampling, or -k -g EuStallSampling) or --capture-assembly
 --capture-assembly                            Write the assembly of every kernel created to the asm directory. Valid with -q/-k; implied by --stall-sampling
 --ranks-to-sample <ranks>                     MPI ranks to sample. The argument <ranks> is a list of comma separated MPI ranks
 --devices-to-sample <devices>                 Devices ID to sample. The argument <devices> is a list of comma separated devices as reported
                                               by --device-list
---follow-child-process <0/1>                  0: Do not follow or profile child processes on Linux
-                                              1: Follow and profile child processes on Linux (default)
+--follow-child-process <0/1>                  0: Do not follow or profile child processes
+                                              1: Follow and profile child processes (default)
 --teardown-on-signal <signum>                 Try to gracefully shut down in case the application crashes or is terminated or <signum> is raised
                                               This option may change the application behavior so please use it carefully
 --session <session>                           Name this session <session> for dynamic control. The argument <session> is an alphanumeric string
@@ -373,7 +378,13 @@ If metric query (**--metric-query [-q]**) or metric sampling (**--metric-samplin
     
 ![Performance Metrics Through Event Trace!](/doc/images/perfmetricstrace.png)
     
-Once you click the link next to **metrics:** in the **"Arguments"**, another browser window is opened:
+`vtune-lite-view` authorizes the browser profile it opens, then loads Perfetto. Select a kernel and follow **Arguments → metrics** in that same profile to open its PDF report or interactive dashboard (`--dashboard`). No login or environment variable is needed. A copied metrics link, a private window, or another local account without the launch session cannot read the report.
+
+New kernel metrics links use HTTPS on `localhost:8000`. When viewing an older recording, an `http://localhost:8000/` metrics link redirects to the same path and query on `https://localhost:8000/`; the recording is not rewritten. On first HTTPS use, if neither file exists, the viewer generates `~/.vtune_lite/localhost.crt` and `~/.vtune_lite/localhost.key`. It registers **only the public localhost server certificate** for the current user: Windows uses `CurrentUser\Root`, macOS uses the login Keychain with an SSL policy for `localhost`, and Linux Chrome/Chromium uses NSS `certutil` or the system `libnss3` library. Your OS may ask for approval. The certificate is not a CA and no machine-wide store is changed. If registration is unavailable or your browser uses another trust store, trust the public certificate manually. You can instead supply a trusted pair with `--certificate FILE --key FILE`. Never share the private key.
+
+If just one default file is missing, the viewer backs up the remaining regular file in `~/.vtune_lite/` and generates a fresh key and certificate. On HTTPS startup, both viewers renew managed certificates with 30 days or less remaining, retaining the private key. If trust registration fails during renewal, the viewer keeps the old certificate while it is still valid. Once expired, it switches to a new certificate and retries any pending registration on subsequent launches. Failed first-run registration is also retried; a successfully registered certificate is not silently re-imported. New viewer-generated certificates are managed automatically. To enroll an older self-signed localhost test pair, run `vtune-lite-view --enable-cert-renewal` once. Explicitly supplied certificates are never renewed.
+
+If the browser does not open automatically, open the private `start.html` link printed in the terminal. Keep this file private: it contains the one-use URL for the selected trace.
 
 ![Performance Metrics Browser Window!](/doc/images/perfmetricsbrowser.png)
 
@@ -675,7 +686,7 @@ Different profiling data is stored in different files. The table below shows the
 | -c | call_logging.txt |
 | --ccl-summary-report | ccl_summary_report.txt |
 | -t | device_timeline.txt |
-| -k/-q/--stall-sampling | metrics_<device_id>.csv |
+| -k/-q/--stall-sampling | metrics_<device_id>.csv and kernelinfo_<device_id>.csv |
 | --stall-sampling | asm/<device_id>.<pid>.<kernel_id>.asm, asm/<device_id>.<pid>.<kernel_id>.bin |
 | --chrome-kmd-logging | oskmd.json |
 
@@ -708,25 +719,31 @@ The **--metric-query [-q]** option enables metric query for each kernel instance
    ```sh
    vtune-lite -q -o perfquery.csv myapp
    ```
-Performance metrics data are stored in **perfquery.\<pid\>.csv** file.
+Performance metrics data are stored in **perfquery.metrics.\<pid\>.csv** file, and the kernel names in **perfquery.kernelinfo.\<pid\>.csv** (see below). The metrics always go to files: without **-o** they are named after the application, as if **-o \<app\>.csv** were given (**myapp.metrics.\<pid\>.csv** and **myapp.kernelinfo.\<pid\>.csv**), in the **--output-dir-path** directory or the current directory if that is not given. An MPI rank's files have its rank after the pid. This holds for **--metric-sampling [-k]** and **--stall-sampling** too.
 
 ![Metric Query!](/doc/images/metric-query.png)
 
-The metrics file holds one section per kernel instance. Each section has two subsections: a subsection of the kernel's name with shape and its global instance id followed by a subsection of the metric data:
+The report is split in two files in the same directory. The kernel info file (**kernelinfo** in place of **metrics** in the metrics file name) has one row per kernel, with its kernel info id and its full name, as the console shows it: the SIMD width, the group count and the group size of a compute kernel, the size in bytes of a memory command. A kernel launched with another group count (or a memory command of another size) is another kernel here, with its own row:
 
 ```sh
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]", 4
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-41360937, 74196135, 1793, 82.172699, 17.319138
-
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]", 5
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-41425831, 74306291, 1794, 82.201385, 17.290176
+KernelInfoId, Kernel
+1, "GEMM[SIMD32 {8192; 1; 1} {128; 1; 1}]"
+2, "GEMM[SIMD32 {4096; 1; 1} {128; 1; 1}]"
 ```
 
-The **GlobalInstanceId** uniquely identifies a kernel dispatch on a device in the process.
+The metrics file has the metric data, one row per kernel instance, led by the instance's global instance id and its kernel info id:
+
+```sh
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+4, 1, 41360937, 74196135, 1793, 82.172699, 17.319138
+5, 1, 41425831, 74306291, 1794, 82.201385, 17.290176
+6, 2, 20734417, 37193307, 1793, 81.921303, 17.587211
+```
+
+| Column | Meaning |
+|--------|---------|
+| GlobalInstanceId | Uniquely identifies a kernel dispatch on a device in the process |
+| KernelInfoId | The kernel, as in the kernel info file. A kernel launched through Level Zero and through OpenCL has two. Unique in the file, also across its devices and the application's processes |
 
 By default, counters in **ComputeBasic** metric group are profiled. You can use the **--group [-g]** option to specify a different group. All available metric groups can be listed by **--metric-list** option.
 
@@ -737,20 +754,20 @@ Different from the **--metric-query [-q]** option, the **--metric-sampling [-k]*
    ```sh
    vtune-lite -k -o perfmetrics.csv myapp
    ```
-Performance metrics data are stored in **perfmetrics.\<pid\>.csv** file.
+Performance metrics data are stored in **perfmetrics.metrics.\<pid\>.csv** and **perfmetrics.kernelinfo.\<pid\>.csv** files.
 
 ![Metric Sampling!](/doc/images/metric-sampling.png)
 
-The metrics file has the same format as the **--metric-query [-q]** file, one section per kernel instance:
+The report has the same format as the **--metric-query [-q]** one, with one row per sample in the metrics file:
 
 ```sh
-Kernel, GlobalInstanceId
-"GEMM[SIMD32 {2; 2048; 1} {1024; 1; 1}]", 1
-GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
-26666, 31998, 1199, 99.906242, 0.000000
-26666, 31998, 1199, 90.833801, 0.000000
-26666, 31998, 1199, 0.000000, 0.000000
+GlobalInstanceId, KernelInfoId, GpuTime[ns], GpuCoreClocks[cycles], AvgGpuCoreFrequencyMHz[MHz], XVE_ACTIVE[%], XVE_STALL[%]
+1, 2, 26666, 31998, 1199, 99.906242, 0.000000
+1, 2, 26666, 31998, 1199, 90.833801, 0.000000
+1, 2, 26666, 31998, 1199, 0.000000, 0.000000
 ```
+
+With **--idle-sampling**, samples taken between kernels belong to a kernel named **"NoKernel"** in the kernel info file, with kernel info id 0, which no real kernel has; each gap has its own global instance id.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option, for example:
 
@@ -764,41 +781,49 @@ The **--metric-sampling [-k]** option alone samples all devices, but it can be u
 
 #### Sample Stalls at Instruction Level
 
-The **--stall-sampling** option works on Intel® Data Center GPU Max Series and later products.
+The **--stall-sampling** option works on Intel® Data Center GPU Max Series and later products. It samples the Level Zero kernels and, with **--opencl**, the OpenCL GPU kernels of the application. An OpenCL kernel's samples are attributed through its program's device binary (for an ahead-of-time program built for several targets, the zebin built for exactly the device), so those of a kernel whose program has no such binary are dropped, and a warning says why. The kernel filters (**--include-kernels**, **--exclude-kernels** and their **-file** forms) apply to Level Zero kernels only. With several Intel GPUs, OpenCL devices are matched to Level Zero's in the order the two runtimes list them.
 
-The metrics file holds one section per kernel. Each section has two subsections: a subsection of the kernel's name, the pid of the process and its kernel id, followed by a subsection of the stall data with one row per sampled instruction:
+The report is split in two files as for **--metric-query [-q]**. The kernel info file has one row per kernel, with the pid of the process, its kernel id and its name:
 
 ```sh
-Kernel,Pid,KernelId
-"GEMM",3315113,120
-Source,Offset,Instruction,Dependency,Active[Events],ControlStall[Events],SbidStall[Events]
-"gemm.cl:12",0x00000080,"(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}","NA",0,2,0
-"gemm.cl:17:41",0x000001b8,"(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}","0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}",4,0,3
+Pid, KernelId, Kernel
+3315113, 120, "GEMM"
+```
+
+The metrics file has the stall data, one row per sampled instruction, each led by the pid and kernel id of its kernel:
+
+```sh
+Pid, KernelId, Source, Offset, Instruction, Dependency, Active[Events], ControlStall[Events], SbidStall[Events]
+3315113, 120, "gemm.cl:12", 0x00000080, "(W) and (1|M0) r127.0<1>:ud r0.0<0;1,0>:ud 0xFFFFFFC0:ud {$0.src}", "NA", 0, 2, 0
+3315113, 120, "gemm.cl:17:41", 0x000001b8, "(W) macl (1|M0) r22.0<1>:d r3.8<0;1,0>:d r4.4<0;1,0>:d {Compacted}", "0x000001a8 (gemm.cl:17:34): (W) mul (1|M0) acc0.0<1>:d r3.8<0;1,0>:d r4.8<0;1,0>:uw {I@1}", 4, 0, 3
 ```
 
 | Column | Meaning |
 |--------|---------|
+| Pid, KernelId | The kernel of the row, as in the kernel info file. They also name the kernel's `<device>.<pid>.<kernel id>.asm` file |
 | Source | Source location of the instruction, as `<file>:<line>[:<column>]`, or `NA` where the module carries no line information |
 | Offset | Offset of the instruction from the start of the kernel's code |
 | Instruction | The instruction the sample landed on, or `unknown` where the kernel could not be disassembled |
 | Dependency | The instructions the stalled instruction depends on, each as `<offset>[ (<source>)][: <instruction>]` and joined by ` \| `, or `NA` where none is known |
 | the rest | One column per stall type, counting the sampled events of that type at this instruction. `Active[Events]` counts executing rather than stalling |
 
-The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its section). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
+The Dependency column comes from a whole-kernel dependency analysis, done after the application exits, whose time grows faster than the kernel's size: seconds for a few thousand instructions, minutes past ten thousand. vtune-lite names each kernel as it disassembles it, so a long post-processing step shows which kernel it is on. With **--skip-def-analysis** the analysis is skipped: the rows keep their Source and Instruction, and Dependency is `NA` for every row, so it no longer tells a skipped analysis from an instruction with no known producer. The `.asm` file of each kernel that was disassembled then says so in its defs section: `// Not computed: disabled with --skip-def-analysis` (a kernel IGA could not disassemble has `// None` there, as without the option). The option works the same with **--capture-assembly**.
 
-Beside each `.asm` file is a `.bin` file of the same name: the binary of the GPU module the kernel is in, as the driver returned it. For a kernel built with **-g** it holds the debug information (DWARF), where a viewer finds the full paths of the kernel's source files. A module keeps the code and the debug information of all its kernels together, so the file is the whole module. When several kernels of one module are sampled, their `.bin` files are one file under several names (hard links), so the module takes disk space once: `0.12.120.bin` and `0.12.122.bin` are the same file when kernels 120 and 122 are in one module. Where the file system has no hard links, each is a full copy. Copying the result directory with `cp -a`, `rsync -H` or `tar` keeps the links, and other tools make full copies.
+The full disassembly of each sampled kernel is written alongside the report, one `<device id>.<pid>.<kernel id>.asm` file per kernel (the `Pid` and `KernelId` of its kernel info row). With **--result-dir** the files go in the result directory's `asm` subdirectory. Otherwise they go in an `asm.<pid>` directory (`asm.<pid>.<rank>` for an MPI rank) in the directory of the **-o** file; when **-o** names no directory, that directory is **--output-dir-path**, or the current directory if that is not given either.
+
+Beside each `.asm` file is a `.bin` file of the same name: the binary of the GPU module the kernel is in, as the driver returned it (for an OpenCL program built ahead of time for several targets, the device's zebin taken from it). For a kernel built with **-g** it holds the debug information (DWARF), where a viewer finds the full paths of the kernel's source files. A module keeps the code and the debug information of all its kernels together, so the file is the whole module. When several kernels of one module are sampled, their `.bin` files are one file under several names (hard links), so the module takes disk space once: `0.12.120.bin` and `0.12.122.bin` are the same file when kernels 120 and 122 are in one module. Where the file system has no hard links, each is a full copy. Copying the result directory with `cp -a`, `rsync -H` or `tar` keeps the links, and other tools make full copies.
 
 For kernels that take a short time, you may find that the default sampling rate is not high enough and the sampling rate or the sampling interval needs to be adjusted using **--sampling-interval [-i]** option.
 
 #### Capture Kernel Assembly
 
-With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-assembly** option writes the assembly of every Level Zero kernel the application creates, one file per kernel, to an **asm** directory beside the other output (`asm.<pid>[.<rank>]` in the current or **--output-dir-path** directory, or **asm** under the vtune-lite launcher sub-directory of the **--result-dir** directory):
+With **--metric-query [-q]** or **--metric-sampling [-k]**, the **--capture-assembly** option writes the assembly of every Level Zero kernel the application creates, and with **--opencl** of every OpenCL GPU kernel it creates (`clCreateKernel`, `clCreateKernelsInProgram`), one file per kernel, to an **asm** directory beside the other output (`asm.<pid>[.<rank>]` in the current or **--output-dir-path** directory, or **asm** under the vtune-lite launcher sub-directory of the **--result-dir** directory):
 
 ```sh
 $ vtune-lite -q --capture-assembly ./testapp
 ```
 
-A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
+A file named `<device_id>.<pid>.<kernel_id>.asm` holds the assembly instructions of the kernel, the source locations of its instructions (if the kernel is compiled with **-g**) and, unless **--skip-def-analysis** is given, the instructions each instruction depends on, the same as the files **--stall-sampling** writes for the sampled kernels. Each `.asm` file has its kernel's `.bin` file beside it, as described above for **--stall-sampling**. Level Zero kernels filtered out by **--include-kernels**/**--exclude-kernels** are not captured. An OpenCL kernel is captured from its program's device binary. For an ahead-of-time program built for several targets (an ocloc fat binary) that is the zebin built for exactly the device, so a kernel is not captured when the fat binary has none (the runtime may still run a member built for a compatible device, which is not used), nor when its program's binary cannot be read or saved; a warning names the device or the error. Kernels are disassembled by vtune-lite after the application exits, which needs the **libiga64** library of the Intel® Graphics Compiler. **--capture-assembly** is implied by **--stall-sampling**, which writes the assembly of the sampled kernels.
 
 #### Sample Metrics of MPI Ranks
 
@@ -1137,9 +1162,9 @@ Run **vtune-lite-perfmetrics** in a shell window with **-q** option, for example
      XVE_INST_EXECUTED_CONTROL_ALL_UTILIZATION[%],XVE_INST_EXECUTED_XMX_ALL_UTILIZATION[%]" -y "Stall and Utilizations" -t "Stall and Utilizations" ./perf.metrics.1092768.csv
     ```
 
-The **-q** option starts a http server.
+The **-q** (`--http`) option keeps old HTTP links working by redirecting them to HTTPS on the same `localhost:8000` port. Only the redirect is sent over HTTP; the report is served over TLS.
 
-If you have a .json file that contains https links generated using earlier versions of the tool, please use **-p** instead of **-q**. In this case, if no certificate and private key are provided, a self-signed certificate and private key will be generated and used.
+Use **-p** (`--https`) for HTTPS only. Both modes use the same [localhost certificate](#view), and neither is needed for file-only reports.
     
 Now load the event trace .pftrace file into https://ui.perfetto.dev:
 

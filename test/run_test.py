@@ -116,6 +116,13 @@ def run_and_signal(command, signal_name, signal_after):
         err.seek(0)
         return subprocess.CompletedProcess(command, proc.returncode, out.read(), err.read()), error
 
+def kernel_info_path(metrics_path):
+    """The kernelinfo file beside a metrics file: the last "metrics" in its name becomes
+    "kernelinfo", as in perfmetrics.KernelInfoPath(), since the app name or -o stem may
+    contain "metrics" too."""
+    head, sep, tail = metrics_path.name.rpartition("metrics")
+    return metrics_path.with_name(head + "kernelinfo" + tail) if sep else metrics_path
+
 def contains_non_whitespace(path):
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         return any(not ch.isspace() for ch in f.read())
@@ -139,7 +146,7 @@ def mpiexec_command(num_ranks):
     return command
 
 
-def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_prog, test_bin_dir, test_output_dir, use_mpiexec=False, num_ranks=1, specific_test_case=None, vtune_lite_exe_override=None, skip_golden_compare=False, results_subdir=None, signal_name=None, signal_after=None):
+def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_prog, test_bin_dir, test_output_dir, use_mpiexec=False, num_ranks=1, specific_test_case=None, vtune_lite_exe_override=None, skip_golden_compare=False, results_subdir=None, signal_name=None, signal_after=None, default_metric_names=False):
     is_python_test = test_case_name.find("python") != -1
     build_dir = test_layout.vtune_lite_build_dir()
     vtune_lite_exe = (test_layout.vtune_lite_exe_in(build_dir)
@@ -153,6 +160,11 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
     # the standalone the repository root layout.
     if vtune_lite_exe_override:
         vtune_lite_exe = vtune_lite_exe_override
+    # --default-metric-names runs vtune-lite in another working directory.
+    if default_metric_names:
+        vtune_lite_exe = os.path.abspath(vtune_lite_exe)
+        if not is_python_test:
+            test_case = os.path.abspath(test_case).replace("\\", "/")
     
     # Check if test case executable exists
     if not os.path.exists(test_case):
@@ -268,6 +280,11 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
     else:
         if is_chrome_logging_present:
             command += ["--output-dir-path", output_dir]
+        elif is_metrics_scenario and default_metric_names:
+            # No -o: vtune-lite names the metric files <app>.metrics.<pid>.csv and
+            # <app>.kernelinfo.<pid>.csv in its working directory, the per-test
+            # scratch directory (where the collection glob below looks).
+            os.makedirs(metric_dir, exist_ok = True)
         elif is_metrics_scenario:
             # Metric files are written next to the -o base name; anchor it at
             # a per-test scratch directory (where the collection glob below
@@ -311,7 +328,9 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
             # checks below decide the result.
             print(f"[INFO] vtune-lite handled {signal_name} and exited with {result.returncode}.", file = sys.stderr)
         else:
-            result = subprocess.run(command, text=True, capture_output=True) # executing vtune-lite command
+            # With default metric names the files land in the working directory.
+            run_dir = metric_dir if (is_metrics_scenario and default_metric_names) else None
+            result = subprocess.run(command, text=True, capture_output=True, cwd=run_dir) # executing vtune-lite command
         if result.returncode != 0 and not signal_name:
             print(f"[ERROR] vtune-lite execution failed with return code {result.returncode}.", file = sys.stderr)
             print(f"[ERROR] vtune-lite command {' '.join(command)} failed.", file = sys.stderr)
@@ -325,9 +344,18 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
         if not is_result_dir:
             # Metric logs need to be moved to result folder
             if is_metrics_scenario:
-                # Find all files starting with "metric" in the scratch directory
-                pattern = os.path.join(metric_dir, "metric*")
-                metric_files = glob.glob(pattern)
+                # Find all files starting with "metric" in the scratch directory, or
+                # with the default names, the application's.
+                if default_metric_names:
+                    app_name = os.path.splitext(os.path.basename(test_case))[0]
+                    metric_files = (glob.glob(os.path.join(metric_dir, f"{app_name}.metrics.*.csv"))
+                                    + glob.glob(os.path.join(metric_dir, f"{app_name}.kernelinfo.*.csv")))
+                    if not any(".metrics." in f for f in metric_files):
+                        print(f"[ERROR] No {app_name}.metrics.<pid>.csv in {metric_dir}: "
+                              f"{os.listdir(metric_dir)}", file = sys.stderr)
+                        return 1
+                else:
+                    metric_files = glob.glob(os.path.join(metric_dir, "metric*"))
                 print(f"[INFO] Found metric files: {metric_files}", file = sys.stderr)
                 # Move each file to destination
                 for file_path in metric_files:
@@ -384,6 +412,14 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
                                 for pattern in ("metrics_*", "metrics.csv")
                                 for f in result_dir.rglob(pattern) if f.is_file()]
                 print(f"[INFO] Found metrics files: {output_files}")
+                # Each metrics file's kernel names are in a kernelinfo file beside it.
+                for metrics_file in output_files:
+                    path = result_dir / metrics_file
+                    kernel_info = kernel_info_path(path)
+                    if path.stat().st_size > 0 and not kernel_info.is_file():
+                        print(f"[ERROR] {kernel_info.name} not found beside {metrics_file}.", file = sys.stderr)
+                        output_files = []
+                        break
                 # -k/-q also imply device timing when no chrome logging is
                 # requested, so require the timing report too: a missing report
                 # (e.g. lost during process teardown) must fail the test.
@@ -472,6 +508,12 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
                 cmd += ['--cmd'] + command[1:]
             
             rc = subprocess.run(cmd, text=True)
+            if rc.returncode == SKIPPED_RETURN_CODE:
+                # The checker cannot run on this machine; its log says why. Printed last, as
+                # the reason the Skipped result shows.
+                checker = os.path.basename(extra_test_prog)
+                print(f"[INFO] {checker} cannot run on this machine; skipped")
+                return SKIPPED_RETURN_CODE
             if rc.returncode != 0:
                 return 1  # extra test prog failed
             else:
@@ -484,16 +526,21 @@ def run_vtune_lite(cmake_root_path, scenarios, test_case_name, args, extra_test_
             print(f"[INFO] Metric files written after {signal_name}: {output_files}", file = sys.stderr)
             return 0
         elif not scenario_set.isdisjoint(set(["-k", "-q"])):
-            min_no_of_lines = 4 # Metric files has initial few lines for headers etc..
             for output_file in output_files:
                 root_dir = result_dir if is_result_dir else output_dir
-                with open(os.path.join(root_dir, output_file), 'r') as outfile:
+                path = Path(root_dir) / output_file
+                # The kernel names are in the kernelinfo file beside it.
+                if not kernel_info_path(path).is_file():
+                    print(f"[ERROR] No kernelinfo file beside metric file '{output_file}'.")
+                    return 1
+                with open(path, 'r') as outfile:
+                    # A column header, then the counter rows; the device banners do not count.
+                    lines = [l for l in outfile.readlines() if l.strip() and not l.startswith("===")]
                     # Check to make sure file has counter values generated.
-                    if len(outfile.readlines()) <= min_no_of_lines:
+                    if len(lines) <= 1:
                         print(f"[ERROR] Metric file '{output_file}' is not having counters present.")
-                        return 1 # Metric file should have more than 4 line present.
+                        return 1
         elif scenario_set.isdisjoint(set(["--device-timing", "-d", "--device-timeline", "-t"])):
-            min_no_of_lines = 4 # Metric files has initial few lines for headers etc..
             print(f"[INFO] Nothing to compare for {scenario_set} hence exiting early.", file = sys.stderr)
             # check if unidiff support validation for current scenario else return early as success
             return 0
@@ -650,6 +697,9 @@ def main():
                              'Linux only.')
     parser.add_argument('--signal-after', type=float, default=5,
                         help='Seconds before --signal is sent (default: 5)')
+    parser.add_argument('--default-metric-names', action='store_true',
+                        help='Metric scenarios: run without -o, so vtune-lite uses its default '
+                             '<app>.metrics.<pid>.csv / <app>.kernelinfo.<pid>.csv names')
     parser.add_argument('-s', '--scenario', type=str, required=True,
                         help='vtune-lite scenario options to run, or "native" to run the application without vtune-lite')
     parser.add_argument('args', nargs=argparse.REMAINDER, help='Application and its arguments (parsing stops here)')
@@ -676,7 +726,7 @@ def main():
                        args.extra_test_prog, args.test_bin_dir, args.output_dir,
                        args.mpiexec, args.num_ranks, args.test_case,
                        args.vtune_lite_exe, args.skip_golden_compare, args.results_subdir,
-                       args.signal, args.signal_after)
+                       args.signal, args.signal_after, args.default_metric_names)
 
 if __name__ == "__main__":
     sys.exit(main())

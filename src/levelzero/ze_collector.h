@@ -18,13 +18,13 @@
 #include <shared_mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <type_traits>
 #include <vector>
 #include <cmath>
 #include <cinttypes>
 #include <fstream>
 #include <sstream>
-#include <sys/stat.h>
 
 #if !defined(_WIN32) && (defined(__gnu_linux__) || defined(__unix__))
 #include <dlfcn.h>
@@ -46,6 +46,7 @@
 #include "ze_loader.h"
 #include "common_header.gen"
 #include "logger_factory.h"
+#include "metric_reporter.h"
 #include "ze_metrics_config.h"
 #include "kernel_extractor.h"
 
@@ -765,6 +766,7 @@ struct ZeCommandMetricQuery {
   ze_device_handle_t device_;
   ZeKernelCommandType type_;
   bool immediate_;
+  bool skip_;  // the command is filtered out (see ZeCommand::skip_): consume the query, keep no profile
 };
 
 struct ZeCommand {
@@ -801,6 +803,10 @@ struct ZeCommand {
   bool implicit_scaling_;
   bool immediate_;
   bool graph_command_;  // true if this command is part of a graph execution (event is owned by graph)
+  // The kernel bound to a mutable command id was replaced by one that --include-kernels/
+  // --exclude-kernels filters out: the shadow command stays (its slot, events and timestamps
+  // are still part of the list) but a replay reports nothing.
+  bool skip_;
   uintptr_t command_list_generation_;  // graph replay clones: generation of command_list_'s descriptor
 };
 
@@ -907,6 +913,7 @@ struct ZeDeviceSubmissions {
     command->index_timestamps_on_commands_completion_ = nullptr;   // indices to timestamps_on_commands_completion_
     command->index_timestamps_on_event_reset_ = nullptr;
     command->graph_command_ = false;
+    command->skip_ = false;
     command->command_list_generation_ = 0;
 
     return command;
@@ -937,7 +944,7 @@ struct ZeDeviceSubmissions {
       // Do not reset cmd->event_ here: the command may have completed and signaled it.
       // ProcessCommandSubmitted() resets it.
 
-      if (kids) {
+      if (kids && !cmd->skip_) {
         kids->push_back(cmd->instance_id_);
       }
       SubmitKernelCommand(cmd);
@@ -1007,6 +1014,7 @@ struct ZeDeviceSubmissions {
     query->metric_query_ = nullptr;
     query->metric_query_event_ = nullptr;
     query->device_ = nullptr;
+    query->skip_ = false;
 
     return query;
   }
@@ -1102,6 +1110,29 @@ struct ZeKernelCommandProperties {
 // these will not go away when ZeCollector is destructed
 static std::shared_mutex kernel_command_properties_mutex_;
 static std::map<uint64_t, ZeKernelCommandProperties> *kernel_command_properties_ = nullptr;
+// The KernelInfoIds of the kernels launched through Level Zero (see UniKernelInfoId), by full
+// kernel name. A name seen before is looked up under a shared lock; only a new name takes
+// the lock exclusively.
+static std::shared_mutex ze_kernel_info_ids_mutex_;
+static std::unordered_map<std::string, uint64_t> ze_kernel_info_ids_;
+
+inline uint64_t GetZeKernelInfoId(const std::string& full_name) {
+  {
+    std::shared_lock<std::shared_mutex> lock(ze_kernel_info_ids_mutex_);
+    auto it = ze_kernel_info_ids_.find(full_name);
+    if (it != ze_kernel_info_ids_.end()) {
+      return it->second;
+    }
+  }
+  std::unique_lock<std::shared_mutex> lock(ze_kernel_info_ids_mutex_);
+  // Another thread may have added the name since the shared lock was released.
+  auto [it, inserted] = ze_kernel_info_ids_.try_emplace(full_name, 0);
+  if (inserted) {
+    it->second = UniKernelInfoId::GetKernelInfoId();
+  }
+  return it->second;
+}
+
 static std::map<ze_kernel_handle_t, ZeKernelCommandProperties> *active_kernel_properties_ = nullptr;
 static std::map<uint64_t, ZeKernelCommandProperties> *active_command_properties_ = nullptr;
 // The kernel id the stall data knows a kernel by: that of its first creation, keyed by module id
@@ -1176,6 +1207,11 @@ struct ZeCommandListLifetime {
   bool destroying_ = false;
 };
 
+// Number of command lists with a mutable command id requested and not yet bound to a command
+// (ZeCommandList::has_next_command_id_). Zero for any application that does not use mutable
+// command lists, so the exit of every append can skip the lookup of its command list.
+static std::atomic<uint32_t> pending_mutable_command_ids_{0};
+
 struct ZeCommandList {
   ZeCommandList() = default;
   ZeCommandList(const ZeCommandList&) = delete;
@@ -1185,11 +1221,49 @@ struct ZeCommandList {
     ClearCommands();
   }
 
+  // Keeps pending_mutable_command_ids_ in step with has_next_command_id_ (caller holds
+  // command_lists_mutex_ exclusively, or has the list to itself).
+  void SetPendingCommandId(bool pending) {
+    if (pending != has_next_command_id_) {
+      has_next_command_id_ = pending;
+      if (pending) {
+        pending_mutable_command_ids_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        pending_mutable_command_ids_.fetch_sub(1, std::memory_order_relaxed);
+      }
+    }
+  }
+
   void ClearCommands() {
     for (auto command : commands_) delete command;
     commands_.clear();
+    ForgetMutableCommands();
     for (auto query : metric_queries_) delete query;
     metric_queries_.clear();
+  }
+
+  // Appends a command to the shadow list. If the application asked for a mutable command
+  // id right before this append (zeCommandListGetNextCommandIdExp), the id is bound to
+  // this command so later updates of that id can mutate it. Caller holds command_lists_mutex_
+  // exclusively.
+  void RecordCommand(ZeCommand *command) {
+    commands_.push_back(command);
+    if (has_next_command_id_) {
+      mutable_commands_[next_command_id_] = command;
+      SetPendingCommandId(false);
+    }
+  }
+
+  // Mutable command ids are only valid for the commands recorded since the last reset.
+  void ForgetMutableCommands() {
+    mutable_commands_.clear();
+    SetPendingCommandId(false);
+  }
+
+  void ForgetMutableCommand(const ZeCommand *command) {
+    for (auto it = mutable_commands_.begin(); it != mutable_commands_.end();) {
+      it = (it->second == command) ? mutable_commands_.erase(it) : std::next(it);
+    }
   }
 
   ze_command_list_handle_t cmdlist_;
@@ -1206,6 +1280,14 @@ struct ZeCommandList {
   bool implicit_scaling_;
   bool in_order_;
   std::vector<ZeCommand *> commands_;  // if non-immediate command list
+  // Mutable command list support: command id given to the application -> its shadow command
+  // in commands_ (owned by commands_, never deleted through this map).
+  std::map<uint64_t, ZeCommand *> mutable_commands_;
+  uint64_t next_command_id_ = 0;  // id returned for the command to be appended next
+  bool has_next_command_id_ = false;
+  // The pending id was requested with the signal event mutable (flags 0 means every flag bar
+  // kernel instruction, so it counts as mutable too).
+  bool next_command_id_signal_mutable_ = false;
   std::vector<ZeCommandMetricQuery *> metric_queries_;  // if non-immediate command list
   std::vector<ze_kernel_timestamp_result_t *> timestamps_on_event_reset_; // timestamps queried on event reset
   ze_kernel_timestamp_result_t *timestamps_on_commands_completion_; // timestamps queried on commands completion
@@ -1237,24 +1319,39 @@ typedef void (*OnZeKernelFinishCallback)(uint64_t kid, uint64_t tid, uint64_t st
 
 ze_result_t (*ZexKernelGetBaseAddress)(ze_kernel_handle_t hKernel, uint64_t *baseAddress) = nullptr;
 
-inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size, bool detailed = true) {
+// The kernel or command's name, quoted (it may contain ","), with its shapes if detailed:
+// "name[SIMD16 {56; 1; 1} {64; 8; 1}]" ("name[{56; 1; 1} {64; 8; 1}]" if the SIMD width is
+// unknown), "name[128000000]" or "name"; "" if id is unknown.
+// If kernel_info_id is given and id is known, it receives the KernelInfoId of the full
+// (detailed) name (see ze_kernel_info_ids_), whether or not detailed is set.
+//
+// display selects the name for output (--no-kernel-signature drops the signature of a compute
+// kernel) rather than the name that identifies the kernel. Use GetZeKernelCommandName() for
+// comparisons, aggregation and the files read back later, GetZeKernelDisplayName() for labels.
+inline std::string GetZeKernelCommandNameImpl(uint64_t id, const ze_group_count_t& group_count, size_t size,
+                                              bool detailed, uint64_t* kernel_info_id, bool display) {
   std::string str;
   kernel_command_properties_mutex_.lock_shared();
   auto it = kernel_command_properties_->find(id);
   if (it != kernel_command_properties_->end()) {
-    str = "\"";
-    str += std::move(utils::Demangle(it->second.name_.c_str()));  // quote kernel name which may contain ","
-    if (detailed) {
+    // str is the name, then the name with its shapes (the full name), then the result.
+    str = utils::Demangle(it->second.name_.c_str());
+    size_t name_size = str.size();
+    if (detailed || (kernel_info_id != nullptr)) {
+      std::string shapes;
       if (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) {
+        // "[SIMD16 {..} {..}]", or "[{..} {..}]" when the SIMD width is unknown.
+        shapes = "[";
         if (it->second.simd_width_ > 0) {
-          str += "[SIMD";
+          shapes += "SIMD";
           if (it->second.simd_width_ == 1) {
-            str += "_ANY";
+            shapes += "_ANY";
           } else {
-            str += std::to_string(it->second.simd_width_);
+            shapes += std::to_string(it->second.simd_width_);
           }
+          shapes += " ";
         }
-        str = str + " {" +
+        shapes = shapes + "{" +
           std::to_string(group_count.groupCountX) + "; " +
           std::to_string(group_count.groupCountY) + "; " +
           std::to_string(group_count.groupCountZ) + "} {" +
@@ -1263,10 +1360,25 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
           std::to_string(it->second.group_size_.z) + "}]";
       }
       else if ((it->second.type_ == KERNEL_COMMAND_TYPE_MEMORY) && (size > 0)) {
-        str = str + "[" + std::to_string(size) + "]";
+        shapes = "[" + std::to_string(size) + "]";
       }
+      str += shapes;
     }
-    str += "\"";  // quote kernel name
+    if (kernel_info_id != nullptr) {
+      *kernel_info_id = GetZeKernelInfoId(str);  // of the full name, whatever is shown
+    }
+    // --no-kernel-signature: show the name of a compute kernel without its signature. The
+    // kernel info id above is of the full name, so it does not change with the option.
+    if (display && (it->second.type_ == KERNEL_COMMAND_TYPE_COMPUTE) && utils::NoKernelSignature()) {
+      std::string stripped = utils::StripKernelSignature(str.substr(0, name_size));
+      str.replace(0, name_size, stripped);
+      name_size = stripped.size();
+    }
+    if (!detailed) {
+      str.resize(name_size);
+    }
+    str.insert(str.begin(), '"');  // quote kernel name which may contain ","
+    str += '"';
   }
 
   kernel_command_properties_mutex_.unlock_shared();
@@ -1274,9 +1386,28 @@ inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& g
   return str;
 }
 
-inline std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size, bool detailed = true) {
+// The full name: it identifies the kernel.
+inline std::string GetZeKernelCommandName(uint64_t id, const ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true, uint64_t* kernel_info_id = nullptr) {
+  return GetZeKernelCommandNameImpl(id, group_count, size, detailed, kernel_info_id, false);
+}
+
+inline std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true, uint64_t* kernel_info_id = nullptr) {
   const ze_group_count_t& gcount = group_count;
-  return GetZeKernelCommandName(id, gcount, size, detailed);
+  return GetZeKernelCommandNameImpl(id, gcount, size, detailed, kernel_info_id, false);
+}
+
+// The name to show: without the signature of a compute kernel under --no-kernel-signature.
+inline std::string GetZeKernelDisplayName(uint64_t id, const ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true) {
+  return GetZeKernelCommandNameImpl(id, group_count, size, detailed, nullptr, true);
+}
+
+inline std::string GetZeKernelDisplayName(uint64_t id, ze_group_count_t& group_count, size_t size,
+                                          bool detailed = true) {
+  const ze_group_count_t& gcount = group_count;
+  return GetZeKernelCommandNameImpl(id, gcount, size, detailed, nullptr, true);
 }
 
 inline uint64_t GetZeKernelId(uint64_t id) {
@@ -1687,10 +1818,10 @@ class ZeCollector {
       total_time += it.second.execute_time_;
       std::string kname;
       if (it.first.tile_ >= 0) {
-        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       else {
-        kname = GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       if (kname.size() > max_name_size) {
         max_name_size = kname.size();
@@ -1801,10 +1932,10 @@ class ZeCollector {
       total_submit_time += it.second.submit_time_;
       std::string kname;
       if (it.first.tile_ >= 0) {
-        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = "Tile #" + std::to_string(it.first.tile_) + ": " + GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       else {
-        kname = GetZeKernelCommandName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
+        kname = GetZeKernelDisplayName(it.first.kernel_command_id_, it.first.group_count_, it.first.mem_size_, options_.verbose);
       }
       if (kname.size() > max_name_size) {
         max_name_size = kname.size();
@@ -1858,7 +1989,13 @@ class ZeCollector {
 
 #ifndef _WIN32
   // Called from the atfork child handler (see tracer.cc).
-  void MarkForkedChild() { in_forked_child_ = true; }
+  void MarkForkedChild() {
+    in_forked_child_ = true;
+    // The child's loggers are reopened on its own files, which the writers have not
+    // written to.
+    query_reporters_.clear();
+    query_report_device_ = -1;
+  }
 #endif /* _WIN32 */
 
   void DisableTracing() {
@@ -2061,15 +2198,14 @@ class ZeCollector {
         exclude_kernels_(exclude_kernels) {
     data_dir_name_ = data_dir_name;
     // --capture-assembly writes into vtune-lite's data directory, which this process may
-    // not see (an MPI rank on another node, a private /tmp). Capture nothing then: opening
-    // the first .kprops file there would exit the application (UniLogger). Stall sampling
-    // has always needed the directory, so it is left alone.
+    // not see or not be able to write (an MPI rank on another node, a private /tmp, another
+    // user). Capture nothing then: opening the first .kprops file there would exit the
+    // application (UniLogger). Stall sampling has always needed the directory, so it is
+    // left alone.
     if (options_.capture_assembly && !options_.stall_sampling) {
-      struct stat dir_stat;
-      if (data_dir_name_.empty() || stat(data_dir_name_.c_str(), &dir_stat) != 0 ||
-          !(dir_stat.st_mode & S_IFDIR)) {
+      if (!utils::IsWritableDirectory(data_dir_name_)) {
         std::cerr << "[WARNING] Data directory " << data_dir_name_
-                  << " is not accessible from process " << utils::GetPid()
+                  << " is not writable from process " << utils::GetPid()
                   << ", its kernel assembly will not be captured" << std::endl;
         options_.capture_assembly = 0;
       }
@@ -2547,9 +2683,11 @@ class ZeCollector {
             }
           }
         }
-      } else {
+      } else if (!command_metric_query->skip_) {
         return false;
       }
+      // A filtered-out command has no profile to attach the data to: the query is consumed
+      // and reset all the same, or it would stay pending (and unreusable) for good.
       event_cache_.ResetEvent(command_metric_query->metric_query_event_);
       query_pools_.ResetQuery(command_metric_query->metric_query_);
       if (command_metric_query->immediate_) {
@@ -2624,13 +2762,12 @@ class ZeCollector {
               exit(-1);
         }
         for (auto& prof : profiles.second) {
+          uint64_t kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+          std::string kname = GetZeKernelCommandName(prof->kernel_command_id_, prof->group_count_, prof->mem_size_, true, &kernel_info_id);
           for (auto& ts : prof->timestamps_) {
-            std::string kname = GetZeKernelCommandName(prof->kernel_command_id_, prof->group_count_, prof->mem_size_);
-            ktime_logger->Log(std::to_string(ts.subdevice_id) + "\n");
-            ktime_logger->Log(std::to_string(prof->instance_id_) + "\n");
-            ktime_logger->Log(std::to_string(ts.metric_start) + "\n");
-            ktime_logger->Log(std::to_string(ts.metric_end) + "\n");
-            ktime_logger->Log(kname + "\n");
+            ktime_logger->Log(KernelTimeRecordText(ts.subdevice_id, prof->instance_id_,
+                                                   kernel_info_id, ts.metric_start,
+                                                   ts.metric_end, kname));
           }
         }
         ktime_logger->Flush();
@@ -2648,8 +2785,8 @@ class ZeCollector {
 #ifdef _WIN32
     // On Windows, L0 may be unloaded by now, so the metric data is saved to
     // <data_dir>/.metrics.<pid>.q and computed in the parent process. Each entry: device id
-    // (int32_t), kernel name size (size_t), kernel name, instance id (uint64_t), metric
-    // data size (uint64_t), metric data.
+    // (int32_t), kernel name size (size_t), kernel name, instance id (uint64_t), kernel info
+    // id (uint64_t), metric data size (uint64_t), metric data.
 
     std::string fpath = logger_factory_->GenerateLogFileName(LOGGER_TYPE_METRICS_QUERY_TEMP);
     // Append: FlushData() can run more than once (an explicit flush and again
@@ -2698,7 +2835,8 @@ class ZeCollector {
           }
         }
 
-        std::string kname = GetZeKernelCommandName(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_);
+        uint64_t kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+        std::string kname = GetZeKernelCommandName(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_, true, &kernel_info_id);
         if (kname.empty()) {
           // skip invalid kernels; should never get here
           it = global_kernel_profiles_.erase(it);
@@ -2710,6 +2848,7 @@ class ZeCollector {
         mf.write(reinterpret_cast<char *>(&(kname_size)), sizeof(size_t));
         mf.write(kname.c_str(), kname_size);
         mf.write(reinterpret_cast<char *>(&(it->second.instance_id_)), sizeof(uint64_t));
+        mf.write(reinterpret_cast<char *>(&kernel_info_id), sizeof(uint64_t));
         uint64_t metrics_size =  it->second.metrics_->size();
         mf.write(reinterpret_cast<char *>(&(metrics_size)), sizeof(uint64_t));
         mf.write(reinterpret_cast<char *>(it->second.metrics_->data()), it->second.metrics_->size());
@@ -2722,9 +2861,11 @@ class ZeCollector {
 #else /* LINUX */
 
     std::shared_ptr<UniLogger> metric_logger = nullptr;
-    // A --result-dir run has a file per device, a legacy run one for all of them. Keyed by
-    // file name; announced only if written to, since an empty file is removed on close.
-    std::map<std::string, std::shared_ptr<UniLogger>> metric_files;
+    std::shared_ptr<UniLogger> kernel_info_logger = nullptr;
+    // A --result-dir run has a metrics and a kernel info file per device, a legacy run one
+    // pair for all of them. Keyed by metrics file name; announced only if written to, since
+    // an empty file is removed on close.
+    std::map<std::string, std::pair<std::shared_ptr<UniLogger>, std::shared_ptr<UniLogger>>> report_files;
 
     std::cerr << "[INFO] Post-processing metric data is in progress. "
               << "This may take a while, please do not interrupt." << std::endl;
@@ -2737,6 +2878,7 @@ class ZeCollector {
       zet_metric_group_handle_t group = nullptr;
       std::vector<std::string> metric_names;
       std::string counter_header;
+      MetricReporter* writer = nullptr;
       for (auto it = global_kernel_profiles_.begin(); it != global_kernel_profiles_.end();) {
         if ((it->second.metrics_ == nullptr) || it->second.metrics_->empty()) {
           it = global_kernel_profiles_.erase(it);
@@ -2772,23 +2914,26 @@ class ZeCollector {
             std::cerr << "[ERROR] Failed to create metric query data file" << std::endl;
             exit(-1);
           }
-          if (metric_logger->IsLogToFile()) {
-            metric_files.emplace(metric_logger->GetLogFileName(), metric_logger);
+          kernel_info_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KERNEL_INFO, did, true, true);
+          report_files.emplace(metric_logger->GetLogFileName(),
+                               std::make_pair(metric_logger, kernel_info_logger));
+          std::unique_ptr<MetricReporter>& reporter = query_reporters_[did];
+          if (reporter == nullptr) {
+            reporter = std::make_unique<MetricReporter>(metric_logger, kernel_info_logger,
+                                                        MetricReporter::Layout::kInstances);
+          }
+          writer = reporter.get();
+
+          // Legacy: the devices share the files, so a device's rows after another
+          // device's start a section of their own.
+          if (logger_factory_->IsLegacy() && query_report_device_ != did) {
+            writer->BeginDevice(did);
+            query_report_device_ = did;
           }
 
-          if (logger_factory_->IsLegacy()) {
-            metric_logger->Log("\n=== Device #" + std::to_string(did) + " Metrics ===\n");
-          }
-
-          // Query metrics are written as a self-contained section per kernel-instance, the
-          // shape time-based sampling also uses, less the SubDeviceId column:
-          //   Kernel, GlobalInstanceId              <- section label, naming the identity
-          //   "<name>", <instance id>                  the section carries
-          //   [SubDeviceId, ]<counter names...>     <- column header: the sub-device, then
-          //   [<sub-device>, ]<counter values...>      all metrics in metric_names order;
-          //                                            one row per sub-device
-          // SubDeviceId is written only when there is more than one sub-device.
-          // The counter names are the same for every section, so build them once.
+          // Keyed by GlobalInstanceId (see MetricReporter); the columns are
+          // [SubDeviceId, ]<all metrics>, one row per sub-device. SubDeviceId is written
+          // only when there is more than one sub-device.
           counter_header.clear();
           for (size_t i = 0; i < metric_names.size(); i++) {
             if (i > 0) {
@@ -2796,7 +2941,6 @@ class ZeCollector {
             }
             counter_header += metric_names[i];
           }
-          counter_header += "\n";
         }
         else {
           if (it->second.device_ != device) {
@@ -2805,7 +2949,13 @@ class ZeCollector {
           }
         }
 
-        std::string kname = GetZeKernelCommandName(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_);
+        uint64_t kernel_info_id = KERNEL_INFO_ID_NO_KERNEL;
+        std::string kname = GetZeKernelCommandName(it->second.kernel_command_id_, it->second.group_count_, it->second.mem_size_, true, &kernel_info_id);
+        if (kname.empty()) {
+          // skip invalid kernels, as on Windows; should never get here
+          it = global_kernel_profiles_.erase(it);
+          continue;
+        }
         uint32_t num_samples = 0;
         uint32_t num_metrics = 0;
         ze_result_t status = ZE_FUNC(zetMetricGroupCalculateMultipleMetricValuesExp)(
@@ -2824,13 +2974,12 @@ class ZeCollector {
 
           if (status == ZE_RESULT_SUCCESS) {
             const bool with_sub_device = (num_samples > 1);
-            // The leading newline puts a blank line before every section.
-            std::string str = "\nKernel, GlobalInstanceId\n" + kname + ", " +
-                              std::to_string(it->second.instance_id_) + "\n" +
-                              (with_sub_device ? "SubDeviceId, " : "") + counter_header;
+            writer->BeginInstance(kname, kernel_info_id, it->second.instance_id_,
+                                  (with_sub_device ? "SubDeviceId, " : "") + counter_header);
             for (uint32_t i = 0; i < num_samples; ++i) {
               uint32_t size = samples[i];
               VTUNE_LITE_ASSERT(size == metric_names.size());
+              std::string str;
 
               // A sample per sub-device, i being the sub-device
               if (with_sub_device) {
@@ -2843,9 +2992,8 @@ class ZeCollector {
                 }
                 str += PrintTypedValue(value[j]);
               }
-              str += "\n";
+              writer->Row(str);
             }
-            metric_logger->Log(str);
           }
           else {
             std::cerr << "[WARNING] Not able to calculate metrics" << std::endl;
@@ -2855,15 +3003,13 @@ class ZeCollector {
           std::cerr << "[WARNING] Not able to calculate metrics" << std::endl;
         }
         it = global_kernel_profiles_.erase(it);
-        metric_logger->Flush();
+        writer->Flush();
       }
     }
     std::cerr << "[INFO] Post-processing metric data is complete." << std::endl;
 
-    for (const auto& [file, logger] : metric_files) {
-      if (!logger->IsEmpty()) {
-        std::cerr << "[INFO] Kernel metrics are stored in " << file << std::endl;
-      }
+    for (const auto& [file, loggers] : report_files) {
+      PrintReportFiles("Kernel", loggers.first, loggers.second);
     }
 #endif /* _WIN32 */
   }
@@ -2990,7 +3136,7 @@ class ZeCollector {
   void PrintCommandCompleted(const ZeCommand *command, uint64_t kernel_start, uint64_t kernel_end) {
     std::string str("Thread ");
     str += std::to_string(command->tid_) + " Device " + std::to_string(reinterpret_cast<uintptr_t>(command->device_)) +
-      " : " + GetZeKernelCommandName(command->kernel_command_id_, command->group_count_, command->mem_size_) + " [ns] " +
+      " : " + GetZeKernelDisplayName(command->kernel_command_id_, command->group_count_, command->mem_size_) + " [ns] " +
       std::to_string(command->append_time_) + " (append) " +
       std::to_string(command->submit_time_) + " (submit) " +
       std::to_string(kernel_start) + " (start) " +
@@ -3021,6 +3167,15 @@ class ZeCollector {
   }
 
   inline void ProcessCommandSubmitted(ZeDeviceSubmissions& submissions, ZeCommand *command, std::vector<uint64_t> *kids, bool on_event) {
+
+    if (command->skip_) {
+      // A mutable command now runs a filtered-out kernel: report nothing, but the signal event
+      // is consumed like any other (see the end of this function).
+      event_cache_.ResetEvent(command->event_);
+      command->event_ = nullptr;
+      command->in_order_counter_event_ = nullptr;
+      return;
+    }
 
     if (kids) {
         kids->push_back(command->instance_id_);
@@ -3736,6 +3891,7 @@ class ZeCollector {
           ProcessAllCommandsSubmitted(nullptr);  // make sure commands submitted already are processed
         }
         ReleaseRecordedCommands(it->second->commands_, it->second->metric_queries_);
+        it->second->ForgetMutableCommands();
         // The released events are recreated unsignaled; nothing is left to reset.
         it->second->executed_while_paused_.store(false, std::memory_order_relaxed);
         it->second->event_to_timestamp_seq_.clear();
@@ -3756,6 +3912,39 @@ class ZeCollector {
     }
 
     command_lists_mutex_.unlock();
+  }
+
+  // The previous execution of cmdlist has completed (its end-of-list event was waited on) and
+  // everything that could be read has been processed. A clone left over is read on the host from
+  // its signal event, and the application reset that event before it was polled (the documented
+  // limit of a mutable command with a mutable signal event): the record is lost, but the clone
+  // must not stay in commands_submitted_ and be polled again on every pass until the event dies.
+  void DropUnreportedHostReadClones(ze_command_list_handle_t cmdlist) {
+    if (local_device_submissions_.IsFinalized()) {
+      return;
+    }
+    // The clone may have been submitted by another thread: scan every thread's submissions,
+    // as ProcessAllCommandsSubmitted() does (same lock, same order: the caller holds no
+    // global_device_submissions_mutex_), and return each clone to the pool of its owner.
+    global_device_submissions_mutex_.lock();
+    if (global_device_submissions_) {
+      for (auto s : *global_device_submissions_) {
+        auto& submissions = *s;
+        auto it = submissions.commands_submitted_.begin();
+        while (it != submissions.commands_submitted_.end()) {
+          ZeCommand *command = *it;
+          if (command->command_list_ == cmdlist && !command->immediate_ && !command->graph_command_ &&
+              command->timestamps_on_event_reset_ == nullptr && command->device_global_timestamps_ == nullptr) {
+            std::cerr << "[WARNING] Dropping a command whose signal event was reset before its timestamps were read" << std::endl;
+            submissions.commands_free_pool_.push_back(command);
+            it = submissions.commands_submitted_.erase(it);
+            continue;
+          }
+          ++it;
+        }
+      }
+    }
+    global_device_submissions_mutex_.unlock();
   }
 
   void PrepareToExecuteCommandLists(
@@ -3796,6 +3985,7 @@ class ZeCollector {
             return;
           }
           ProcessAllCommandsSubmitted(nullptr);  // make sure commands submitted last time are processed
+          DropUnreportedHostReadClones(cmdlist);
           if (ZE_FUNC(zeEventHostReset)(it->second->timestamp_event_to_signal_) != ZE_RESULT_SUCCESS) {    // reset event
             std::cerr << "[ERROR] Failed to reset timestamp event" << std::endl;
             return;
@@ -3845,6 +4035,7 @@ class ZeCollector {
 
           if (cmd_query) {
             *cmd_query = *(command->command_metric_query_);
+            cmd_query->skip_ = command->skip_;
             // Exit callback will reset cmd_query->metric_query_event_ and backfill cmd_query->instance_id_
             local_device_submissions_.StageCommandMetricQuery(cmd_query);
           }
@@ -4039,7 +4230,11 @@ class ZeCollector {
             ZeCommand *command = *cmd_it;
             if (command->event_ == *(params->phEvent)) {
               std::cerr << "[INFO] Remove command from command list on event destroy" << std::endl;
+              it->second->ForgetMutableCommand(command);
               cmd_it = it->second->commands_.erase(cmd_it);
+              // The shadow command is owned by commands_ alone (executions run on copies), and
+              // ClearCommands() can no longer reach it.
+              delete command;
               continue;
             }
             ++cmd_it;
@@ -4262,7 +4457,19 @@ class ZeCollector {
     }
 
     ze_result_t status;
-    if (collector->options_.metric_query && iskernel) {
+    // The driver binds the id requested for the next command to the next append it sees.
+    // MetricQueryBegin is a command of its own and goes in before the application's kernel,
+    // so with an id pending it could take the id and leave the kernel unmutable. Do not
+    // instrument such a kernel with a metric query (it is still timed).
+    bool skip_metric_query = false;
+    if (collector->options_.metric_query && iskernel && collector->HasPendingMutableCommandId(command_list)) {
+      static std::atomic<bool> reported(false);
+      if (!reported.exchange(true)) {
+        std::cerr << "[INFO] Metric query is not collected for kernels of mutable command lists" << std::endl;
+      }
+      skip_metric_query = true;
+    }
+    if (collector->options_.metric_query && iskernel && !skip_metric_query) {
       devices_mutex_.lock_shared();
 
       auto it2 = devices_->find(device);
@@ -4419,7 +4626,16 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        if (reset_event_on_device_) {
+        // A command whose signal event is mutable may get another event after the list is
+        // closed, but the timestamp query recorded at close (OnEnterCommandListClose) keeps
+        // waiting on and reading the event it was given. Such a command reads its timestamps
+        // from its own event on the host instead (command.event_ follows the mutation).
+        // Known limitation: if the application also appends a reset of that event inside the
+        // list, the host read sees an unsignaled event and the launch is not reported. A mutable
+        // command whose signal event cannot change (no SIGNAL_EVENT flag) keeps device-side
+        // capture, which is reset-safe.
+        if (reset_event_on_device_ &&
+            !(it->second->has_next_command_id_ && it->second->next_command_id_signal_mutable_)) {
           int seq = it->second->num_timestamps_++;
           it->second->index_timestamps_on_commands_completion_.push_back(-1);
           it->second->index_timestamps_on_event_reset_.push_back(-1);
@@ -4434,7 +4650,7 @@ class ZeCollector {
 
         desc->timestamp_event_ = it->second->timestamp_event_to_signal_;
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4575,7 +4791,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4711,7 +4927,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4851,7 +5067,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -4977,7 +5193,7 @@ class ZeCollector {
 
         command_lists_mutex_.lock();
 
-        it->second->commands_.push_back(desc);
+        it->second->RecordCommand(desc);
         if (query != nullptr) {
           desc_query->immediate_ = false;
           it->second->metric_queries_.push_back(desc_query);
@@ -6863,6 +7079,8 @@ typedef struct _zex_kernel_register_file_size_exp_t {
       // Then, check exclude_kernels_ to see if the kernel should be excluded (if any match, skip=true).
       desc.skip_ = false;
       if (!collector->include_kernels_.empty() || !collector->exclude_kernels_.empty()) {
+        // The filters match the full demangled name, whether or not --no-kernel-signature
+        // hides the signature in the reports, so existing filter strings keep working.
         std::string demangled_name = utils::Demangle(desc.name_.c_str());
         if (!collector->include_kernels_.empty()) {
           desc.skip_ = true;
@@ -6948,6 +7166,29 @@ typedef struct _zex_kernel_register_file_size_exp_t {
     kernel_command_properties_mutex_.unlock();
   }
 
+  // The kernel command id of the kernel of id with group_size: id itself if it has that group
+  // size, else a variant of the same kernel (same kernel_id_) with it, created if new. The
+  // kernel's active properties (used by later appends) are left as they are.
+  static uint64_t GetKernelCommandIdWithGroupSize(uint64_t id, const ZeKernelGroupSize& group_size) {
+    const std::lock_guard<std::shared_mutex> lock(kernel_command_properties_mutex_);
+    auto it = kernel_command_properties_->find(id);
+    if (it == kernel_command_properties_->end() || SameGroupSize(it->second.group_size_, group_size)) {
+      return id;
+    }
+    for (const auto& [vid, props] : *kernel_command_properties_) {
+      if (props.kernel_id_ == it->second.kernel_id_ && props.kernel_id_ != KERNEL_ID_INVALID &&
+          SameGroupSize(props.group_size_, group_size)) {
+        return vid;
+      }
+    }
+    ZeKernelCommandProperties variant = it->second;
+    variant.id_ = UniKernelId::GetKernelId();
+    variant.group_size_ = group_size;
+    uint64_t new_id = variant.id_;
+    kernel_command_properties_->insert({new_id, std::move(variant)});
+    return new_id;
+  }
+
   static void OnExitKernelSetGroupSize(ze_kernel_set_group_size_params_t* params, ze_result_t result,
     void* /* global_data */, void** /* instance_data */) {
     if (result == ZE_RESULT_SUCCESS) {
@@ -6955,6 +7196,239 @@ typedef struct _zex_kernel_register_file_size_exp_t {
         UpdateKernelGroupSize(*(params->phKernel),
                               ZeKernelGroupSize{*(params->pgroupSizeX), *(params->pgroupSizeY), *(params->pgroupSizeZ)});
       }
+    }
+  }
+
+  // ---- Mutable command lists (ze_mutable_command_list_exp) ----
+  // The shadow command list (ZeCommandList::commands_) is what gets cloned on every
+  // zeCommandQueueExecuteCommandLists, so a mutation of the application's command list must
+  // be applied to the shadow command it was bound to, or the profile keeps describing the
+  // command as it was first appended.
+
+  // Remembers the id the application got for the command it appends next.
+  static bool IsSignalEventMutable(const ze_mutable_command_id_exp_desc_t* desc) {
+    return desc == nullptr || desc->flags == 0 || (desc->flags & ZE_MUTABLE_COMMAND_EXP_FLAG_SIGNAL_EVENT) != 0;
+  }
+
+  void SetNextMutableCommandId(ze_command_list_handle_t command_list, uint64_t command_id, bool signal_mutable) {
+    command_lists_mutex_.lock();
+    auto it = command_lists_.find(command_list);
+    if (it != command_lists_.end() && !it->second->immediate_) {
+      it->second->next_command_id_ = command_id;
+      it->second->next_command_id_signal_mutable_ = signal_mutable;
+      it->second->SetPendingCommandId(true);
+    }
+    command_lists_mutex_.unlock();
+  }
+
+  // Every command list append consumes the id the application requested for "the next
+  // command" (zeCommandListGetNextCommandIdExp), whether or not the tool recorded a shadow
+  // command for it: the append may be skipped, fail, be captured into a graph or not be a
+  // kernel at all. The generated exit callback of every zeCommandListAppend* calls this after
+  // the collector's own handler (which binds the id in RecordCommand), so an id that is still
+  // pending then belongs to a command with no shadow and must not bind to a later one.
+  void DropPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    if (pending_mutable_command_ids_.load(std::memory_order_relaxed) == 0) {
+      return;  // no list has one: no lock, no lookup
+    }
+    command_lists_mutex_.lock_shared();
+    auto it = command_lists_.find(command_list);
+    bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
+    command_lists_mutex_.unlock_shared();
+    if (!pending) {
+      return;  // the common case: no lock upgrade on the append path
+    }
+    command_lists_mutex_.lock();
+    it = command_lists_.find(command_list);
+    if (it != command_lists_.end()) {
+      it->second->SetPendingCommandId(false);
+    }
+    command_lists_mutex_.unlock();
+  }
+
+  bool HasPendingMutableCommandId(ze_command_list_handle_t command_list) {
+    if (pending_mutable_command_ids_.load(std::memory_order_relaxed) == 0) {
+      return false;
+    }
+    command_lists_mutex_.lock_shared();
+    auto it = command_lists_.find(command_list);
+    bool pending = (it != command_lists_.end()) && it->second->has_next_command_id_;
+    command_lists_mutex_.unlock_shared();
+    return pending;
+  }
+
+  // Applies fn to the shadow command of command_id; false if there is none (the command was
+  // not instrumented, or the list was reset).
+  template <typename F>
+  bool MutateShadowCommand(ze_command_list_handle_t command_list, uint64_t command_id, F fn) {
+    bool found = false;
+    command_lists_mutex_.lock();
+    auto it = command_lists_.find(command_list);
+    if (it != command_lists_.end()) {
+      auto cit = it->second->mutable_commands_.find(command_id);
+      if (cit != it->second->mutable_commands_.end()) {
+        fn(*it->second, *cit->second);
+        found = true;
+      }
+    }
+    command_lists_mutex_.unlock();
+    return found;
+  }
+
+  static void OnExitCommandListGetNextCommandIdExp(
+      ze_command_list_get_next_command_id_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
+      reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
+          *(params->phCommandList), **(params->ppCommandId), IsSignalEventMutable(*(params->pdesc)));
+    }
+  }
+
+  static void OnExitCommandListGetNextCommandIdWithKernelsExp(
+      ze_command_list_get_next_command_id_with_kernels_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result == ZE_RESULT_SUCCESS && *(params->ppCommandId) != nullptr) {
+      reinterpret_cast<ZeCollector*>(global_data)->SetNextMutableCommandId(
+          *(params->phCommandList), **(params->ppCommandId), IsSignalEventMutable(*(params->pdesc)));
+    }
+  }
+
+  // Group count and group size updates arrive as a pNext chain of descriptors.
+  static void OnExitCommandListUpdateMutableCommandsExp(
+      ze_command_list_update_mutable_commands_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result != ZE_RESULT_SUCCESS || *(params->pdesc) == nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_command_list_handle_t command_list = *(params->phCommandList);
+    const void* node = (*(params->pdesc))->pNext;
+    while (node != nullptr) {
+      auto base = reinterpret_cast<const ze_base_desc_t*>(node);
+      if (base->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_COUNT_EXP_DESC) {
+        auto d = reinterpret_cast<const ze_mutable_group_count_exp_desc_t*>(node);
+        if (d->pGroupCount != nullptr) {
+          ze_group_count_t group_count = *(d->pGroupCount);
+          collector->MutateShadowCommand(command_list, d->commandId,
+            [&](ZeCommandList&, ZeCommand& command) { command.group_count_ = group_count; });
+        }
+      }
+      else if (base->stype == ZE_STRUCTURE_TYPE_MUTABLE_GROUP_SIZE_EXP_DESC) {
+        auto d = reinterpret_cast<const ze_mutable_group_size_exp_desc_t*>(node);
+        ZeKernelGroupSize group_size{d->groupSizeX, d->groupSizeY, d->groupSizeZ};
+        // The reported group size is that of the command's kernel command id, so the command
+        // is rebound to the id of its kernel with the new group size. Earlier submissions keep
+        // their own copy of the old id.
+        uint64_t old_id = KERNEL_ID_INVALID;
+        if (collector->MutateShadowCommand(command_list, d->commandId,
+              [&](ZeCommandList&, ZeCommand& command) { old_id = command.kernel_command_id_; })) {
+          uint64_t new_id = GetKernelCommandIdWithGroupSize(old_id, group_size);
+          collector->MutateShadowCommand(command_list, d->commandId,
+            [&](ZeCommandList&, ZeCommand& command) {
+              command.kernel_command_id_ = new_id;
+              command.group_size_ = group_size;
+            });
+        }
+      }
+      // kernel arguments and global offset do not change anything the tool reports
+      node = base->pNext;
+    }
+  }
+
+  // The command now runs another kernel: rebind the shadow command to its identity and group size.
+  static void OnExitCommandListUpdateMutableCommandKernelsExp(
+      ze_command_list_update_mutable_command_kernels_exp_params_t* params, ze_result_t result,
+      void* global_data, void** /* instance_data */) {
+    if (result != ZE_RESULT_SUCCESS || *(params->ppCommandId) == nullptr || *(params->pphKernels) == nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    for (uint32_t i = 0; i < *(params->pnumKernels); i++) {
+      ze_kernel_handle_t kernel = (*(params->pphKernels))[i];
+      uint64_t kernel_id = 0;
+      ZeKernelGroupSize group_size{};
+      bool skip = false;
+      bool found = false;
+
+      kernel_command_properties_mutex_.lock_shared();
+      auto kit = active_kernel_properties_->find(kernel);
+      if (kit != active_kernel_properties_->end()) {
+        kernel_id = kit->second.id_;
+        group_size = kit->second.group_size_;
+        skip = kit->second.skip_;
+        found = true;
+      }
+      kernel_command_properties_mutex_.unlock_shared();
+
+      if (!found) {
+        std::cerr << "[ERROR] Kernel (" << kernel << ") is not found." << std::endl;
+        continue;
+      }
+      // Known limitation: a command whose first kernel was filtered out has no shadow command
+      // (nothing was instrumented), so replacing it with an included kernel is not reported.
+      collector->MutateShadowCommand(*(params->phCommandList), (*(params->ppCommandId))[i],
+        [&](ZeCommandList&, ZeCommand& command) {
+          command.kernel_command_id_ = kernel_id;
+          command.group_size_ = group_size;
+          command.skip_ = skip;  // the new kernel's filter decision applies from now on
+        });
+    }
+  }
+
+  // The tool owns the signal event of every instrumented command (it reads the timestamps from
+  // it), so an update that would remove the event (nullptr) gets a tool event instead.
+  static void OnEnterCommandListUpdateMutableCommandSignalEventExp(
+      ze_command_list_update_mutable_command_signal_event_exp_params_t* params,
+      void* global_data, void** instance_data) {
+    *instance_data = nullptr;
+    if (*(params->phSignalEvent) != nullptr) {
+      return;
+    }
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_context_handle_t context = nullptr;
+    bool shadowed = false;
+    collector->command_lists_mutex_.lock_shared();
+    auto it = collector->command_lists_.find(*(params->phCommandList));
+    if (it != collector->command_lists_.end()) {
+      context = it->second->context_;
+      shadowed = it->second->mutable_commands_.count(*(params->pcommandId)) != 0;
+    }
+    collector->command_lists_mutex_.unlock_shared();
+    if (shadowed && context != nullptr) {
+      *(params->phSignalEvent) = collector->event_cache_.GetEvent(context);
+      *instance_data = *(params->phSignalEvent);  // the exit callback gives it back on failure
+    }
+  }
+
+  static void OnExitCommandListUpdateMutableCommandSignalEventExp(
+      ze_command_list_update_mutable_command_signal_event_exp_params_t* params, ze_result_t result,
+      void* global_data, void** instance_data) {
+    ZeCollector* collector = reinterpret_cast<ZeCollector*>(global_data);
+    ze_event_handle_t tool_event = reinterpret_cast<ze_event_handle_t>(*instance_data);
+    *instance_data = nullptr;
+    if (result != ZE_RESULT_SUCCESS) {
+      collector->event_cache_.ReleaseEvent(tool_event);
+      return;
+    }
+    ze_event_handle_t new_event = *(params->phSignalEvent);
+    ze_event_handle_t old_event = nullptr;
+    bool found = collector->MutateShadowCommand(*(params->phCommandList), *(params->pcommandId),
+      [&](ZeCommandList&, ZeCommand& command) {
+        // A command with a mutable signal event is never in event_to_timestamp_seq_ (see the
+        // kernel append), so its timestamps are read from command.event_ alone.
+        old_event = command.event_;
+        command.event_ = new_event;
+      });
+    if (found) {
+      // Earlier submissions of this command still read timestamps from the old event; the
+      // application has synchronized (required by the extension), so finish processing them
+      // before a tool event is recycled.
+      // Any thread may still have submissions that read the old event, tool or application.
+      collector->ProcessAllCommandsSubmitted(nullptr);
+      collector->event_cache_.ReleaseEvent(old_event);  // no-op for events of the application
+    }
+    else {
+      collector->event_cache_.ReleaseEvent(tool_event);
     }
   }
 
@@ -7212,6 +7686,13 @@ typedef struct _zex_kernel_register_file_size_exp_t {
 
   zel_tracer_handle_t tracer_ = nullptr;
   bool in_forked_child_ = false;  // set by the atfork child handler
+  // The metric query report's writers, one per device, kept across DumpKernelProfiles()
+  // calls (an explicit flush, then Finalize()) so that a later call goes on with the
+  // headers and kernel info rows already written rather than writing them again.
+  // Guarded by global_kernel_profiles_mutex_.
+  std::unordered_map<int32_t, std::unique_ptr<MetricReporter>> query_reporters_;
+  // Legacy: the device whose section the shared report files end with, -1 for none.
+  int32_t query_report_device_ = -1;
 
   mutable std::shared_mutex images_mutex_;
   std::map<ze_image_handle_t, size_t> images_;

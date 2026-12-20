@@ -20,12 +20,50 @@ permissions:
 
 jobs:
 
+  changes:
+    # Decides whether a PR touches anything that affects the build or the tests.
+    # Docs, security/SDL documents, bot workflows and repo metadata skip the
+    # (GPU) build matrix; pushes to master and manual runs always build.
+    name: Build needed?
+    runs-on: ${{ vars.AI_REVIEW_RUNNER }}
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.filter.outputs.build }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "not a pull request: build"; exit 0
+          fi
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Files that do not influence the build or the test results.
+          skip='^(doc/|.*\.md$|LICENSE$|CODE_OF_CONDUCT\.md$|SECURITY\.md$|CONTRIBUTING\.md$|third-party-programs\.txt$|\.gitignore$|bandit\.yaml$|\.github/dependabot\.yml$|\.github/CODEOWNERS$|\.github/workflows/ai_review\.yml$|\.github/workflows/dco\.yml$|\.github/workflows/security_validation_nightly\.yml$|\.github/workflows/dependency_submission\.yml$|\.github/workflows/coverity\.yml$|\.github/workflows/binary_scan\.yml$)'
+          changed=$(git diff --name-only "$BASE...$HEAD")
+          echo "changed files:"; echo "$changed" | sed 's/^/  /'
+          need=$(echo "$changed" | grep -Ev "$skip" || true)
+          if [ -n "$need" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"; echo "build-relevant:"; echo "$need" | sed 's/^/  /'
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "only non-build files changed: skipping the build matrix"
+          fi
+
   vtune-lite-build-and-test:
     name: Test vtune-lite ${{ matrix.os_id }} ${{ matrix.tags }}
 
     timeout-minutes: 20
 
-    if: vars.VTUNE_LITE_RUN_TESTS == 1
+    needs: changes
+    if: vars.VTUNE_LITE_RUN_TESTS == 1 && needs.changes.outputs.build == 'true'
 
     runs-on: ${{ fromJSON(matrix.tags) }}
 
@@ -118,9 +156,10 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           # The Python fuzz targets need atheris and the scripts' packages; without
           # them they are skipped.
+          # test/requirements.txt has protobuf, which the checkers use to read .pftrace traces.
           python -m venv fuzz_venv
           source fuzz_venv/bin/activate
-          python -m pip install atheris -r ../requirements.txt
+          python -m pip install atheris -r ../requirements.txt -r requirements.txt
           python ./test_vtune_lite.py --test-group cpp-test --vtune-lite-build-dir ../build
 
       - name: Security-runtime-tests
@@ -129,7 +168,7 @@ jobs:
           source /opt/intel/oneapi/setvars.sh
           source fuzz_venv/bin/activate
           python ./security_runtime_test.py
-          python -m unittest test_dashboard_bridge test_mergetrace_cli
+          python -m unittest test_dashboard_bridge test_dashboard_data test_uniview_routing test_metrics_access test_mergetrace_cli
           python ./result_dir_layout_test.py
           python ./installed_readme_test.py --install-dir ../install_dir
           python ./installed_layout_test.py --install-dir ../install_dir
@@ -167,7 +206,8 @@ jobs:
 
     timeout-minutes: 20
 
-    if: vars.VTUNE_LITE_RUN_TESTS == 1
+    needs: changes
+    if: vars.VTUNE_LITE_RUN_TESTS == 1 && needs.changes.outputs.build == 'true'
 
     runs-on: [self-hosted, Windows, pti, ARC]
 
@@ -227,6 +267,10 @@ jobs:
         run: |
           @echo off
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          rem protobuf lets the checkers read .pftrace traces. The venv keeps the runner's own Python packages.
+          python -m venv --system-site-packages ut_venv
+          call ut_venv\Scripts\activate.bat
+          python -m pip install -r requirements.txt
           rem The workspace path is long; keep vtune-lite output under MAX_PATH
           python ./test_vtune_lite.py --vtune-lite-build-dir ..\build --output-dir "%RUNNER_TEMP%\ut"
 
@@ -248,6 +292,7 @@ jobs:
           @echo off
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           rem cmd reports only the last command's status, so fail on each suite.
+          python -m unittest test_metrics_access || exit /b 1
           python ./security_runtime_test.py || exit /b 1
           python ./result_dir_layout_test.py || exit /b 1
           python ./installed_readme_test.py --install-dir ..\install_dir || exit /b 1

@@ -3,6 +3,7 @@
 # Self-contained cutdown dashboard.
 # Features:
 #   - Upload a CSV performance file        (file_csv_input1)
+#     and the kernel info file beside it  (file_kernel_info_input)
 #   - Choose graph display mode            (graph_mode_group)
 #   - Select counters to visualise         (counter_multi_choice)
 #
@@ -36,6 +37,7 @@ import re
 if __package__ in (None, ""):
     sys.path.insert(0, osp.dirname(osp.dirname(osp.abspath(__file__))))
 from vtune_lite_tools import perfmetrics as apm
+from vtune_lite_tools import metrics_session
 
 
 # ── Startup arguments (bokeh serve --args --csv PATH) ─────────────────────────
@@ -209,7 +211,7 @@ def build_eu_stall_chart(df):
     if not available:
         return Div(text=(
             "<b style='color:red'>EU stall columns not found in CSV.</b><br>"
-            f"Columns found: {list(df.columns)}<br>"
+            f"Columns found: {escape(str(list(df.columns)))}<br>"
             "Expected: 'Active[Events]', 'SbidStall[Events]', etc."
         ))
 
@@ -366,7 +368,8 @@ def select_eustall_kernel(frame, gid=None, kernel_name=None, trace_path=None, pi
                             and "metrics" in event.get("args", {})), None)
     if not kernel_name:
         raise ValueError(f"Cannot resolve kernel for GID {gid}; provide the matching trace JSON.")
-    kernel_name = re.sub(r"\[SIMD.*\]$", "", kernel_name.strip().strip('"'))
+    # The shapes: "[SIMD16 {..} {..}]", or "[{..} {..}]" without a SIMD width.
+    kernel_name = re.sub(r"\[(SIMD|\{).*\]$", "", kernel_name.strip().strip('"'))
     names = frame.iloc[:, 0].astype(str).str.strip().str.strip('"')
     selected = frame.loc[names == kernel_name].copy()
     if selected.empty:
@@ -393,25 +396,21 @@ def init_eustall_from_csv_path(csv_path):
             pid=session_argument("pid"), kernel_id=session_argument("kernel_id"),
         )
     except Exception as exc:
-        print(f'Error loading EU stall CSV from {csv_path}: {exc}')
-        eustall_status.text = f"<b style='color:red'>Error loading CSV: {exc}</b>"
+        print(f'Error loading EU stall CSV from {csv_path}: {exc}', file=sys.stderr)
+        eustall_status.text = "Could not load EU stall samples for this selection. See the server log for details."
         return False
 
     try:
         chart = build_eu_stall_chart(df_input1)
-    except Exception as exc:
-        tb = traceback.format_exc()
-        print(f'Error building EU stall chart: {tb}')
-        chart = Div(text=(
-            f"<b style='color:red'>Chart build error: {exc}</b>"
-            f"<pre style='font-size:11px'>{tb}</pre>"
-        ))
+    except Exception:
+        traceback.print_exc()
+        chart = Div(text="Could not build the EU stall chart. See the server log for details.")
 
     eustall_plot_layout.children = [chart] if chart is not None else [
         Div(text='<b>No chart generated.</b>')
     ]
     eustall_status.text = (
-        f"<b>EU Stall CSV loaded:</b> {osp.basename(csv_path)} — "
+        f"<b>EU Stall CSV loaded:</b> {escape(osp.basename(csv_path))} — "
         f"{df_input1.shape[0]} instruction row(s), aggregated by kernel name across invocations."
     )
     return True
@@ -723,7 +722,10 @@ def show_counter_series_stack(metric_name, counter_series_1, counter_series_2=No
 
 # ── Widgets ───────────────────────────────────────────────────────────────────
 
-file_csv_input1 = FileInput(accept=".csv", width=400)
+file_csv_input1 = FileInput(title="Metrics file", accept=".csv", width=400)
+# The kernel info file vtune-lite writes beside the metrics file (kernelinfo in place of
+# metrics in its name); it names the kernels. Optional: without it they are "unknown".
+file_kernel_info_input = FileInput(title="Kernel info file (optional)", accept=".csv", width=400)
 compare_kernel_input = TextInput(title="Compare With", max_width=400, sizing_mode="stretch_width")
 kernel_name = Div(text="", sizing_mode="stretch_width", styles={"overflow-wrap": "anywhere"})
 compare_kernel_name = Div(text="", sizing_mode="stretch_width", styles={"overflow-wrap": "anywhere"})
@@ -782,15 +784,16 @@ GRAPH_MODES = ["plotOverlaid", "plotAllSampleAsTabs", "plotAllSampleAsStack"]
 def read_metrics(path):
     """Read every device's metric table in *path* into one frame, aligned by column name.
 
-    The sections are parsed by analyzeperfmetrics, which reads all three layouts vtune-lite
-    writes: query, time-based and stall. The all-NaN rows it ends each instance with are
-    dropped; the dashboard tells instances apart by GlobalInstanceId.
+    The tables are parsed by analyzeperfmetrics, which reads all three layouts vtune-lite
+    writes: query, time-based and stall, the kernel names coming from the kernel info file
+    beside *path*. The all-NaN rows it ends each instance with are dropped; the dashboard
+    tells instances apart by GlobalInstanceId.
     """
-    frames = [apm.ReadMetricFrame(path, header, last, kind)
-              for _, header, last, kind in apm.ScanDeviceSections(path)]
+    frames = [apm.ReadMetricFrame(path, header, last, kind, device)
+              for device, header, last, kind in apm.ScanDeviceSections(path)]
     frames = [frame.dropna(how="all") for frame in frames if not frame.empty]
     if not frames:
-        raise ValueError("No metric data rows found in CSV")
+        raise ValueError(apm.PreSplitFormatError(path) or "No metric data rows found in CSV")
     return pd.concat(frames, ignore_index=True, sort=False)
 
 
@@ -825,21 +828,59 @@ def index_kernels(df):
     metric_plot_layout.children = []
 
 
+# The uploaded files, as the browser sends them (base64); either may come first. They
+# are decoded in load_uploads(), where a bad file is reported rather than raised.
+uploaded_metrics = None
+uploaded_kernel_info = None
+# Whether uploaded_kernel_info has been read with a metrics file. A metrics file uploaded
+# after that is another report, so it does not take the previous one's kernel names.
+kernel_info_used = False
+# Whether the metrics on screen were read with a kernel info file. A kernel info file
+# uploaded after that belongs to the next report, so it waits for that report's metrics
+# rather than relabelling the one on screen.
+metrics_have_kernel_info = False
+
+
 def upload_csv_input1(attr, old, new):
-    global df_input1, df_kernel, df_kernel2, csv1_col_map
+    global uploaded_metrics, uploaded_kernel_info
+    if kernel_info_used:
+        uploaded_kernel_info = None
+    uploaded_metrics = new
+    load_uploads()
+
+
+def upload_kernel_info_input(attr, old, new):
+    global uploaded_kernel_info, kernel_info_used
+    uploaded_kernel_info = new
+    kernel_info_used = False
+    if uploaded_metrics is not None and not metrics_have_kernel_info:
+        load_uploads()  # re-read the metrics with the kernel names
+    elif uploaded_metrics is not None:
+        status_div.text = "<b>Kernel info loaded.</b> It will be used with the next metrics file."
+
+
+def load_uploads():
+    global df_input1, df_kernel, df_kernel2, csv1_col_map, kernel_info_used, metrics_have_kernel_info
 
     try:
-        # The parsers read by line number from a path, so the upload goes to a file.
+        # The parsers read by line number from a path, so the uploads go to files, named
+        # so that apm.KernelInfoPath() pairs them.
         with tempfile.TemporaryDirectory() as tmpdir:
-            path = osp.join(tmpdir, "upload.csv")
+            path = osp.join(tmpdir, "upload.metrics.csv")
             with open(path, "wb") as upload:
-                upload.write(base64.b64decode(new))
+                upload.write(base64.b64decode(uploaded_metrics))
+            if uploaded_kernel_info is not None:
+                with open(osp.join(tmpdir, "upload.kernelinfo.csv"), "wb") as upload:
+                    upload.write(base64.b64decode(uploaded_kernel_info))
             df_input1 = read_metrics(path)
     except Exception as e:
         print("Error: Could not read file as CSV.", e)
-        status_div.text = "<b style='color:red'>Error: Could not read file as CSV.</b>"
+        status_div.text = ("<b style='color:red'>Error: Could not read file as CSV.</b> "
+                           + escape(str(e)))
         metric_plot_layout.children = []
         return
+    kernel_info_used = uploaded_kernel_info is not None
+    metrics_have_kernel_info = kernel_info_used
 
     csv1_col_map = build_counter_column_map(df_input1)
     df_col_map_dict[id(df_input1)] = csv1_col_map
@@ -854,6 +895,7 @@ def upload_csv_input1(attr, old, new):
     status_div.text = (
         f"<b>CSV loaded:</b> {df_input1.shape[0]} rows × {df_input1.shape[1]} columns. "
         f"<b>{len(counter_multi_choice.options)}</b> counters available."
+        + ("" if kernel_info_used else " Upload its kernel info file for the kernel names.")
     )
     print(f"CSV loaded: {df_input1.shape}")
 
@@ -1052,10 +1094,10 @@ def counter_selection_callback(attr, old, new):
     # Always re-render when counter selection changes
     try:
         plot_custom_counters_callback()
-    except Exception as exc:
+    except Exception:
         import traceback
         traceback.print_exc()
-        status_div.text = f"<b style='color:red'>Error updating plot: {exc}</b>"
+        status_div.text = "Could not update the plot. See the server log for details."
         metric_plot_layout.children = []
 
 
@@ -1068,6 +1110,7 @@ def graph_mode_changed(attr, old, new):
 # ── Wire up callbacks ─────────────────────────────────────────────────────────
 
 file_csv_input1.on_change('value', upload_csv_input1)
+file_kernel_info_input.on_change('value', upload_kernel_info_input)
 compare_kernel_input.on_change('value', kernel_id_callback)
 counter_multi_choice.on_change("value", counter_selection_callback)
 graph_mode_group.on_change("active", graph_mode_changed)
@@ -1080,6 +1123,7 @@ controls = column(
     compare_kernel_input,
     compare_kernel_name,
     file_csv_input1,
+    file_kernel_info_input,
     status_div,
     sizing_mode="stretch_width",
 )
@@ -1139,6 +1183,7 @@ else:
 
     if startup_args.csv_path:
         file_csv_input1.visible = False
+        file_kernel_info_input.visible = False
         curdoc().title = "vtune-lite Counter Viewer"
 
     curdoc().add_root(layout)
@@ -1157,8 +1202,9 @@ import logging
 import os
 import socket
 import subprocess
+from contextlib import nullcontext
+import ssl
 import time
-import urllib.request
 import warnings
 from urllib.parse import urlencode
 
@@ -1167,9 +1213,10 @@ from bokeh.application.handlers.script import ScriptHandler
 from bokeh.core.validation import silence
 from bokeh.core.validation.warnings import EMPTY_LAYOUT
 from bokeh.server.server import Server
+from bokeh.server.auth_provider import AuthProvider
 from bokeh.util.warnings import BokehUserWarning
 from tornado.ioloop import IOLoop
-from tornado.web import RequestHandler
+from tornado.web import HTTPError, OutputTransform, RequestHandler
 
 
 APP = "perfdashboard"           # name of the dashboard application
@@ -1199,33 +1246,81 @@ def stop_owned_process(proc):
             proc.wait(timeout=5)
 
 
-class KernelLinkHandler(RequestHandler):
+class MetricsHandler(RequestHandler):
+    def set_default_headers(self):
+        self.set_header("Cache-Control", "no-store")
+        self.set_header("Referrer-Policy", "no-referrer")
+
+
+class KernelLinkHandler(MetricsHandler):
     # Redirects a kernel's metrics link, /<host>/<device>/<pid>/<kernel id>/<global instance id>
     # (MetricsLink in src/chromelogger.h), to the dashboard. Host and device are not
     # forwarded: the dashboard serves one process's metrics file.
     def get(self, host, device, pid, kernel_id, instance):
+        require_metrics_session(self)
         for value in (device, pid, kernel_id, instance):
             if not value.isascii() or not value.isdigit():
                 self.set_status(400)
                 self.finish("Missing or invalid id in the metrics link")
                 return
         query = urlencode({"gid": instance, "pid": pid, "kernel_id": kernel_id})
-        self.redirect(ROUTE + "?" + query)
+        self.redirect(self.settings["metrics_route"] + "?" + query)
 
 
-class LegacyKernelLinkHandler(RequestHandler):
+class LegacyKernelLinkHandler(MetricsHandler):
     # A link written before the ids (UNITRACEI-203), /<kernel name>/<instance>[/<device>]:
     # the dashboard then finds the kernel by name, as it did.
     def get(self, kernel_name, instance, device=None):
+        require_metrics_session(self)
         if not instance.isascii() or not instance.isdigit():
             self.set_status(400)
             self.finish("Missing or invalid kernel instance id")
             return
         query = urlencode({"gid": instance, "kernel": kernel_name.strip('"')})
-        self.redirect(ROUTE + "?" + query)
+        self.redirect(self.settings["metrics_route"] + "?" + query)
 
 
-def create_server(args, io_loop=None, port=DEFAULT_PORT):
+def require_metrics_session(handler):
+    session = handler.settings["metrics_session"]
+    if not session.allowed(handler.request.path, handler.request.headers.get("Cookie", "")):
+        raise HTTPError(403)
+
+
+class MetricsAuth(AuthProvider):
+    login_url = "/_session"
+
+    @property
+    def get_user_async(self):
+        return self.authorize
+
+    async def authorize(self, handler):
+        require_metrics_session(handler)
+        return "viewer"
+
+
+class SessionPage(MetricsHandler):
+    def get(self):
+        self.set_status(200 if self.request.path == "/_session" else 403)
+        self.write(metrics_session.PAGE)
+
+    def post(self):
+        session = self.settings["metrics_session"]
+        cookie = session.redeem(self.request.headers.get("X-VTune-Start", ""), self.request.headers.get("Origin")) \
+            if self.request.path == "/_session" else None
+        if not cookie:
+            raise HTTPError(403)
+        self.set_header("Set-Cookie", cookie)
+        self.write(session.prefix)
+
+
+class MetricsResponseHeaders(OutputTransform):
+    def transform_first_chunk(self, status_code, headers, chunk, finishing):
+        headers["Cache-Control"] = "no-store"
+        headers["Referrer-Policy"] = "no-referrer"
+        return status_code, headers, chunk
+
+
+def create_server(args, io_loop=None, port=DEFAULT_PORT, *, session, certfile=None, keyfile=None, public_port=None):
     warnings.filterwarnings(
         "ignore", message=r"^reference already known '[^']+'$", category=BokehUserWarning,
     )
@@ -1239,30 +1334,53 @@ def create_server(args, io_loop=None, port=DEFAULT_PORT):
     if args.eustall or apm.ScanFirstHeader(args.input)[1] == "stall":
         arguments.append("--eustall")
     handler = ScriptHandler(filename=script, argv=arguments)
+    prefix = session.prefix
+    patterns = [
+        (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
+        (prefix + rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
+        (r"/(?!static/).*", SessionPage),
+    ]
     return Server(
-        {ROUTE: Application(handler)},
+        {prefix + ROUTE: Application(handler)},
+        metrics_route=prefix + ROUTE, metrics_session=session,
+        auth_provider=MetricsAuth(), exclude_cookies=["vtl_session"], exclude_headers=["Cookie"],
+        transforms=[MetricsResponseHeaders],
+        log_function=lambda h: logging.getLogger(__name__).debug(
+            "%s %s", h.request.method, h.get_status()),
+        use_index=False,
         io_loop=io_loop,
         address="localhost",
         port=port,
+        http_server_kwargs={"ssl_options": apm.metrics_server_tls_context(certfile, keyfile)} if certfile else None,
         session_token_expiration=3600,
-        allow_websocket_origin=[f"localhost:{port}", f"127.0.0.1:{port}"],
-        extra_patterns=[
-            (rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)/([^/]+)/([^/]+)/([^/]+)", KernelLinkHandler),
-            (rf"/(?!{APP}(?:/|$)|static/)([^/]+)/([^/]+)(?:/([^/]+))?", LegacyKernelLinkHandler),
-        ],
+        allow_websocket_origin=[f"localhost:{public_port or port}", f"127.0.0.1:{public_port or port}"],
+        extra_patterns=patterns,
     )
 
 
 def run_server(args, port=DEFAULT_PORT):
+    from vtune_lite_tools.metrics_redirect import metrics_redirect
     check_port_available(port)
     loop = IOLoop()
     server = None
     try:
-        server = create_server(args, io_loop=loop, port=port)
+        redirect = not args.https
+        session = metrics_session.Session(port)
+        with apm.metrics_certificate(args.certificate, args.key) as (cert, tls_key):
+            server = create_server(args, io_loop=loop, port=0 if redirect else port,
+                                   certfile=cert, keyfile=tls_key, public_port=port, session=session)
+            client_tls = ssl.create_default_context()
+            client_tls.load_verify_locations(cafile=cert)
         server.start()
-        print(f"Server ready at {dashboard_url(port)}", flush=True)
         print("Press Ctrl+C to exit.", flush=True)
-        loop.start()
+        route = os.environ.pop("VTUNE_LITE_VIEW_TRACE_ROUTE", None)
+        directory = os.environ.pop("VTUNE_LITE_VIEW_PRIVATE_DIR", None)
+        with metrics_redirect(server.port, port) if redirect else nullcontext():
+            print(f"Server ready at {dashboard_url(port, https=True)}", flush=True)
+            with session.launch(route, directory, dashboard=True):
+                if os.environ.pop("VTUNE_LITE_DASHBOARD_PREWARM", "") == "1":
+                    loop.run_in_executor(None, lambda: prewarm_session(port, tls_context=client_tls, session=session))
+                loop.start()
     except KeyboardInterrupt:
         pass
     finally:
@@ -1278,17 +1396,18 @@ def run_server(args, port=DEFAULT_PORT):
 # dashboard as a child process of its own, started and awaited below, instead of
 # calling run_server() and giving up its own control flow.
 
-def dashboard_url(port=DEFAULT_PORT):
+def dashboard_url(port=DEFAULT_PORT, *, https=False):
     """Return the URL a kernel link of an event trace redirects to."""
-    return f"http://localhost:{port}{ROUTE}"
+    return f"{'https' if https else 'http'}://localhost:{port}{ROUTE}"
 
 
 def start_server_process(metrics, trace=None, eustall=False,
-                         port=DEFAULT_PORT, timeout=30, prewarm=True):
+                         port=DEFAULT_PORT, timeout=60, prewarm=True, trace_route=None, directory=None,
+                         https=False, certificate=None, tls_key=None):
     """Serve metrics in a child process and return its handle, None if it fails.
 
     The child is this file, run as the program of the command line parse_arguments()
-    reads.  It is ready, and warmed up if prewarm is set, when this returns.
+    reads. If requested, the child prewarms a session after binding its port.
     """
     check_port_available(port)
     command = [sys.executable, os.path.abspath(__file__), os.path.abspath(metrics)]
@@ -1296,39 +1415,49 @@ def start_server_process(metrics, trace=None, eustall=False,
         command.extend(["--trace", os.path.abspath(trace)])
     if eustall:
         command.append("--eustall")
+    if https:
+        command.append("--https")
+    # OS approval dialogs are user-paced and must not consume the readiness deadline.
+    with apm.metrics_certificate(certificate, tls_key) as (cert, key):
+        command.extend(["--certificate", os.fspath(cert), "--key", os.fspath(key)])
 
-    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL)
+    env = {**os.environ, "VTUNE_LITE_DASHBOARD_PREWARM": str(int(prewarm))}
+    if trace_route is not None:
+        env["VTUNE_LITE_VIEW_TRACE_ROUTE"] = trace_route
+    if directory is not None:
+        env["VTUNE_LITE_VIEW_PRIVATE_DIR"] = os.fspath(directory)
+    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, env=env)
 
-    for _ in range(2 * timeout):        # wait in steps of half a second
-        if proc.poll() is not None:
-            print(f"[ERROR] Server exited with code {proc.returncode}")
-            return None
-        time.sleep(0.5)
-        try:
-            with socket.create_connection(("localhost", port), timeout=1):
-                print(f"Server ready at {dashboard_url(port)}")
-                if prewarm:
-                    prewarm_session(port)
-                return proc
-        except OSError:
-            pass
-
-    print(f"[WARNING] Server did not start within {timeout} seconds.")
+    deadline = time.monotonic() + timeout
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            if proc.poll() is not None:
+                print(f"[ERROR] Server exited with code {proc.returncode}")
+                return None
+            try:
+                with socket.create_connection(("localhost", port), timeout=min(1, remaining)):
+                    print(f"Server ready at {dashboard_url(port, https=True)}")
+                    return proc
+            except OSError:
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        print(f"[WARNING] Server did not start within {timeout} seconds.")
+    except BaseException:
+        stop_owned_process(proc)
+        raise
     stop_owned_process(proc)
     return None
 
 
-def prewarm_session(port=DEFAULT_PORT, timeout=60):
-    """Block until the server has built its first session.
-
-    This loads the metric data and populates the widgets before the viewer of the
-    event trace opens, so that the first kernel a user clicks renders at once.
-    """
+def prewarm_session(port=DEFAULT_PORT, timeout=60, *, tls_context, session):
+    """Best-effort background warm-up; opening the trace does not wait for it."""
     try:
-        # Constant-scheme localhost URL (see dashboard_url); this only prewarms
-        # the Bokeh server this process just started, so B310 does not apply.
-        with urllib.request.urlopen(dashboard_url(port), timeout=timeout):  # nosec B310
-            pass
+        # Connect directly: never forward the local request to a proxy or redirect.
+        from http.client import HTTPSConnection
+        from contextlib import closing
+        connection = HTTPSConnection("localhost", port, timeout=timeout, context=tls_context)
+        with closing(connection) as conn:
+            conn.request("GET", session.prefix + ROUTE, headers={"Cookie": "vtl_session=" + session.cookie})
+            conn.getresponse().read()
     # best-effort cache pre-warm of our own server
     except Exception:  # nosec B110
         pass    # non-fatal; the first kernel click is just slightly slower
@@ -1347,6 +1476,13 @@ def parse_arguments(argv=None):
                    help="event trace in JSON format, used to resolve EU stall kernel selections")
     p.add_argument("--eustall", action="store_true",
                    help="treat the input file as EU stall sampling data (detected from the file if not specified)")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--https", action="store_true", help="accept only HTTPS metrics links")
+    modes.add_argument("--http", action="store_false", dest="https",
+                       help="also redirect HTTP links to HTTPS on the same port (default)")
+    p.set_defaults(https=False)
+    p.add_argument("--certificate", help="localhost certificate for HTTPS metrics")
+    p.add_argument("--key", help="private key for the HTTPS metrics certificate")
     p.add_argument("input",
                    help="hardware performance metric data file in .csv format generated by vtune-lite -k/-q/--stall-sampling")
     return p.parse_args(argv)
@@ -1356,7 +1492,7 @@ def main(argv=None):
     """Serve the dashboard of a metric data file, see run_server()."""
     try:
         run_server(parse_arguments(argv))
-    except OSError as error:
+    except (OSError, ValueError, ImportError) as error:
         print(f"[ERROR] {error}", file=sys.stderr)
         return 1
     return 0

@@ -44,7 +44,7 @@ Linux, see
 The collector records host API calls, kernel submissions and executions and,
 on request, hardware performance metrics and execution unit stall samples.
 .PP
-Two kinds of output are produced:
+Three kinds of output are produced:
 .IP \(bu 3
 Summaries (host timing, device timing, kernel submission intervals, device
 timeline) are printed to standard error, or to a file with
@@ -65,6 +65,26 @@ or
 Open them with Perfetto UI (https://ui.perfetto.dev), chrome://tracing or the
 .B vtune-lite-view
 viewer shipped with the tool.
+.IP \(bu 3
+Hardware metric reports
+.RB ( \-q ,
+.BR \-k ,
+.BR \-\-stall\-sampling )
+always go to files, a metrics file and a kernel info file naming its kernels:
+with
+.B \-o report.csv
+they are
+.BR report.metrics. \fIpid\fP .csv
+and
+.BR report.kernelinfo. \fIpid\fP .csv ;
+without
+.BR \-\-output ,
+.IB application .metrics. pid .csv
+and
+.IB application .kernelinfo. pid .csv
+in
+.B \-\-output\-dir\-path
+or the current directory (the MPI rank follows the pid).
 .PP
 By default only Level Zero is traced; add
 .B \-\-opencl
@@ -183,18 +203,49 @@ and
 .TP
 .B \-\-stall\-sampling
 Sample hardware execution unit stalls, with instruction offsets, source lines
-and stall reasons. Valid for Intel\*R Data Center GPU Max Series and later
-GPUs. Excludes
+and stall reasons, of the Level Zero kernels and, with
+.BR \-\-opencl ,
+the OpenCL GPU kernels. Valid for Intel\*R Data Center GPU Max Series and
+later GPUs. Excludes
 .B \-\-metric\-query
 and
 .BR \-\-metric\-sampling .
 .TP
+.B \-\-skip\-def\-analysis
+Skip the dependency analysis behind the stall report's Dependency column and
+the defs of the
+.I .asm
+files, which can take long for large kernels. The report rows keep their
+source and instruction, and their Dependency is
+.BR NA ;
+the defs section of the
+.I .asm
+file of each disassembled kernel reads
+.RB \(lq "// Not computed: disabled with \-\-skip\-def\-analysis" \(rq
+(a kernel IGA could not disassemble reads
+.RB \(lq "// None" \(rq).
+Valid with EU stall sampling
+.RB ( \-\-stall\-sampling ,
+or
+.B \-k \-g EuStallSampling )
+or
+.BR \-\-capture\-assembly .
+.TP
 .B \-\-capture\-assembly
-Write the assembly of every Level Zero kernel the application creates, one
+Write the assembly of every Level Zero kernel the application creates, and with
+.B \-\-opencl
+of every OpenCL GPU kernel it creates
+.RB ( clCreateKernel ,
+.BR clCreateKernelsInProgram ),
+one
 .I <device_id>.<pid>.<kernel_id>.asm
 file per kernel, to the
 .B asm
-directory beside the other output. The kernels are disassembled after the
+directory beside the other output. An OpenCL kernel is captured from its
+program's device binary; for an ahead-of-time program built for several
+targets, the zebin built for exactly the device. A kernel whose program has no
+such binary, or one that cannot be read or saved, is not captured, and a
+warning says why. The kernels are disassembled after the
 application exits, which needs the
 .B libiga64
 library of the Intel\*R Graphics Compiler. Valid with
@@ -275,7 +326,9 @@ gives
 .BR report. \fIpid\fP .
 .TP
 .BI \-\-output\-dir\-path " path"
-Write the timeline files to the flat directory
+Write the timeline files, and the metric reports when there is no
+.BR \-\-output ,
+to the flat directory
 .I path
 instead of the current directory.
 .TP
@@ -342,6 +395,20 @@ Zero backend always include them.
 .B \-\-demangle
 Demangle kernel names (OpenCL backend; Level Zero names are always
 demangled).
+.TP
+.B \-\-no\-kernel\-signature
+Show kernel names without their signatures: the name of the outermost function
+(or the SYCL kernel type name) followed by
+.BR "()" ,
+for example
+.B allreduce_small_impl()
+instead of the full name with its parameters and lambdas. Namespace and class
+qualifiers and the kernel shapes are kept. Compute kernels only. The
+.B \-\-include\-kernels
+and
+.B \-\-exclude\-kernels
+filters still match the full name. Full names are shown if this option is not
+present.
 .TP
 .B \-\-separate\-tiles
 Trace each tile separately in case of implicit scaling.

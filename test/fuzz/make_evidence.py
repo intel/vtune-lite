@@ -26,8 +26,10 @@ import sys
 FUZZ_DIR = os.path.dirname(os.path.abspath(__file__))
 
 INTERFACES = {
-    "elf64": ("Module native binary (ELF64/ZeBin) returned by the GPU driver (zeModuleGetNativeBinary): "
-              "section table, IntelGT compatibility notes, kernel ISA, DWARF .debug_line and relocations",
+    "elf64": ("Module native binary (ELF64/ZeBin) returned by the GPU driver (zeModuleGetNativeBinary), "
+              "or OpenCL program binary (CL_PROGRAM_BINARIES), an ocloc fat binary (ar archive) for an AOT "
+              "program: archive members, section table, IntelGT compatibility notes, kernel ISA, DWARF "
+              ".debug_line and relocations",
               "src/utils/elf64_reader.h, kernel_extractor.h, source_resolver.h", "C++", "libFuzzer"),
     "metric_query": ("Intermediate metric query file .metrics.<pid>.q read back from VTUNE_LITE_DataDir",
                      "src/levelzero/ze_metrics.h ReadMetricQueryRecord", "C++", "libFuzzer"),
@@ -85,8 +87,8 @@ INTERFACES = {
 OUT_OF_SCOPE = [
     "Level Zero / OpenCL / XPTI / OMPT / ITT tracing callbacks: the values they receive (handles, timestamps, "
     "sizes) come from the vendor runtime in the same process and are not parsed; the one complex structure a "
-    "runtime returns, the module native binary, is fuzzed (elf64), and so are the names written to the trace "
-    "(trace_json). The ITT name copies and zeKernelGetName were reviewed and fixed (FUZZ-024, FUZZ-025).",
+    "runtime returns, the module native binary (or OpenCL program binary), is fuzzed (elf64), and so are the "
+    "names written to the trace (trace_json). The ITT name copies and zeKernelGetName were reviewed and fixed (FUZZ-024, FUZZ-025).",
     "zetMetricGroupCalculateMultipleMetricValuesExp: the raw metric blobs are decoded by the Level Zero driver, "
     "not by vtune-lite; vtune-lite's framing of them (.q/.t) is fuzzed, and so are its checks on the counts the "
     "driver returns (metric_samples).",

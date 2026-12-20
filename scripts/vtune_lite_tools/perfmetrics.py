@@ -9,14 +9,19 @@ from __future__ import annotations
 import os
 import io
 import csv
+import hashlib
 import socket
 import ssl
+import stat
 import sys
 import re
 import shlex
+import shutil
 import subprocess
 import argparse
 import tempfile
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 
 # pandas and matplotlib are needed for the analysis, not for importing this module
 # or for --help: a missing one is reported when the analysis starts
@@ -41,6 +46,14 @@ def require_dependencies():
             f"metric analysis needs the Python package '{_MISSING_DEPENDENCY.name}' "
             "(install python3-pandas and python3-matplotlib)",
             name=_MISSING_DEPENDENCY.name) from _MISSING_DEPENDENCY
+
+def require_certificate_dependency():
+    try:
+        from cryptography import x509
+    except ImportError as error:
+        raise ImportError("Managed HTTPS certificates need cryptography >= 41; install it in the viewer's "
+                          "Python environment or supply --certificate and --key.") from error
+
 
 from itertools import islice
 
@@ -71,7 +84,8 @@ class DeviceInfo:
     def get_device_data(self) -> Optional[pd.DataFrame]:
         """Read the device's metric table into a DataFrame."""
         try:
-            return ReadMetricFrame(self.metrics_file, self.header_line, self.last_line, self.kind)
+            return ReadMetricFrame(self.metrics_file, self.header_line, self.last_line, self.kind,
+                                   self.device_id)
         except Exception as e:
             print(f"Error reading device file {self.metrics_file}: {e}")
             return None
@@ -172,7 +186,7 @@ class MetricsInfo:
                 # One device per file, named by the file; its table runs to the end.
                 header_line, kind = ScanFirstHeader(metrics_file)
                 if kind is None:
-                    print(f"Warning: No metrics table found in {metrics_file}")
+                    print(PreSplitFormatError(metrics_file) or f"Warning: No metrics table found in {metrics_file}")
                     continue
                 self.devices[device_id] = DeviceInfo(device_id=device_id,
                                                      metrics_file=metrics_file,
@@ -189,6 +203,10 @@ class MetricsInfo:
                                                  header_line=header_line,
                                                  last_line=last_line,
                                                  kind=kind)
+        if not self.devices:
+            message = PreSplitFormatError(self.input_path)
+            if message is not None:
+                print(f"Error: {message}", file = sys.stderr)
 
     def _validate_input(self):
         if isinstance(self.input_path, str):
@@ -262,8 +280,9 @@ def ParseArguments(argv):
     argparser.add_argument('-m', '--metrics', action = 'append', help = "list of comma-separated metric names")
     argparser.add_argument('-b', '--throughput', action = 'append', help = "list of comma-separated metric names for throughput")
     argparser.add_argument('-o', '--output', help = "output file in text format if -l is present, PDF format regardless of file extension if -k is not present or if instance < 1")
-    argparser.add_argument('-p', '--https', action = 'store_true', help = "start https server for backward compatibility only to view metrics with https link")
-    argparser.add_argument('-q', '--http', action = 'store_true', help = "start http server")
+    argparser.add_argument('-p', '--https', action = 'store_true', help = "start the HTTPS server for per-kernel metrics links")
+    argparser.add_argument('-q', '--http', action='store_true',
+                           help="redirect HTTP links to HTTPS on the same localhost port")
     argparser.add_argument('-c', '--certificate', help = "certificate file for https server")
     argparser.add_argument('-e', '--key', help = "private key file for https server")
     argparser.add_argument('-n', '--numtopstalls', type = int, default = 10, help = "number of top most expensive stalls of each type to report for stall analysis(10 default, -1 unlimited)")
@@ -277,23 +296,31 @@ def ParseArguments(argv):
 
     return argparser.parse_args(argv)
 
-# Every collector writes sections, one per kernel (stall sampling) or kernel instance
-# (query, time-based sampling), each opened by a label line naming its identity columns:
-#     Kernel,Pid,KernelId           stall sampling
-#     Kernel, GlobalInstanceId      query and time-based sampling
-# (a query section has a row per sub-device, and a first column SubDeviceId only if there
-# is more than one). The stall label is matched in full, first; a first column of
-# "Kernel" routes the other two to one reader.
-# Labels are compared field by field, ignoring spacing (NormalizeFields).
+# A metric report is split in two tables joined by key columns: the metrics file has one
+# flat table led by the key, and its kernel info file (KernelInfoPath) a row per kernel:
+#     metrics                              kernel info
+#     Pid,KernelId,Source,...              Pid,KernelId,Kernel      stall sampling
+#     GlobalInstanceId, KernelInfoId, ...  KernelInfoId, Kernel     query, time-based
+# (a query table has a row per sub-device, and a SubDeviceId column after the key only
+# if there is more than one). For query and time-based sampling the kernel info row has
+# the kernel's full name (one row per kernel and launch shape). Headers are compared
+# field by field, ignoring spacing (NormalizeFields).
 
-# A stall section's identity, copied onto its rows. Pid and KernelId also name the
-# kernel's <device>.<pid>.<kernel id>.asm file.
+# A stall kernel's identity, its kernel info row, copied onto its rows. Pid and KernelId
+# also name the kernel's <device>.<pid>.<kernel id>.asm file.
 STALL_IDENTITY_COLUMNS = ["Kernel", "Pid", "KernelId"]
 # The instruction columns the stall report reads.
 STALL_REQUIRED_COLUMNS = ["Source", "Offset", "Instruction", "Dependency"]
 
-# The first column of every label line, and of no other line.
-BLOCK_LABEL_FIRST_COLUMN = "Kernel"
+# The first column of a query or time-based kernel info file's header.
+TIMED_KERNEL_INFO_FIRST_COLUMN = "KernelInfoId"
+
+# The key columns leading a split metrics table, and the stall one's first non-key column.
+STALL_KEY_COLUMNS = STALL_IDENTITY_COLUMNS[1:]
+# A stall kernel info file's header: the key, then the kernel name, as for the timed ones.
+STALL_KERNEL_INFO_COLUMNS = STALL_KEY_COLUMNS + ["Kernel"]
+TIMED_KEY_COLUMNS = ["GlobalInstanceId", "KernelInfoId"]
+STALL_FIRST_COLUMN = "Source"
 
 # Stall columns that are not metrics; every column after Dependency is one.
 STALL_INFO_COLUMNS = STALL_IDENTITY_COLUMNS + ["Source", "Offset", "Instruction", "Dependency"]
@@ -307,25 +334,163 @@ def NormalizeFields(fields):
     """Fields stripped of surrounding whitespace; applied once per row, before any comparison."""
     return [f.strip() for f in fields]
 
-def IsBlockLabel(fields):
-    """Whether the normalized fields open a section: a first column of Kernel and at least one more.
-
-    Only the first column is checked; the rest name the identity columns, whatever they are.
-    """
-    return ((len(fields) >= 2) and (fields[0] == BLOCK_LABEL_FIRST_COLUMN))
-
 def ClassifyHeaderRow(row):
-    """The kind of table a label line opens: "stall", "time" or None."""
-    fields = NormalizeFields(next(csv.reader([row], skipinitialspace = True), []))
-    if (fields == STALL_IDENTITY_COLUMNS):
+    """The kind of metrics table a header line opens: "stall", "time" or None."""
+    return SplitHeaderKind(NormalizeFields(next(csv.reader([row], skipinitialspace = True), [])))
+
+def SplitHeaderKind(fields):
+    """The kind of metrics table the normalized fields head: "stall", "time" or None."""
+    if (fields[0 : len(STALL_KEY_COLUMNS) + 1] == STALL_KEY_COLUMNS + [STALL_FIRST_COLUMN]):
         return "stall"
-    if (IsBlockLabel(fields)):
+    if ((len(fields) > len(TIMED_KEY_COLUMNS))
+            and (fields[0 : len(TIMED_KEY_COLUMNS)] == TIMED_KEY_COLUMNS)):
         return "time"
 
     return None
 
+# The key columns of the one-file report earlier vtune-lite versions wrote, the kernel
+# name in every metrics section; this version does not read it (PreSplitFormatError).
+PRE_SPLIT_KEY_COLUMNS = (["Kernel", "Pid", "KernelId"], ["Kernel", "GlobalInstanceId"])
+
+def PreSplitFormatError(inputfile):
+    """A message saying why inputfile cannot be read if it is a report of an earlier
+    vtune-lite, which had no separate kernel info file, else None."""
+    try:
+        with open(inputfile, "r", newline = "") as f:
+            for fields in csv.reader(f, skipinitialspace = True):
+                fields = NormalizeFields(fields)
+                if (SplitHeaderKind(fields) is not None):
+                    return None
+                if any(fields[0 : len(key)] == key for key in PRE_SPLIT_KEY_COLUMNS):
+                    return (f"{inputfile} was written by an earlier vtune-lite, in the format with "
+                            "the kernel names in the metrics file. This version reads only "
+                            "reports split into a metrics and a kernel info file: collect "
+                            "the profile again with this vtune-lite.")
+    except (OSError, UnicodeDecodeError, csv.Error):
+        pass
+    return None
+
+def KernelInfoPath(metrics_path):
+    """The kernel info file beside a metrics file: the last "metrics" in its name becomes "kernelinfo".
+
+    metrics_0.csv, metrics.csv and <log>.metrics.<pid>.<ext> are what vtune-lite writes.
+    """
+    path = Path(metrics_path)
+    head, sep, tail = path.name.rpartition("metrics")
+    if (sep == ""):
+        return None
+
+    return path.with_name(head + "kernelinfo" + tail)
+
+def KernelInfoKey(kind, info_row):
+    """The key of a kernel info row: Pid, KernelId for stall sampling, else KernelInfoId."""
+    return tuple(info_row[0:2]) if (kind == "stall") else (info_row[0],)
+
+def MetricsRowKey(kind, row):
+    """The kernel info key of a metrics row (see KernelInfoKey)."""
+    return tuple(row[0:2]) if (kind == "stall") else (row[1],)
+
+def BannerDevice(line, current = 0):
+    """The device N of a legacy "=== Device #N Metrics ===" banner line, or None if it is not one.
+
+    A banner whose number does not parse is device current, the device of the section
+    before it, with a warning. The metrics and the kernel info reader both pass theirs,
+    so they agree on it.
+    """
+    if (("=== Device" not in line) or ("Metrics ===" not in line)):
+        return None
+
+    for word in line.split():
+        if (word.startswith('#')):
+            try:
+                return int(word[1:])
+            except ValueError:
+                print(f"Warning: Could not parse device ID from '{word}'")
+                return current
+
+    return 0
+
+def ReadKernelInfo(metrics_path, device, kind = "stall"):
+    """Map each key (KernelInfoKey) in the kernel info file beside metrics_path to its row.
+
+    Kernel names and keys are device specific: a legacy file holds one banner section per
+    device, and device picks the section. A file with no banner (one file per device) is
+    the one section for any device. Returns None if the file or the device is missing.
+    """
+    path = KernelInfoPath(metrics_path)
+    if ((path is None) or (not path.is_file())):
+        return None
+
+    sections = {}		# device (None before any banner) to its key-to-name map
+    names = sections.setdefault(None, {})
+    current = 0		# the device of an unparsable banner, as in ScanDeviceSections
+    with open(path, "r", newline = "") as f:
+        for line in f:
+            banner = BannerDevice(line, current)
+            if (banner is not None):
+                current = banner
+                names = sections.setdefault(banner, {})
+                continue
+            for fields in csv.reader([line], skipinitialspace = True):
+                fields = NormalizeFields(fields)
+                # A stall row is Pid,KernelId,Kernel; a timed one KernelInfoId, Kernel.
+                # The headers are skipped.
+                if ((len(fields) < (3 if (kind == "stall") else 2))
+                        or (fields == STALL_KERNEL_INFO_COLUMNS)
+                        or (fields[0] == TIMED_KERNEL_INFO_FIRST_COLUMN)):
+                    continue
+                names[KernelInfoKey(kind, fields)] = fields
+
+    # A legacy file has its device's section; a file with no banner, its rows before any.
+    return sections.get(device) or sections[None] or None
+
+def ReadSplitRows(inputfile, header, last, kind, device):
+    """Read one device's metrics table, lines header to last, into [(columns, rows)].
+
+    The kernel's name, from device's section of the kernel info file, leads every row and
+    "Kernel" the columns. For a query or time-based table the name is the full one in the
+    kernel info row and KernelInfoId is dropped, leaving the columns
+    Kernel, GlobalInstanceId, ...
+    A repeated header with other columns (query's optional SubDeviceId) starts a new chunk.
+    """
+    infos = ReadKernelInfo(inputfile, device, kind)
+    if (infos is None):
+        print(f"Warning: No kernel info for device {device} of {inputfile}, kernel names are unknown")
+        infos = {}
+
+    def Name(fields):
+        info = infos.get(MetricsRowKey(kind, fields))
+        if (info is None):
+            return "unknown"
+        return info[2] if (kind == "stall") else info[1]
+
+    def Kept(fields):
+        """The fields of a header or row the frame keeps: all but KernelInfoId of a timed one."""
+        return fields if (kind == "stall") else fields[0:1] + fields[2:]
+
+    chunks = []
+    header_fields = None
+    with open(inputfile, "r", newline = "") as f:
+        # Sliced lazily by line, since the table is bounded by line numbers. The csv
+        # module handles the quoted cells, which contain commas; skipinitialspace lets
+        # the ", " delimiter through.
+        for fields in csv.reader(islice(f, header, last), skipinitialspace = True):
+            if (len(fields) == 0):
+                continue
+            fields = NormalizeFields(fields)
+            if (SplitHeaderKind(fields) is not None):
+                if (fields != header_fields):
+                    header_fields = fields
+                    chunks.append((["Kernel"] + Kept(fields), []))
+                continue
+            # Wrong-width lines are skipped.
+            if ((header_fields is not None) and (len(fields) == len(header_fields))):
+                chunks[-1][1].append([Name(fields)] + Kept(fields))
+
+    return chunks
+
 def ScanFirstHeader(inputfile):
-    """(line, kind) of the first label line of a one-device file, or (None, None)."""
+    """(line, kind) of the first metrics table header of a one-device file, or (None, None)."""
     with open(inputfile, "r") as f:
         for linenum, row in enumerate(f):
             kind = ClassifyHeaderRow(row)
@@ -338,8 +503,8 @@ def ScanDeviceSections(inputfile):
     """Locate every device's metric table in a metrics file.
 
     Returns a list of (device, header, last, kind): header is the 0-based line of the
-    device's first label line, last the line after its table (None for the end of the
-    file), and kind ClassifyHeaderRow's. A device with no label line is left out.
+    device's first table header, last the line after its table (None for the end of the
+    file), and kind ClassifyHeaderRow's. A device with no table header is left out.
     """
     sections = []
     device = 0		# a file with no banner at all is one unnamed device
@@ -349,18 +514,13 @@ def ScanDeviceSections(inputfile):
 
     with open(inputfile, "r") as f:
         for row in f:
-            if (("=== Device" in row) and ("Metrics ===" in row)):
+            banner = BannerDevice(row, device)
+            if (banner is not None):
                 if (header is not None):	# the banner ends the section before it
                     sections.append((device, header, linenum, kind))
                     header = None
                     kind = None
-                for word in row.split():	# "=== Device #N Metrics ==="
-                    if (word.startswith('#')):
-                        try:
-                            device = int(word[1:])
-                        except ValueError:
-                            print(f"Warning: Could not parse device ID from '{word}'")
-                        break
+                device = banner
             elif (header is None):
                 kind = ClassifyHeaderRow(row)
                 if (kind is not None):
@@ -375,61 +535,20 @@ def ScanDeviceSections(inputfile):
 def UniqueColumns(columns, inputfile):
     """Check that no column name in a metric table repeats.
 
-    columns: the table's column names, identity columns included.
+    columns: the table's column names, Kernel included.
     inputfile: the CSV path, used only in the warning.
     Returns True if every name is unique. Otherwise prints a "Skipping a metric table
-    with repeated column names" warning and returns False; ReadStallFrame and
-    ReadTimedFrame then return an empty DataFrame for that table.
+    with repeated column names" warning and returns False; ReadSplitStallFrame and
+    ReadSplitTimedFrame then return an empty DataFrame for the table.
     """
     if (len(set(columns)) == len(columns)):
         return True
     print(f"Warning: Skipping a metric table with repeated column names in {inputfile}.")
     return False
 
-def ReadStallFrame(inputfile, header, last):
-    """Read one device's stall sections, lines header to last, into one frame.
-
-    Each section's Kernel, Pid and KernelId are copied onto its rows. The csv module
-    handles the quoted cells, which contain commas; skipinitialspace lets a ", " delimiter
-    through too.
-    """
-    identity = None
-    columns = None
-    rows = []
-    pending = None
-
-    with open(inputfile, "r", newline = "") as f:
-        # Sliced lazily by line, since the table is bounded by line numbers.
-        for fields in csv.reader(islice(f, header, last), skipinitialspace = True):
-            if (len(fields) == 0):
-                # The blank line between sections, which must not fill a pending slot.
-                continue
-            fields = NormalizeFields(fields)
-            if (fields == STALL_IDENTITY_COLUMNS):
-                pending = "identity"
-                continue
-            if (pending == "identity"):
-                identity = fields[0 : len(STALL_IDENTITY_COLUMNS)]
-                pending = "columns"
-                continue
-            if (pending == "columns"):
-                if (columns is None):
-                    columns = fields		# identical across every block
-                pending = None
-                continue
-            # A row of the current section; wrong-width lines are skipped.
-            if ((columns is not None) and (identity is not None)
-                    and (len(identity) == len(STALL_IDENTITY_COLUMNS)) and (len(fields) == len(columns))):
-                rows.append(identity + fields)
-
-    if ((columns is None) or not UniqueColumns(STALL_IDENTITY_COLUMNS + columns, inputfile)):
-        return pd.DataFrame()
-    missing = [c for c in STALL_REQUIRED_COLUMNS if c not in columns]
-    if (len(missing) > 0):
-        print(f"Warning: Skipping a stall table without {', '.join(missing)} in {inputfile}.")
-        return pd.DataFrame()
-
-    df = pd.DataFrame(rows, columns = STALL_IDENTITY_COLUMNS + columns)
+def StallFrame(rows, columns):
+    """A stall frame of rows, columns being the identity columns then the table's."""
+    df = pd.DataFrame(rows, columns = columns)
 
     # The counts to integers; the text columns stay strings, "NA" included.
     numeric = ["Pid", "KernelId"]
@@ -440,71 +559,70 @@ def ReadStallFrame(inputfile, header, last):
 
     return df
 
-def ReadTimedFrame(inputfile, header, last):
-    """Read one device's query or time-based sections, lines header to last, into one frame.
-
-    Each section (label, identity, counter names, one row per sample, or one for query) has
-    its identity, whose columns the label names, copied onto its rows. Instances are ended
-    by an all-NaN row. skipinitialspace matches the writer's ", " delimiter.
-    """
-    identity_columns = None
-    identity = None
-    columns = None
-    rows = []
-    pending = None
-
-    with open(inputfile, "r", newline = "") as f:
-        # Sliced lazily by line, since the table is bounded by line numbers.
-        for fields in csv.reader(islice(f, header, last), skipinitialspace = True):
-            if (len(fields) == 0):
-                # The blank line between sections, which must not fill a pending slot.
-                continue
-            fields = NormalizeFields(fields)
-            if (IsBlockLabel(fields)):
-                # A new section: end the previous instance with an all-NaN row.
-                if (len(rows) > 0):
-                    rows.append([float("nan")] * len(rows[-1]))
-                if (identity_columns is None):
-                    identity_columns = fields		# identical across every block
-                identity = None
-                pending = "identity"
-                continue
-            if (pending == "identity"):
-                identity = fields[0 : len(identity_columns)]
-                pending = "columns"
-                continue
-            if (pending == "columns"):
-                if (columns is None):
-                    columns = fields		# identical across every block
-                pending = None
-                continue
-            # A row of the current section; wrong-width lines are skipped.
-            if ((columns is not None) and (identity is not None)
-                    and (len(identity) == len(identity_columns)) and (len(fields) == len(columns))):
-                rows.append(identity + fields)
-
-    if ((columns is None) or not UniqueColumns(identity_columns + columns, inputfile)):
+def ConcatFrames(frames):
+    """The frames as one, or an empty frame if there are none."""
+    if (len(frames) == 0):
         return pd.DataFrame()
 
-    # End the last instance too.
-    if (len(rows) > 0):
-        rows.append([float("nan")] * (len(identity_columns) + len(columns)))
+    return pd.concat(frames, ignore_index = True, sort = False)
 
-    df = pd.DataFrame(rows, columns = identity_columns + columns)
+def ReadSplitStallFrame(inputfile, header, last, device):
+    """Read one device's stall table into one frame, Kernel, Pid and KernelId leading each row.
 
-    # Everything but Kernel to numbers.
+    An empty frame, with a warning, if a header repeats a column name or lacks one of
+    STALL_REQUIRED_COLUMNS.
+    """
+    chunks = ReadSplitRows(inputfile, header, last, "stall", device)
+    for columns, rows in chunks:
+        if (not UniqueColumns(columns, inputfile)):
+            return pd.DataFrame()
+        missing = [c for c in STALL_REQUIRED_COLUMNS if c not in columns]
+        if (len(missing) > 0):
+            print(f"Warning: Skipping a stall table without {', '.join(missing)} in {inputfile}.")
+            return pd.DataFrame()
+
+    return ConcatFrames([StallFrame(rows, columns) for columns, rows in chunks])
+
+def TimedFrame(rows, columns):
+    """A query or time-based frame of rows; everything but Kernel to numbers."""
+    df = pd.DataFrame(rows, columns = columns)
     for column in df.columns:
         if (column != "Kernel"):
             df[column] = pd.to_numeric(df[column], errors = "coerce")
 
     return df
 
-def ReadMetricFrame(inputfile, header, last, kind):
-    """Read one device's metric table, lines header to last."""
-    if (kind == "stall"):
-        return ReadStallFrame(inputfile, header, last)
+def ReadSplitTimedFrame(inputfile, header, last, device):
+    """Read one device's query or time-based table into one frame.
 
-    return ReadTimedFrame(inputfile, header, last)
+    The columns are Kernel, GlobalInstanceId, then the table's; each instance is ended by
+    an all-NaN row. An empty frame, with a warning, if a header repeats a column name.
+    """
+    chunks = ReadSplitRows(inputfile, header, last, "time", device)
+    frames = []
+    for columns, rows in chunks:
+        if (not UniqueColumns(columns, inputfile)):
+            return pd.DataFrame()
+        ended = []
+        for index, row in enumerate(rows):
+            if ((index > 0) and (row[1] != rows[index - 1][1])):	# row[1] is the key
+                ended.append([float("nan")] * len(columns))
+            ended.append(row)
+        if (len(ended) > 0):
+            ended.append([float("nan")] * len(columns))
+        frames.append(TimedFrame(ended, columns))
+
+    return ConcatFrames(frames)
+
+def ReadMetricFrame(inputfile, header, last, kind, device):
+    """Read device's metric table, lines header to last.
+
+    device (ScanDeviceSections') picks the device's section of a legacy kernel info file.
+    """
+    if (kind == "stall"):
+        return ReadSplitStallFrame(inputfile, header, last, device)
+
+    return ReadSplitTimedFrame(inputfile, header, last, device)
 
 def StallColumns(df):
     """The stall count columns: those after Dependency, except Active[Events]."""
@@ -1273,15 +1391,276 @@ def HttpAnalyzePerfMetrics(args, device_data_df, instance):
     return None, buf
 
 
-def GenerateSelfSignedCertificate(cert, key):
-    # construct command to generate a self-signed certificate and private key
-    command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert, "-days", "365", "-nodes", "-subj", "/CN=localhost"]
+def _utc_now():
+    return datetime.now(timezone.utc)
 
+
+def GenerateSelfSignedCertificate(cert, key, *, reuse_key=False):
+    require_certificate_dependency()
+    from ipaddress import ip_address
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    private = (serialization.load_pem_private_key(Path(key).read_bytes(), password=None) if reuse_key
+               else rsa.generate_private_key(public_exponent=65537, key_size=2048))
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = _utc_now()
+    leaf = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(private.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=365))
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
+                                         key_encipherment=True, data_encipherment=False, key_agreement=False,
+                                         key_cert_sign=False, crl_sign=False, encipher_only=False,
+                                         decipher_only=False), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(private, hashes.SHA256()))
+    if not reuse_key:
+        Path(key).write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                    serialization.NoEncryption()))
+    Path(cert).write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+
+
+def _register_generated_certificate(cert):
+    """Trust only the freshly generated server leaf, never a supplied certificate."""
+    if sys.platform in ("win32", "darwin"):
+        try:
+            if sys.platform == "win32":
+                # Chrome does not consult CurrentUser\TrustedPeople for TLS server trust.
+                tool = Path(os.environ["SystemRoot"]) / "System32" / "certutil.exe"
+                cmd = [tool, "-user", "-addstore", "Root", cert]
+                store = r"CurrentUser\Root"
+            else:
+                tool = "/usr/bin/security"
+                store = subprocess.check_output([tool, "login-keychain", "-d", "user"], text=True).strip().strip('"')
+                if not store:
+                    raise OSError("No login keychain configured")
+                cmd = [tool, "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-s", "localhost",
+                       "-k", store, cert]
+            print(f"Registering the public localhost certificate in {store}; your OS may ask for approval.",
+                  file=sys.stderr, flush=True)
+            subprocess.run(cmd, check=True)
+        except (OSError, KeyError, subprocess.CalledProcessError) as error:
+            print(f"Certificate registration failed: {error}.", file=sys.stderr)
+            return False
+        return True
+    if not sys.platform.startswith("linux"):
+        print(f"To avoid browser warnings, trust the public certificate {cert}.", file=sys.stderr)
+        return False
+    tool = shutil.which("certutil")
+    from vtune_lite_tools.browser_trust import chromium_db, native_chromium_trust, nss_install_hint, print_trust_warning
+    home = Path.home()
+    database = chromium_db()
+    der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
+    nickname = "VTune Lite localhost " + hashlib.sha256(der).hexdigest()[:12]
     try:
-        subprocess.run(command, check = True)
-        print(f"Self-signed certificate and private key have been generated.")
-    except subprocess.CalledProcessError as e:
-        print(f"Error occurred while generating self-signed certificate: {e}", file = sys.stderr)
+        from vtune_lite_tools.metrics_access import _check_posix_parent
+        if database.resolve() != home.resolve() / database.relative_to(home):
+            raise PermissionError("NSS database path contains a symbolic link")
+        directory = home.resolve()
+        _check_posix_parent(directory)
+        for part in database.relative_to(home).parts:
+            directory = directory / part
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _check_posix_parent(directory)
+        if database.stat().st_uid != os.geteuid() or any(p.is_symlink() for p in database.iterdir()):
+            raise PermissionError("Expected an NSS database belonging to the current user without symbolic links")
+        db = ["-d", f"sql:{database}"]
+        if tool:
+            if not (database / "cert9.db").exists():
+                subprocess.run([tool, "-N", *db, "--empty-password"], check=True, stdin=subprocess.DEVNULL)
+            subprocess.run([tool, "-A", *db, "-n", nickname, "-t", "P,,", "-i", cert],
+                           check=True, stdin=subprocess.DEVNULL)
+        else:
+            native_chromium_trust(database, der, nickname)
+    except (OSError, subprocess.SubprocessError) as error:
+        hint = f"\nTo install NSS certutil:\n{nss_install_hint()}" if not tool else ""
+        print_trust_warning(f"Could not register the certificate in {database}: {error}.{hint}")
+        return False
+    else:
+        print(f"Trusted {nickname} in your NSS database ({database}).", file=sys.stderr)
+        return True
+
+
+def _certificate_marker(parent, pem, kind):
+    return parent / (kind + "-" + hashlib.sha256(pem).hexdigest())
+
+
+def _try_pending_registration(cert, pending):
+    # Consume authorization before touching the store. A crash after a successful
+    # import must not cause a later launch to undo a user's revocation.
+    pending.unlink()
+    if not _register_generated_certificate(cert):
+        pending.touch(mode=0o600)
+        print(f"Trust registration for {cert} is pending; will retry at next HTTPS startup.", file=sys.stderr)
+
+
+def _manage_localhost_certificate(cert, key, enroll):
+    require_certificate_dependency()
+    from cryptography import x509
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    from vtune_lite_tools.browser_trust import certificate_validity
+    from vtune_lite_tools.metrics_access import private_directory
+
+    pem = cert.read_bytes()
+    marker = _certificate_marker(cert.parent, pem, "renew")
+    pending = _certificate_marker(cert.parent, pem, "pending-trust")
+    if not enroll and not marker.is_file():
+        return
+    leaf = x509.load_pem_x509_certificate(pem)
+    if enroll:
+        from ipaddress import ip_address
+        try:
+            san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            if (leaf.subject != leaf.issuer or leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+                    or set(san) != {x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1"))}
+                    or list(leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) !=
+                    [ExtendedKeyUsageOID.SERVER_AUTH]):
+                raise ValueError("Unexpected certificate subject, names, or usage")
+            leaf.verify_directly_issued_by(leaf)
+        except (x509.ExtensionNotFound, x509.DuplicateExtension, x509.UnsupportedGeneralNameType,
+                InvalidSignature, UnsupportedAlgorithm, TypeError, ValueError) as error:
+            raise ValueError(f"Only a self-signed localhost server certificate can be enrolled: {error}") from error
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+        marker.touch(mode=0o600, exist_ok=True)
+    now = _utc_now()
+    validity = certificate_validity(leaf)
+    if validity is None:
+        print(f"Not checking the expiry of {cert}: renewal needs cryptography >= 41.", file=sys.stderr)
+    if validity is None or validity[1] > now + timedelta(days=30):
+        if pending.is_file():
+            _try_pending_registration(cert, pending)
+        return
+    with private_directory(for_tls=True) as directory:
+        replacement = directory / "localhost.crt"
+        GenerateSelfSignedCertificate(replacement, key, reuse_key=True)
+        if os.name == "posix":
+            replacement.chmod(0o600)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(replacement, key)
+        expired = validity[1] <= now
+        if not expired and not _register_generated_certificate(replacement):
+            print(f"Renewal deferred: keeping {cert}; will retry at next HTTPS startup.", file=sys.stderr)
+            return
+        if cert.read_bytes() != pem:
+            return  # Another launch already renewed this certificate.
+        new_pem = replacement.read_bytes()
+        _certificate_marker(cert.parent, new_pem, "renew").touch(mode=0o600)
+        new_pending = _certificate_marker(cert.parent, new_pem, "pending-trust")
+        if expired:
+            new_pending.touch(mode=0o600)
+        os.replace(replacement, cert)
+        marker.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
+        print(f"Renewed {cert}.", file=sys.stderr)
+        if expired:
+            _try_pending_registration(cert, new_pending)
+
+
+@contextmanager
+def _identity_lock(parent):
+    # Do not mistake a second launch partway through publication for a missing file.
+    # OS locks are released even if the viewer crashes.
+    path = parent / ".localhost.lock"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        created = False
+    else:
+        created = True
+    with os.fdopen(fd, "r+b") as lock:
+        if created and os.name == "posix":
+            os.fchmod(fd, 0o600)
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _move_tls_file_exclusive(source, destination):
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        raise
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        source.unlink()
+        return
+    # Without hard links, reserve the name under the identity lock before
+    # moving the complete file into place on the same filesystem.
+    fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    try:
+        os.replace(source, destination)
+    except OSError:
+        destination.unlink()
+        raise
+
+
+def _prepare_default_pair(parent, cert, key, enroll):
+    from vtune_lite_tools.metrics_access import private_directory
+    existing = [path for path in (cert, key) if os.path.lexists(path)]
+    for path in existing:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Expected a regular file for HTTPS metrics: {path}")
+        if path == key and os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            raise PermissionError(f"HTTPS metrics key {key} must belong to you and be owner-only (chmod 600).")
+    if len(existing) == 2:
+        _manage_localhost_certificate(cert, key, enroll)
+        return
+    with private_directory(for_tls=True) as directory:
+        new_cert, new_key = directory / cert.name, directory / key.name
+        with os.fdopen(os.open(new_key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            if os.name == "posix":
+                os.fchmod(stream.fileno(), 0o600)
+        GenerateSelfSignedCertificate(new_cert, new_key)
+        if os.name == "posix":
+            new_cert.chmod(0o600)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(new_cert, new_key)
+        if existing:
+            survivor, = existing
+            backup = parent / f"{survivor.name}.{directory.name}.bak"
+            _move_tls_file_exclusive(survivor, backup)
+            print(f"Saved incomplete TLS identity file as {backup}.", file=sys.stderr)
+        pem = new_cert.read_bytes()
+        pending = _certificate_marker(parent, pem, "pending-trust")
+        _certificate_marker(parent, pem, "renew").touch(mode=0o600)
+        pending.touch(mode=0o600)
+        _move_tls_file_exclusive(new_key, key)
+        try:
+            _move_tls_file_exclusive(new_cert, cert)
+        except OSError:
+            key.unlink()
+            raise
+        print(f"Created {cert}.", file=sys.stderr)
+        _try_pending_registration(cert, pending)
+
+
+@contextmanager
+def metrics_certificate(cert=None, key=None, *, enroll=False):
+    if cert is None and key is None:
+        from vtune_lite_tools.metrics_access import tls_directory
+        parent = tls_directory()
+        configured_cert, configured_key = parent / "localhost.crt", parent / "localhost.key"
+        with _identity_lock(parent):
+            _prepare_default_pair(parent, configured_cert, configured_key, enroll)
+        yield str(configured_cert), str(configured_key)
+    elif cert and key:
+        yield cert, key
+    else:
+        raise ValueError("HTTPS requires both a certificate and a private key")
+
 
 def IsId(text):
     """Tell whether text is an id of a metrics link: a non-empty run of ASCII digits that int() converts.
@@ -1344,19 +1723,79 @@ def ParseMetricsRequest(path):
 
     return "invalid", None
 
-def PerfMetricsHTTPServer(args, metrics_info):
+def metrics_server_tls_context(cert, key):
+    if not ssl.HAS_TLSv1_3:
+        raise OSError("HTTPS metrics require a Python SSL runtime with TLS 1.3 support")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(cert, key)
+    if sys.platform.startswith("linux"):
+        from vtune_lite_tools.browser_trust import report_browser_trust
+        report_browser_trust(cert)
+    return context
+
+
+class _MetricsPDFServer(HTTPServer):
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            # accept() must return before TLS negotiation so a silent peer cannot
+            # hold the single-threaded matplotlib server indefinitely.
+            connection.settimeout(5)
+            return self.tls_context.wrap_socket(connection, server_side=True), address
+        except BaseException:
+            connection.close()
+            raise
+
+
+def PerfMetricsHTTPServer(args, metrics_info, *, trace_route=None):
+    from vtune_lite_tools import metrics_session
+    session = metrics_session.Session(8000)
     try:
         class PerfMetricsRequestHandler(BaseHTTPRequestHandler):
+            # A browser can preconnect without sending headers. Do not let an
+            # idle loopback socket monopolize the single-threaded PDF renderer.
+            timeout = 5
+
+            def log_request(self, code="-", size="-"):
+                # Do not log request paths containing profiling metadata.
+                pass
+
+            def end_headers(self):
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
+                super().end_headers()
+
             def _send_invalid(self):
                 self.send_header('Content-type', 'text/plain')
                 self.end_headers()
                 self.wfile.write(b'Invalid')
 
+            def do_POST(self):
+                cookie = session.redeem(self.headers.get("X-VTune-Start", ""), self.headers.get("Origin")) \
+                    if self.path == "/_session" else None
+                self.send_response(200 if cookie else 403)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.end_headers()
+                if cookie:
+                    self.wfile.write(session.prefix.encode())
+
             def do_GET(self):
                 if (self.client_address[0] != "127.0.0.1"):
                     return
-                status, request = ParseMetricsRequest(self.path)
+                path = self.path
+                if not session.allowed(path, self.headers.get("Cookie", "")):
+                    self.send_response(200 if path == "/_session" else 403)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(metrics_session.PAGE.encode())
+                    return
+                path = path[len(session.prefix):]
+                status, request = ParseMetricsRequest(path)
                 if (status == "ignore"):
+                    self.send_response(204)
+                    self.end_headers()
                     return
 
                 self.send_response(200)
@@ -1398,6 +1837,7 @@ def PerfMetricsHTTPServer(args, metrics_info):
                         try:
                             self.send_header('Content-type', 'application/pdf')
                             self.end_headers()
+                            self.connection.settimeout(None)
                             self.wfile.write(buf.read())
                         except BrokenPipeError:
                             print("Try again please")
@@ -1415,54 +1855,26 @@ def PerfMetricsHTTPServer(args, metrics_info):
                     self.wfile.write(b'No metric data collected or no metrics specified')
 
         # matplotlib does not like ThreadingHTTPServer
-        httpd = HTTPServer(('localhost', 8000), PerfMetricsRequestHandler)
-
-        if (args.https == True):
-            cert = args.certificate
-            key = args.key
-            tmpdir = None
-            if ((cert == None) and (key == None)):
-                # generate a self signed certificate
-                print("No certificate or private key is provided.")
-                print("Generating a self-signed certificate...")
-                tmpdir = tempfile.TemporaryDirectory()
-                cert = os.path.join(tmpdir.name, "selfsigned.crt")
-                key = os.path.join(tmpdir.name, "private.key")
-                GenerateSelfSignedCertificate(cert, key)
-            else:
-                if (cert is None):
-                    print("Certificate file is missing")
-                    return
-                if (key is None):
-                    print("Private key file is missing")
-                    return
-
-                if (os.path.isfile(cert) == False):
-                    print("Certificate file " + cert + " does not exist")
-                    return
-                if (os.path.isfile(key) == False):
-                    print("Private key file " + key + " does not exist")
-                    return
-
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(cert, key)
-            httpd.socket = context.wrap_socket(httpd.socket, server_side = True)
-            if (tmpdir is not None):
-                tmpdir.cleanup()
-
-        httpd.serve_forever()
+        redirect = args.http
+        with _MetricsPDFServer(('127.0.0.1', 0 if redirect else 8000), PerfMetricsRequestHandler) as httpd:
+            with metrics_certificate(args.certificate, args.key) as (cert, tls_key):
+                httpd.tls_context = metrics_server_tls_context(cert, tls_key)
+            from vtune_lite_tools.metrics_redirect import metrics_redirect
+            with metrics_redirect(httpd.server_port, 8000) if redirect else nullcontext():
+                with session.launch(trace_route):
+                    httpd.serve_forever()
 
     except KeyboardInterrupt:
         print("Goodbye!")
         return
 
-def main(args):
+def main(args, *, trace_route=None):
     try:
         metrics_info = MetricsInfo(input_path=args.input,
                                    is_result_directory=args.result_dir)
     except Exception as e:
         print(f"Error: {e}")
-        return
+        return 1 if trace_route else None
 
     if (args.list == True):
         metrics_info.print_data(args.output)
@@ -1477,7 +1889,7 @@ def main(args):
 
     if (metric_ylabel_match == False):
         print("Number of metric sets does not match number of Y labels")
-        return
+        return 1 if trace_route else None
 
     if ((args.https == True) and (args.http == True)):
         print("Options -p and -q cannot be used at the same time")
@@ -1486,8 +1898,7 @@ def main(args):
     if ((args.https == True) or (args.http == True)):
         print("No output to file")
         print("Options -o/--output, -r/--report, -k/--kernel, -i/--instance and -d/--device are ignored if they are present")
-        PerfMetricsHTTPServer(args, metrics_info)
-        return
+        return PerfMetricsHTTPServer(args, metrics_info, trace_route=trace_route)
 
     if (args.output is None):
         print("Error: -o/--output is missing")
@@ -1522,10 +1933,14 @@ def run(argv=None):
     """Command-line entry point (vtune-lite-perfmetrics)."""
     args = ParseArguments(sys.argv[1:] if argv is None else argv)
     try:
+        if (args.http or args.https) and bool(args.certificate) != bool(args.key):
+            raise ValueError("Supply both --certificate and --key for HTTPS metrics")
         require_dependencies()
-    except ModuleNotFoundError as error:
+        if (args.http or args.https) and not args.certificate:
+            require_certificate_dependency()
+        return main(args)
+    except (OSError, ValueError, ImportError) as error:
         raise SystemExit(f"vtune-lite-perfmetrics: {error}") from error
-    return main(args)
 
 
 if __name__ == "__main__":

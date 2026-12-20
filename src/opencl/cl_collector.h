@@ -13,19 +13,24 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <set>
 #include <string>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <chrono>
 
 #include "utils/cl_api_tracer.h"
 #include "utils/cl_utils.h"
+#include "utils/kernel_signature.h"
 #include "collector_options.h"
 #include "utils/unilogger.h"
+#include "utils/metric_reporter.h"
 #include "unikernel.h"
 #include "unicontrol.h"
 
@@ -37,6 +42,12 @@
 
 #include "utils_ze.h"
 #include "utils_host.h"
+#include "kernel_extractor.h"
+
+// cl_intel_device_attribute_query, absent from older OpenCL headers
+#ifndef CL_DEVICE_IP_VERSION_INTEL
+#define CL_DEVICE_IP_VERSION_INTEL 0x4250
+#endif
 
 class ClCollector;
 
@@ -52,7 +63,12 @@ struct ClEnqueueData {
 };
 
 struct ClKernelProps {
+  // The name that identifies the kernel: kernel info ids, .kprops and the summary
+  // tables are keyed by it.
   std::string name;
+  // The name to show with --no-kernel-signature (without the signature); empty when
+  // name is shown as it is.
+  std::string display_name;
   // Never demangled: the .kprops reader matches it against .text.<mangled name>.
   std::string mangled_name;
   size_t simd_width;
@@ -154,6 +170,28 @@ struct ClFunction {
 using ClFunctionInfoMap = std::map<std::string, ClFunction>;
 static std::shared_mutex cl_kernel_command_properties_mutex_;
 static std::map<uint64_t, ClKernelProps> cl_kernel_command_properties_;
+// The KernelInfoIds of the kernels launched through OpenCL (see UniKernelInfoId), by full
+// kernel name. A name seen before is looked up under a shared lock; only a new name takes
+// the lock exclusively.
+static std::shared_mutex cl_kernel_info_ids_mutex_;
+static std::unordered_map<std::string, uint64_t> cl_kernel_info_ids_;
+
+inline uint64_t GetClKernelInfoId(const std::string& full_name) {
+  {
+    std::shared_lock<std::shared_mutex> lock(cl_kernel_info_ids_mutex_);
+    auto it = cl_kernel_info_ids_.find(full_name);
+    if (it != cl_kernel_info_ids_.end()) {
+      return it->second;
+    }
+  }
+  std::unique_lock<std::shared_mutex> lock(cl_kernel_info_ids_mutex_);
+  // Another thread may have added the name since the shared lock was released.
+  auto [it, inserted] = cl_kernel_info_ids_.try_emplace(full_name, 0);
+  if (inserted) {
+    it->second = UniKernelInfoId::GetKernelInfoId();
+  }
+  return it->second;
+}
 
 // Names of all active OpenCL devices
 std::map<cl_device_id, std::pair<uint32_t, std::string>>& GetDevicesNameMap() {
@@ -173,7 +211,8 @@ struct ClKernelProfileRecord {
   uint64_t global_instance_id_ = 0;
   uint64_t device_started_;
   uint64_t device_ended_;
-  std::string kernel_name_;
+  std::string kernel_name_;         // the full kernel name (GetVerboseName())
+  uint64_t kernel_info_id_ = 0;     // the KernelInfoId of kernel_name_ (cl_kernel_info_ids_)
 };
 
 typedef void (*OnClFunctionFinishCallback)(std::vector<uint64_t> *kids, FLOW_DIR flow_dir, API_TRACING_ID api_id, uint64_t started, uint64_t ended);
@@ -296,11 +335,13 @@ inline std::string FormatFloat(float value, int precision = 2) {
   return result;
 }
 
-inline std::string GetVerboseName(const ClKernelProps* props) {
+// The name with the kernel's shape. display selects the name to show (see
+// ClKernelProps::display_name) instead of the one that identifies the kernel.
+inline std::string GetVerboseName(const ClKernelProps* props, bool display = false) {
   VTUNE_LITE_ASSERT(props != nullptr);
   VTUNE_LITE_ASSERT(!props->name.empty());
 
-  std::string result = props->name;
+  std::string result = (display && !props->display_name.empty()) ? props->display_name : props->name;
   if (props->simd_width > 0) {
     result += "[SIMD";
     if (props->simd_width == 1) {
@@ -322,8 +363,9 @@ inline std::string GetVerboseName(const ClKernelProps* props) {
   return result;
 }
 
+// The name shown in the timeline.
 inline std::string GetClKernelCommandName(uint64_t id) {
-  return GetVerboseName(&cl_kernel_command_properties_[id]);
+  return GetVerboseName(&cl_kernel_command_properties_[id], true);
 }
 
 // The kernel id behind a kernel instance; 0 when none was assigned (no stall sampling).
@@ -393,44 +435,47 @@ class ClCollector {
 
   void DumpKernelProfiles() {
     const std::lock_guard<std::mutex> lock(lock_);
-    if (options_.stall_sampling) {
-      std::map<uint32_t, std::map<uint64_t, const ClKernelProps *>> device_kprops;
-      for (auto it = kprops_.begin(); it != kprops_.end(); it++) {
-        auto dev_id = present_cl_devices_.find(it->second.device_id);
-        if (dev_id == present_cl_devices_.end()) {
-          std::cerr<<"Invalid device is found\n";
-          return;
-        }
-        // Add to the device's existing map; inserting a new map would be a no-op.
-        auto dkit = device_kprops.find(dev_id->second);
-        if (dkit == device_kprops.end()) {
-          std::map<uint64_t, const ClKernelProps *> prop;
-          prop.insert({it->second.base_addr, &(it->second)});
-          device_kprops.insert({dev_id->second, std::move(prop)});
-        }
-        else {
-          // Keyed by base address: kernels sharing one keep the first seen.
-          dkit->second.insert({it->second.base_addr, &(it->second)});
-        }
-      }
-
+    // GPU collector only, see CollectsModules
+    if (options_.stall_sampling && device_type_ == CL_DEVICE_TYPE_GPU) {
       // Same record format as ze_collector.h, one line each: quoted mangled name, base
       // address, kernel command id, module id. The pid is in the file name. Module 0 means
-      // no binary was dumped, and the reader drops the record.
-      for (auto& props : device_kprops) {
-        std::shared_ptr<UniLogger> kpfs_logger =
-            logger_factory_->GetDeviceLogger(LOGGER_TYPE_KPROPS, props.first, true, true);
-        if (kpfs_logger == nullptr) {
-          std::cerr << "[ERROR] Failed to create kernel properties data file" << std::endl;
-          exit(-1);
+      // no binary was dumped, and the reader drops the record. kprops_ is ordered by
+      // .kprops device id first, so each file's records are written in one run.
+      bool unmapped_device = false;
+      int32_t logger_device_id = -1;
+      std::shared_ptr<UniLogger> kpfs_logger = nullptr;
+      for (const auto& [key, props] : kprops_) {
+        const int32_t device_id = std::get<0>(key);
+        if (device_id < 0) {
+          unmapped_device = true;
+          continue;
         }
-        for (auto it = props.second.cbegin(); it != props.second.cend(); it++) {
-          kpfs_logger->Log("\"" + it->second->mangled_name + "\"\n" +
-                           std::to_string(it->second->base_addr) + "\n" +
-                           std::to_string(it->second->kernel_command_id) + "\n" +
-                           std::to_string(it->second->module_id) + "\n");
+        if (kpfs_logger == nullptr || device_id != logger_device_id) {
+          if (kpfs_logger != nullptr) {
+            kpfs_logger->Flush();
+          }
+          // Not lock-free: in a process using both APIs, Level Zero writes to the same
+          // device's logger, which the factory shares per device id
+          kpfs_logger =
+              logger_factory_->GetDeviceLogger(LOGGER_TYPE_KPROPS, device_id, true, false);
+          if (kpfs_logger == nullptr) {
+            std::cerr << "[ERROR] Failed to create kernel properties data file" << std::endl;
+            exit(-1);
+          }
+          logger_device_id = device_id;
         }
+        kpfs_logger->Log("\"" + props.mangled_name + "\"\n" + std::to_string(props.base_addr) +
+                         "\n" + std::to_string(props.kernel_command_id) + "\n" +
+                         std::to_string(props.module_id) + "\n");
+      }
+      if (kpfs_logger != nullptr) {
         kpfs_logger->Flush();
+      }
+      // Kernels launched on a device with no .kprops file (see kprops_device_ids_)
+      if (unmapped_device) {
+        std::cerr << "[WARNING] Some OpenCL kernels ran on a device vtune-lite did not "
+                     "enumerate as an Intel GPU: their stall samples are not reported"
+                  << std::endl;
       }
     }
 
@@ -455,15 +500,19 @@ class ClCollector {
       for (const auto &dev_kprofile : device_kprofiles) {
         std::shared_ptr<UniLogger> ktime_logger = logger_factory_->GetDeviceLogger(LOGGER_TYPE_KTIME, dev_kprofile.first, true, true);
         for (const auto &profile : dev_kprofile.second) {
-          ktime_logger->Log(std::to_string((-1)) + "\n");
-          ktime_logger->Log(std::to_string(profile.global_instance_id_) + "\n");
-          ktime_logger->Log(std::to_string(profile.device_started_) + "\n");
-          ktime_logger->Log(std::to_string(profile.device_ended_) + "\n");
-          ktime_logger->Log("\"" + profile.kernel_name_ + "\"\n");
+          ktime_logger->Log(KernelTimeRecordText(-1, profile.global_instance_id_,
+                                                 profile.kernel_info_id_, profile.device_started_,
+                                                 profile.device_ended_, QuoteField(profile.kernel_name_)));
         }
         ktime_logger->Flush();
       }
     }
+  }
+
+  // The name to print for a key of kernel_info_map_.
+  const std::string& DisplayName(const std::string& name) const {
+    auto it = kernel_display_names_.find(name);
+    return (it != kernel_display_names_.end()) ? it->second : name;
   }
 
   const ClKernelInfoMap& GetKernelInfoMap() const {
@@ -486,8 +535,8 @@ class ClCollector {
     size_t max_name_length = kKernelLength;
     for (auto& value : sorted_list) {
       total_duration += value.second.execute_time;
-      if (value.first.size() > max_name_length) {
-        max_name_length = value.first.size();
+      if (DisplayName(value.first).size() > max_name_length) {
+        max_name_length = DisplayName(value.first).size();
       }
     }
 
@@ -505,7 +554,7 @@ class ClCollector {
               PadLeft("Max (ns)", kTimeLength) + '\n';
 
     for (auto& value : sorted_list) {
-      const std::string& function = value.first;
+      const std::string& function = DisplayName(value.first);
       uint64_t call_count = value.second.call_count;
       uint64_t duration = value.second.execute_time;
       uint64_t avg_duration = duration / call_count;
@@ -537,8 +586,8 @@ class ClCollector {
       total_queued_duration += value.second.queued_time;
       total_submit_duration += value.second.submit_time;
       total_execute_duration += value.second.execute_time;
-      if (value.first.size() > max_name_length) {
-        max_name_length = value.first.size();
+      if (DisplayName(value.first).size() > max_name_length) {
+        max_name_length = DisplayName(value.first).size();
       }
     }
 
@@ -557,7 +606,7 @@ class ClCollector {
               PadLeft("Execute (%)", kPercentLength) + '\n';
 
     for (auto& value : sorted_list) {
-      const std::string& function = value.first;
+      const std::string& function = DisplayName(value.first);
       uint64_t call_count = value.second.call_count;
       uint64_t queued_duration = value.second.queued_time;
       float queued_percent =
@@ -765,6 +814,22 @@ class ClCollector {
 
     device_type_ = utils::cl::GetDeviceType(device);
     VTUNE_LITE_ASSERT(device_type_ == CL_DEVICE_TYPE_CPU || device_type_ == CL_DEVICE_TYPE_GPU);
+
+    // --capture-assembly writes into vtune-lite's data directory, which this process may
+    // not see or not be able to write (an MPI rank on another node, a private /tmp, another
+    // user). Capture nothing then: opening the first .kprops file there would exit the
+    // application (UniLogger). Stall sampling has always needed the directory, so it is
+    // left alone. As ZeCollector does.
+    if (options_.capture_assembly && !options_.stall_sampling &&
+        device_type_ == CL_DEVICE_TYPE_GPU) {
+      if (!utils::IsWritableDirectory(data_dir_name_)) {
+        std::cerr << "[WARNING] Data directory " << data_dir_name_
+                  << " is not writable from process " << utils::GetPid()
+                  << ", its OpenCL kernel assembly will not be captured" << std::endl;
+        options_.capture_assembly = 0;
+      }
+    }
+
     CreateDeviceMap();
 
     // initialize extension function replacements to nulls
@@ -793,6 +858,8 @@ class ClCollector {
       return;
     }
 
+    // Counts root devices only, see kprops_device_ids_
+    int32_t kprops_device_id = 0;
     for (auto plat : platforms) {
       cl_uint dcount = 0;
 
@@ -880,6 +947,16 @@ class ClCollector {
 
         device_map_.insert({dev, cd});
         present_cl_devices_.insert({dev, device_id});
+
+        // Intel devices only, as the reader counts only Level Zero's (see
+        // kprops_device_ids_). The vendor test is utils::cl::GetIntelDevice's.
+        if (utils::cl::GetDeviceVendor(dev).find("Intel") != std::string::npos) {
+          kprops_device_ids_.insert({dev, kprops_device_id});
+          for (auto subdev : cd.subdevs_) {
+            kprops_device_ids_.insert({subdev, kprops_device_id});
+          }
+          ++kprops_device_id;
+        }
       }
     }
   }
@@ -920,13 +997,20 @@ class ClCollector {
     kernel_tracing_points_enabled[CL_FUNCTION_clReleaseEvent] = true;
     kernel_tracing_points_enabled[CL_FUNCTION_clWaitForEvents] = true;
 
-    // Program hooks that dump kernel binaries, needed only for stall sampling. Kernel
-    // creation needs no hook: RegisterProgramModule gets all kernel names at build time.
-    // Delivered even while paused; see IsProgramTracingPoint.
-    if (options_.stall_sampling) {
+    // Program hooks that dump kernel binaries, for stall sampling and --capture-assembly,
+    // on the GPU collector only (see CollectsModules). Delivered even while paused; see
+    // IsProgramTracingPoint.
+    if (CollectsModules()) {
       kernel_tracing_points_enabled[CL_FUNCTION_clBuildProgram] = true;
       kernel_tracing_points_enabled[CL_FUNCTION_clLinkProgram] = true;
       kernel_tracing_points_enabled[CL_FUNCTION_clReleaseProgram] = true;
+    }
+    // Stall sampling needs no kernel creation hook: a kernel's record is made at its
+    // launch. --capture-assembly records every kernel created, launched or not, as Level
+    // Zero does at zeKernelCreate.
+    if (CapturesCreatedKernels()) {
+      kernel_tracing_points_enabled[CL_FUNCTION_clCreateKernel] = true;
+      kernel_tracing_points_enabled[CL_FUNCTION_clCreateKernelsInProgram] = true;
     }
   }
 
@@ -1084,11 +1168,16 @@ class ClCollector {
       if (options_.verbose) {
         name = GetVerboseName(&(instance->props));
       }
+      // What is shown: name, or without its signature under --no-kernel-signature.
+      std::string shown = name;
+      if (!instance->props.display_name.empty()) {
+        shown = options_.verbose ? GetVerboseName(&(instance->props), true) : instance->props.display_name;
+      }
 
       uint64_t host_queued = 0, host_submitted = 0;
       uint64_t host_started = 0, host_ended = 0;
       ComputeHostTimestamps(instance, started, ended, host_queued, host_submitted, host_started, host_ended);
-      AddKernelInfo(name, host_submitted - host_queued, host_started - host_submitted, host_ended - host_started);
+      AddKernelInfo(name, shown, host_submitted - host_queued, host_started - host_submitted, host_ended - host_started);
 
       bool implicit = false;
 
@@ -1103,7 +1192,7 @@ class ClCollector {
       }
 
       if (options_.device_timeline) {
-        PrintOutOffloadedCommand(name, device, host_queued, host_submitted, host_started, host_ended);
+        PrintOutOffloadedCommand(shown, device, host_queued, host_submitted, host_started, host_ended);
       }
 
       auto it = cl_kernel_command_properties_.find(instance->kernel_id);
@@ -1126,7 +1215,12 @@ class ClCollector {
         ze_started = static_cast<double>(started) / ns_per_cycle;
         ze_ended = static_cast<double>(ended) / ns_per_cycle;
 
-        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended, std::move(name)};
+        // Always the full name, as Level Zero writes it: the kernel info file has a row
+        // per kernel and launch shape, whether or not the console shows the shapes.
+        std::string full_name = options_.verbose ? std::move(name) : GetVerboseName(&(instance->props));
+        const uint64_t kernel_info_id = GetClKernelInfoId(full_name);
+        ClKernelProfileRecord rec{device, instance->kernel_id, ze_started, ze_ended,
+                                  std::move(full_name), kernel_info_id};
 
         profile_records_.push_back(std::move(rec));
       }
@@ -1189,8 +1283,14 @@ class ClCollector {
     }
   }
 
-  void AddKernelInfo(std::string name, uint64_t queued_time, uint64_t submit_time, uint64_t execute_time) {
+  // name identifies the kernel in kernel_info_map_; shown is what the tables print for it.
+  void AddKernelInfo(std::string name, const std::string& shown, uint64_t queued_time, uint64_t submit_time,
+                     uint64_t execute_time) {
     VTUNE_LITE_ASSERT(!name.empty());
+
+    if (shown != name) {
+      kernel_display_names_[name] = shown;
+    }
 
     if (kernel_info_map_.count(name) == 0) {
       ClKernelInfo info;
@@ -1373,10 +1473,18 @@ class ClCollector {
 
       cl_kernel kernel = *(params->kernel);
       // name is for reports, mangled_name for .kprops
-      instance->props.mangled_name = utils::cl::GetKernelName(kernel);
+      instance->props.mangled_name = QueryKernelName(kernel);
       instance->props.name = collector->options_.demangle
                                  ? utils::Demangle(instance->props.mangled_name.c_str())
                                  : instance->props.mangled_name;
+      if (utils::NoKernelSignature()) {
+        // Shown without the signature. The name stays the full one: it keys the kernel info
+        // ids and .kprops, and two kernels such as ns::Kernel<int> and ns::Kernel<float>
+        // must stay two. Demangle for it even without --demangle.
+        instance->props.display_name = utils::StripKernelSignature(
+            collector->options_.demangle ? instance->props.name
+                                         : utils::Demangle(instance->props.mangled_name.c_str()));
+      }
 
       cl_command_queue queue = *(params->commandQueue);
       VTUNE_LITE_ASSERT(queue != nullptr);
@@ -1400,25 +1508,42 @@ class ClCollector {
       status = clGetKernelInfo(kernel, CL_KERNEL_BINARY_GPU_ADDRESS_INTEL, size, &base_addr, &size);
 
       VTUNE_LITE_ASSERT(status == CL_SUCCESS);
-      instance->props.base_addr = (base_addr & 0xFFFFFFFF);
+      // The full address, as Level Zero writes it: the stall reader masks both it and the
+      // sampled IPs to the bits the device reports, which are more than 32 on Xe3P.
+      instance->props.base_addr = base_addr;
       size = 0;
       status = clGetKernelInfo(kernel, CL_KERNEL_BINARY_PROGRAM_INTEL, 0, nullptr, &size);
       VTUNE_LITE_ASSERT(status == CL_SUCCESS);
       instance->props.size = size;
 
-      auto it = collector->kprops_.find(instance->props.name);
-      if (it == collector->kprops_.end()) {
-        // Set the .kprops values on first sight; kprops_ keeps the first of a repeated
-        // name. The module id was recorded at build time; 0 means no binary was dumped.
-        if (collector->options_.stall_sampling) {
+      if (collector->options_.stall_sampling) {
+        // The module of the kernel's binary on this device, 0 if none was dumped.
+        // Registering first examines a program whose build was still running at
+        // clBuildProgram's exit (pfn_notify), since its kernels run only once it is built;
+        // for a program already examined it is a no-op.
+        cl_program program = QueryKernelProgram(kernel);
+        collector->RegisterProgramModule(program, false);
+        instance->props.module_id = collector->GetModuleId(program, device);
+      }
+      // kprops_ is read only by DumpKernelProfiles, under the same condition
+      if (collector->options_.stall_sampling && collector->device_type_ == CL_DEVICE_TYPE_GPU) {
+        auto kprops_device = collector->kprops_device_ids_.find(device);
+        const int32_t kprops_device_id =
+            (kprops_device == collector->kprops_device_ids_.end()) ? -1 : kprops_device->second;
+        // lock_, as DumpKernelProfiles reads kprops_ under it
+        const std::lock_guard<std::mutex> lock(collector->lock_);
+        auto [it, inserted] = collector->kprops_.try_emplace(
+            {kprops_device_id, instance->props.base_addr, instance->props.module_id},
+            instance->props);
+        if (!inserted) {
+          // Reuse the first launch's kernel id (of this code on this device), so every
+          // launch's metrics link matches the stall data.
+          instance->props.kernel_command_id = it->second.kernel_command_id;
+        } else {
+          // First sight of this kernel's code on this device
           instance->props.kernel_command_id = UniKernelId::GetKernelId();
-          instance->props.module_id =
-              collector->GetKernelModuleId(instance->props.mangled_name);
+          it->second.kernel_command_id = instance->props.kernel_command_id;
         }
-        collector->kprops_.insert(std::pair<std::string, ClKernelProps>(instance->props.name, instance->props));
-      } else {
-        // Reuse the first launch's kernel id, so every launch's metrics link matches the stall data.
-        instance->props.kernel_command_id = it->second.kernel_command_id;
       }
 
       instance->kernel_id = UniKernelInstanceId::GetKernelInstanceId();
@@ -1754,130 +1879,271 @@ class ClCollector {
     }
   }
 
-  // Dump the program's device binary (for IGC, the zebin as is) and map its kernel names
-  // to the module id, as Level Zero does at zeModuleCreate; see
-  // ZeMetricProfiler::ReadModuleAndKernelProps for the reader. Idempotent per cl_program,
-  // since both build and link reach here, and both CPU and GPU collectors see every build.
-  // Currently disabled (#if 0), so every module id is 0.
-  void RegisterProgramModule(cl_program program) {
-#if 0
-    if (!options_.stall_sampling || program == nullptr) {
+  // Whether this collector dumps program binaries: for stall sampling or --capture-assembly,
+  // and on the GPU collector only. Neither applies to a CPU device, whose .kprops device ids
+  // would also collide with the GPU's: kprops_device_ids_ counts each collector's devices
+  // from 0.
+  bool CollectsModules() const {
+    return device_type_ == CL_DEVICE_TYPE_GPU &&
+           (options_.stall_sampling || options_.capture_assembly);
+  }
+
+  // Whether kernel creation writes .kprops records (--capture-assembly; see
+  // RecordCreatedKernel). Never with stall sampling, for which vtune-lite turns
+  // --capture-assembly off and whose records are written at flush (DumpKernelProfiles).
+  bool CapturesCreatedKernels() const {
+    return device_type_ == CL_DEVICE_TYPE_GPU && options_.capture_assembly &&
+           !options_.stall_sampling;
+  }
+
+  // The end of a warning that a program gets no module (on a device)
+  const char* NoModuleEffect() const {
+    return options_.stall_sampling
+               ? "the stall samples of the program's kernels cannot be reported"
+               : "the assembly of the program's kernels will not be captured";
+  }
+
+  // Dump the program's device binaries (for IGC, the zebin as is) as modules, as Level Zero
+  // does at zeModuleCreate; see ZeMetricProfiler::ReadModuleAndKernelProps and
+  // DumpKernelAssembly for the readers. Each of this collector's devices in the program
+  // gets its own module, because which one a kernel runs on is only known at enqueue (see
+  // GetModuleId).
+  // A program is examined once per binary. The build and link hooks pass replace, since
+  // their program has a new one (a rebuild, or a handle the runtime reused); kernel
+  // creation and enqueue do not. The outcome is kept even for a device that gets no module
+  // (no zebin for it in a fat binary, a failed read or write, each with a message), so that
+  // the binaries are not copied again. Only a program with no binary yet (a build still
+  // running at clBuildProgram's exit, with pfn_notify) is not kept: its first kernel
+  // creation or enqueue examines it.
+  // module_lock_ is held only to look up and to store the entry, not across the copy and
+  // the writes. If two threads examine the program at once, the first entry stored is
+  // kept, and the other's module files go unused.
+  void RegisterProgramModule(cl_program program, bool replace) {
+    if (!CollectsModules() || program == nullptr) {
       return;
     }
 
-    const std::lock_guard<std::mutex> lock(module_lock_);
-    if (program_module_ids_.count(program) != 0) {
-      return;
-    }
-
-    // Find this collector's device, sub-devices included, via device_map_
-    std::vector<cl_device_id> devices = utils::cl::GetDeviceList(program);
-    size_t slot = devices.size();
-    for (size_t i = 0; i < devices.size(); ++i) {
-      if (device_map_.count(devices[i]) != 0) {
-        slot = i;
-        break;
+    {
+      const std::lock_guard<std::mutex> lock(module_lock_);
+      if (replace) {
+        ForgetProgramLocked(program);
+      } else if (program_module_ids_.count(program) != 0) {
+        return;
       }
     }
-    if (slot == devices.size()) {
+
+    std::vector<cl_device_id> devices = QueryProgramDevices(program);
+    if (devices.empty()) {
       return;
     }
 
-    // CL_PROGRAM_BINARIES writes every device's binary, so every slot needs a buffer
     std::vector<size_t> sizes(devices.size(), 0);
-    if (clGetProgramInfo(program, CL_PROGRAM_BINARY_SIZES, sizes.size() * sizeof(size_t),
-                         sizes.data(), nullptr) != CL_SUCCESS) {
-      return;
-    }
-    if (sizes[slot] == 0) {
+    const cl_int sizes_status =
+        clGetProgramInfo(program, CL_PROGRAM_BINARY_SIZES, sizes.size() * sizeof(size_t),
+                         sizes.data(), nullptr);
+    if (sizes_status != CL_SUCCESS) {
+      std::cerr << "[WARNING] Unable to get the binary sizes of an OpenCL program (status "
+                << sizes_status << "): " << NoModuleEffect() << std::endl;
       return;
     }
 
+    // This collector's devices (sub-devices included, via device_map_) that have a binary
+    // of a successful build or link. A device can be listed with none: clBuildProgram may
+    // build for a sub-list only.
+    std::vector<size_t> slots;
+    for (size_t i = 0; i < devices.size(); ++i) {
+      if (device_map_.count(devices[i]) != 0 && sizes[i] != 0 &&
+          QueryBuildStatus(program, devices[i]) == CL_BUILD_SUCCESS) {
+        slots.push_back(i);
+      }
+    }
+    if (slots.empty()) {
+      return;
+    }
+
+    // Examined from here on: the entry stored, even an empty one, tells GetModuleId and
+    // RecordCreatedKernel that a device missing from it has no module.
+    std::map<cl_device_id, uint32_t> device_module_ids;
+
+    // CL_PROGRAM_BINARIES skips a null entry (OpenCL spec), so only these devices' binaries
+    // are copied
     std::vector<std::vector<uint8_t>> binaries(devices.size());
     std::vector<uint8_t*> pointers(devices.size(), nullptr);
-    for (size_t i = 0; i < devices.size(); ++i) {
-      binaries[i].resize(sizes[i] == 0 ? 1 : sizes[i]);
-      pointers[i] = binaries[i].data();
+    for (size_t slot : slots) {
+      binaries[slot].resize(sizes[slot]);
+      pointers[slot] = binaries[slot].data();
     }
     if (clGetProgramInfo(program, CL_PROGRAM_BINARIES, pointers.size() * sizeof(uint8_t*),
                          pointers.data(), nullptr) != CL_SUCCESS) {
+      std::cerr << "[WARNING] Unable to read the binaries of an OpenCL program: "
+                << NoModuleEffect() << std::endl;
+      StoreProgramModules(program, std::move(device_module_ids));
       return;
     }
 
-    const uint32_t module_id = UniModuleId::GetModuleId();
-    if (!WriteOutModuleNativeBinary(logger_factory_, data_dir_name_, module_id,
-                                    binaries[slot].data(), sizes[slot])) {
-      return;
-    }
-    program_module_ids_.insert({program, module_id});
+    // One module per device: each device's binary is compiled separately, with its own ISA
+    // and offsets. A device whose binary cannot be had or written is left out.
+    for (size_t slot : slots) {
+      // An ocloc fat binary comes back whole: keep the zebin whose product config is the
+      // device's IP version. A member the runtime runs as compatible (another stepping or
+      // a related product, with no exact member) is not matched.
+      const uint8_t* binary = binaries[slot].data();
+      size_t binary_size = sizes[slot];
+      if (IsArArchive(binary, binary_size)) {
+        cl_uint ip_version = 0;
+        if (clGetDeviceInfo(devices[slot], CL_DEVICE_IP_VERSION_INTEL, sizeof(ip_version),
+                            &ip_version, nullptr) != CL_SUCCESS) {
+          std::cerr << "[WARNING] Unable to get the IP version of "
+                    << utils::cl::GetDeviceName(devices[slot])
+                    << ", to pick its zebin from the fat binary of an OpenCL program: "
+                    << NoModuleEffect() << " on that device" << std::endl;
+          continue;
+        }
+        if (!FindArchiveZebin(binaries[slot].data(), sizes[slot], ip_version, binary,
+                              binary_size)) {
+          std::cerr << "[WARNING] The fat binary of an OpenCL program has no zebin built for "
+                    << utils::cl::GetDeviceName(devices[slot]) << " (IP version 0x" << std::hex
+                    << ip_version << std::dec << "): " << NoModuleEffect() << " on that device"
+                    << std::endl;
+          continue;
+        }
+      }
 
-    // Map every exported kernel name to this module. insert keeps an earlier program's
-    // claim, as kprops_ does.
-    size_t names_size = 0;
-    if (clGetProgramInfo(program, CL_PROGRAM_KERNEL_NAMES, 0, nullptr, &names_size) !=
-            CL_SUCCESS ||
-        names_size == 0) {
-      return;
-    }
-    std::vector<char> names(names_size, '\0');
-    if (clGetProgramInfo(program, CL_PROGRAM_KERNEL_NAMES, names_size, names.data(),
-                         nullptr) != CL_SUCCESS) {
-      return;
-    }
-    const std::string name_list(names.data());
-    for (size_t start = 0; start <= name_list.size();) {
-      const size_t end = name_list.find(';', start);
-      const std::string name = name_list.substr(
-          start, (end == std::string::npos) ? std::string::npos : end - start);
-      if (!name.empty()) {
-        kernel_module_ids_.insert({name, module_id});
+      // A failed write is reported by WriteOutModuleNativeBinary
+      const uint32_t module_id = UniModuleId::GetModuleId();
+      if (WriteOutModuleNativeBinary(logger_factory_, data_dir_name_, module_id, binary,
+                                     binary_size)) {
+        device_module_ids.insert({devices[slot], module_id});
       }
-      if (end == std::string::npos) {
-        break;
-      }
-      start = end + 1;
     }
-#endif /* 0 */
+    StoreProgramModules(program, std::move(device_module_ids));
   }
 
-  uint32_t GetKernelModuleId(const std::string& mangled_name) {
+  // Store the outcome of examining a program, unless another thread stored one first
+  // (see RegisterProgramModule)
+  void StoreProgramModules(cl_program program,
+                           std::map<cl_device_id, uint32_t>&& device_module_ids) {
     const std::lock_guard<std::mutex> lock(module_lock_);
-    auto it = kernel_module_ids_.find(mangled_name);
-    return (it == kernel_module_ids_.end()) ? 0 : it->second;
+    program_module_ids_.try_emplace(program, std::move(device_module_ids));
   }
 
+  // Drop the program's entry: its binary is gone (a failed build, the last release)
+  void ForgetProgram(cl_program program) {
+    if (!CollectsModules() || program == nullptr) {
+      return;
+    }
+    const std::lock_guard<std::mutex> lock(module_lock_);
+    ForgetProgramLocked(program);
+  }
+
+  // Drop the program's entry and the capture records of its modules, which no later
+  // kernel creation can repeat. Caller holds module_lock_.
+  void ForgetProgramLocked(cl_program program) {
+    auto prog = program_module_ids_.find(program);
+    if (prog == program_module_ids_.end()) {
+      return;
+    }
+    for (const auto& dev_module : prog->second) {
+      const uint32_t module_id = dev_module.second;
+      // A module's records are contiguous: the module id comes first in their key
+      auto it = created_kernel_records_.lower_bound(
+          {module_id, std::numeric_limits<int32_t>::min(), std::string()});
+      while (it != created_kernel_records_.end() && std::get<0>(*it) == module_id) {
+        it = created_kernel_records_.erase(it);
+      }
+    }
+    program_module_ids_.erase(prog);
+  }
+
+  // Look up the module id for a queue's device in a program's entry: the exact handle,
+  // else its parent or sub-devices, since a queue may sit on a sub-device of the program's
+  // device or the other way round. 0 if none. Caller holds module_lock_.
+  uint32_t FindOnDevice(const std::map<cl_device_id, uint32_t>& ids,
+                        cl_device_id device) const {
+    auto it = ids.find(device);
+    if (it != ids.end()) {
+      return it->second;
+    }
+    auto dev = device_map_.find(device);
+    if (dev == device_map_.end()) {
+      return 0;
+    }
+    if (!dev->second.isroot_) {
+      it = ids.find(dev->second.parent_);
+      return (it == ids.end()) ? 0 : it->second;
+    }
+    for (auto subdev : dev->second.subdevs_) {
+      it = ids.find(subdev);
+      if (it != ids.end()) {
+        return it->second;
+      }
+    }
+    return 0;
+  }
+
+  // Module id of the binary holding this kernel's ISA on the device it was enqueued on:
+  // its program's module for that device. 0 means no binary was dumped: the program has
+  // no module for the device, or was never examined (it has no binary, see
+  // RegisterProgramModule).
+  uint32_t GetModuleId(cl_program program, cl_device_id device) {
+    const std::lock_guard<std::mutex> lock(module_lock_);
+    auto prog = program_module_ids_.find(program);
+    return (prog == program_module_ids_.end()) ? 0 : FindOnDevice(prog->second, device);
+  }
+
+  // A successful build gives the program a new binary: a rebuild (with other options, say),
+  // or a new program on a handle the runtime reused, whose old entry outlived its program
+  // (see OnEnterReleaseProgram). A failed one leaves it none, and one the runtime rejects
+  // before building leaves it as it was. NEO builds synchronously, and calls pfn_notify
+  // before this hook (opencl/source/api/api.cpp): a kernel another thread launches in
+  // between gets the program's previous module, and kernels created in the callback are not
+  // traced (NEO does not trace calls made inside a traced one), so not captured.
   static void OnExitBuildProgram(cl_callback_data* data, ClCollector* collector) {
     VTUNE_LITE_ASSERT(data != nullptr);
     VTUNE_LITE_ASSERT(collector != nullptr);
 
-    const cl_int* return_value = reinterpret_cast<const cl_int*>(data->functionReturnValue);
-    if (*return_value != CL_SUCCESS) {
-      return;
-    }
     const cl_params_clBuildProgram* params =
         reinterpret_cast<const cl_params_clBuildProgram*>(data->functionParams);
     VTUNE_LITE_ASSERT(params != nullptr);
-    collector->RegisterProgramModule(*(params->program));
+    const cl_int* return_value = reinterpret_cast<const cl_int*>(data->functionReturnValue);
+    if (*return_value != CL_SUCCESS) {
+      // A failed build leaves its devices CL_BUILD_ERROR (opencl/source/program/build.cpp).
+      // A rejected call, such as one on a program that has kernels (CL_INVALID_OPERATION),
+      // leaves their status as it was.
+      for (cl_device_id device : QueryProgramDevices(*(params->program))) {
+        if (QueryBuildStatus(*(params->program), device) == CL_BUILD_ERROR) {
+          collector->ForgetProgram(*(params->program));
+          break;
+        }
+      }
+      return;
+    }
+    collector->RegisterProgramModule(*(params->program), true);
   }
 
-  // clLinkProgram returns the program, not a status
+  // clLinkProgram returns the program, not a status. It is a new one, possibly on a reused
+  // handle (see OnExitBuildProgram).
   static void OnExitLinkProgram(cl_callback_data* data, ClCollector* collector) {
     VTUNE_LITE_ASSERT(data != nullptr);
     VTUNE_LITE_ASSERT(collector != nullptr);
 
     cl_program* program = reinterpret_cast<cl_program*>(data->functionReturnValue);
     if (program != nullptr) {
-      collector->RegisterProgramModule(*program);
+      collector->RegisterProgramModule(*program, true);
     }
   }
 
   // On the last release, forget the program: the runtime reuses handles. Runs while
-  // paused, like the build hook. kernel_module_ids_ is kept for writing .kprops later.
+  // paused, like the build hook. NEO counts a program's kernels in
+  // CL_PROGRAM_REFERENCE_COUNT, so a program released before its kernels keeps its entry
+  // here, and is destroyed by its last kernel's release, untraced. The build and link
+  // hooks replace such an entry when its handle comes back. Every NEO program is built or
+  // linked: its clCreateProgramWithBuiltInKernels always fails (opencl/source/api/api.cpp).
   static void OnEnterReleaseProgram(cl_callback_data* data, ClCollector* collector) {
     VTUNE_LITE_ASSERT(data != nullptr);
     VTUNE_LITE_ASSERT(collector != nullptr);
 
-    if (!collector->options_.stall_sampling) {
+    if (!collector->CollectsModules()) {
       return;
     }
     const cl_params_clReleaseProgram* params =
@@ -1894,8 +2160,185 @@ class ClCollector {
         ref_count > 1) {
       return;
     }
-    const std::lock_guard<std::mutex> lock(collector->module_lock_);
-    collector->program_module_ids_.erase(program);
+    collector->ForgetProgram(program);
+  }
+
+  // The queries of the module, capture and launch paths. Each returns empty, null or
+  // CL_BUILD_NONE if the runtime does not answer: unlike the utils::cl functions, which
+  // assert, they cannot abort the application in a build, kernel creation or enqueue hook.
+
+  // The kernel's name (CL_KERNEL_FUNCTION_NAME) however long (utils::cl::GetKernelName
+  // reads at most MAX_STR_SIZE bytes)
+  static std::string QueryKernelName(cl_kernel kernel) {
+    size_t size = 0;
+    if (clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, 0, nullptr, &size) != CL_SUCCESS ||
+        size == 0) {
+      return std::string();
+    }
+    std::vector<char> name(size, '\0');
+    if (clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, size, name.data(), nullptr) !=
+        CL_SUCCESS) {
+      return std::string();
+    }
+    return std::string(name.data());
+  }
+
+  // The kernel's program (CL_KERNEL_PROGRAM)
+  static cl_program QueryKernelProgram(cl_kernel kernel) {
+    cl_program program = nullptr;
+    if (clGetKernelInfo(kernel, CL_KERNEL_PROGRAM, sizeof(program), &program, nullptr) !=
+        CL_SUCCESS) {
+      return nullptr;
+    }
+    return program;
+  }
+
+  // The program's devices (CL_PROGRAM_DEVICES)
+  static std::vector<cl_device_id> QueryProgramDevices(cl_program program) {
+    cl_uint count = 0;
+    if (clGetProgramInfo(program, CL_PROGRAM_NUM_DEVICES, sizeof(count), &count, nullptr) !=
+            CL_SUCCESS ||
+        count == 0) {
+      return std::vector<cl_device_id>();
+    }
+    std::vector<cl_device_id> devices(count, nullptr);
+    if (clGetProgramInfo(program, CL_PROGRAM_DEVICES, count * sizeof(cl_device_id),
+                         devices.data(), nullptr) != CL_SUCCESS) {
+      return std::vector<cl_device_id>();
+    }
+    return devices;
+  }
+
+  // The program's build status on device (CL_PROGRAM_BUILD_STATUS), CL_BUILD_NONE if the
+  // runtime does not give it
+  static cl_build_status QueryBuildStatus(cl_program program, cl_device_id device) {
+    cl_build_status status = CL_BUILD_NONE;
+    if (clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_STATUS, sizeof(status),
+                              &status, nullptr) != CL_SUCCESS) {
+      return CL_BUILD_NONE;
+    }
+    return status;
+  }
+
+  // --capture-assembly: write the .kprops record of a kernel just created, as Level Zero
+  // does at zeKernelCreate, for DumpKernelAssembly to disassemble after the run. One record
+  // per .kprops device the kernel's program has a binary for; a root and its sub-devices
+  // share one, and keep the root's module (else the first seen). The base address is 0, as
+  // Level Zero writes it without stall sampling: the kernel is found in its module by name.
+  // A program with no module on this collector's devices gets module 0 records, which
+  // DumpKernelAssembly counts in one warning (RegisterProgramModule has said why). Each
+  // record has a kernel id of its own, which names the .asm file; the kernel's launches keep
+  // theirs (the trace's metrics links). A kernel created again (same name, module and
+  // .kprops device) writes nothing more: DumpKernelAssembly keeps the first record only.
+  void RecordCreatedKernel(cl_kernel kernel) {
+    if (!CapturesCreatedKernels() || kernel == nullptr) {
+      return;
+    }
+    cl_program program = QueryKernelProgram(kernel);
+    if (program == nullptr) {
+      return;
+    }
+    // Examines a program whose build was still running at clBuildProgram's exit
+    // (pfn_notify), since a kernel can be created only once it is built; else a no-op.
+    RegisterProgramModule(program, false);
+
+    const std::string name = QueryKernelName(kernel);
+    if (name.empty()) {
+      std::cerr << "[WARNING] Unable to get the name of an OpenCL kernel: its assembly will "
+                   "not be captured"
+                << std::endl;
+      return;
+    }
+
+    // .kprops device id -> module id, of the records not written yet
+    std::map<int32_t, uint32_t> device_modules;
+    {
+      const std::lock_guard<std::mutex> lock(module_lock_);
+      auto prog = program_module_ids_.find(program);
+      if (prog != program_module_ids_.end() && !prog->second.empty()) {
+        for (const auto& dev_module : prog->second) {
+          auto kprops_id = kprops_device_ids_.find(dev_module.first);
+          if (kprops_id == kprops_device_ids_.end()) {
+            continue;
+          }
+          auto inserted = device_modules.insert({kprops_id->second, dev_module.second});
+          auto dev = device_map_.find(dev_module.first);
+          if (!inserted.second && dev != device_map_.end() && dev->second.isroot_) {
+            inserted.first->second = dev_module.second;
+          }
+        }
+      } else {
+        for (auto dev : QueryProgramDevices(program)) {
+          auto kprops_id = kprops_device_ids_.find(dev);
+          if (kprops_id != kprops_device_ids_.end()) {
+            device_modules.insert({kprops_id->second, 0});
+          }
+        }
+      }
+      for (auto it = device_modules.begin(); it != device_modules.end();) {
+        if (created_kernel_records_.emplace(it->second, it->first, name).second) {
+          ++it;
+        } else {
+          it = device_modules.erase(it);
+        }
+      }
+    }
+
+    // Each record is one Log call, which the logger serializes (opened with lock_free
+    // false), so concurrent creations do not splice their records. Flushed per record, as
+    // ze_collector.h does: an abnormal exit loses at most a partial last record, which the
+    // reader drops. Same record format as DumpKernelProfiles: quoted mangled name, base
+    // address, kernel command id, module id.
+    for (const auto& device_module : device_modules) {
+      std::shared_ptr<UniLogger> kprops_logger =
+          logger_factory_->GetDeviceLogger(LOGGER_TYPE_KPROPS, device_module.first, true, false);
+      kprops_logger->Log("\"" + name + "\"\n0\n" + std::to_string(UniKernelId::GetKernelId()) +
+                         "\n" + std::to_string(device_module.second) + "\n");
+      kprops_logger->Flush();
+    }
+  }
+
+  // clCreateKernel returns the kernel, not a status. Runs while paused, like the build hook.
+  static void OnExitCreateKernel(cl_callback_data* data, ClCollector* collector) {
+    VTUNE_LITE_ASSERT(data != nullptr);
+    VTUNE_LITE_ASSERT(collector != nullptr);
+
+    cl_kernel* kernel = reinterpret_cast<cl_kernel*>(data->functionReturnValue);
+    if (kernel != nullptr) {
+      collector->RecordCreatedKernel(*kernel);
+    }
+  }
+
+  // Runs while paused, like the build hook. clCloneKernel needs no hook: a clone has its
+  // source kernel's code, recorded when that one was created.
+  static void OnExitCreateKernelsInProgram(cl_callback_data* data, ClCollector* collector) {
+    VTUNE_LITE_ASSERT(data != nullptr);
+    VTUNE_LITE_ASSERT(collector != nullptr);
+
+    const cl_int* return_value = reinterpret_cast<const cl_int*>(data->functionReturnValue);
+    if (*return_value != CL_SUCCESS) {
+      return;
+    }
+    const cl_params_clCreateKernelsInProgram* params =
+        reinterpret_cast<const cl_params_clCreateKernelsInProgram*>(data->functionParams);
+    VTUNE_LITE_ASSERT(params != nullptr);
+    cl_kernel* kernels = *(params->kernels);
+    if (kernels == nullptr) {
+      return;  // a query of the count only
+    }
+
+    // numKernels is the array's size, which may exceed the kernels written into it: one
+    // per kernel in the program
+    size_t count = *(params->numKernels);
+    size_t num_kernels = 0;
+    if (clGetProgramInfo(*(params->program), CL_PROGRAM_NUM_KERNELS, sizeof(num_kernels),
+                         &num_kernels, nullptr) != CL_SUCCESS) {
+      return;
+    }
+    count = std::min(count, num_kernels);
+    for (size_t i = 0; i < count; ++i) {
+      collector->RecordCreatedKernel(kernels[i]);
+    }
   }
 
   static void KernelTracingCallBackOnEnter(ClFunctionId function, ClCollector *collector, cl_callback_data *callback_data, uint64_t * /* kid */) {
@@ -2035,6 +2478,12 @@ class ClCollector {
         break;
       case CL_FUNCTION_clReleaseProgram:
         break;
+      case CL_FUNCTION_clCreateKernel:
+        OnExitCreateKernel(callback_data, collector);
+        break;
+      case CL_FUNCTION_clCreateKernelsInProgram:
+        OnExitCreateKernelsInProgram(callback_data, collector);
+        break;
       default:
         break;
     }
@@ -2042,11 +2491,16 @@ class ClCollector {
 
   // Program hooks run even while paused: programs are usually built before a resume, and
   // skipping them would lose the binaries of kernels run later. Level Zero does the same.
-  // clReleaseProgram is included so a reused handle does not inherit a stale module id.
+  // clReleaseProgram is included to forget a released program; a stale entry it cannot
+  // see go (see OnEnterReleaseProgram) is replaced by the next build or link.
+  // Kernel creation (hooked only for --capture-assembly) is included for the same reason:
+  // kernels are usually created before a resume too.
   static bool IsProgramTracingPoint(ClFunctionId function) {
     return (function == CL_FUNCTION_clBuildProgram) ||
            (function == CL_FUNCTION_clLinkProgram) ||
-           (function == CL_FUNCTION_clReleaseProgram);
+           (function == CL_FUNCTION_clReleaseProgram) ||
+           (function == CL_FUNCTION_clCreateKernel) ||
+           (function == CL_FUNCTION_clCreateKernelsInProgram);
   }
 
   static void TracingCallBack(ClFunctionId function, cl_callback_data* callback_data, void* user_data) {
@@ -2211,6 +2665,8 @@ class ClCollector {
 
   std::mutex lock_;
   ClKernelInfoMap kernel_info_map_;
+  // The names the tables print instead of the keys of kernel_info_map_, where they differ.
+  std::map<std::string, std::string> kernel_display_names_;
   ClKernelInstanceList kernel_instance_list_;
 
   bool kernel_tracing_points_enabled[CL_FUNCTION_COUNT];
@@ -2230,18 +2686,31 @@ class ClCollector {
 
   ClFunctionInfoMap function_info_map_;
 
-  std::map<std::string, ClKernelProps> kprops_;
+  // The .kprops records, keyed by (.kprops device id, base address, module id), not by
+  // name: one name can come from several devices' binaries, or from two programs on one
+  // device, and a later program's kernel can reuse an address; each needs its own record.
+  // The module id is 0 without stall sampling, and the device id -1 for a device with no
+  // .kprops file. Guarded by lock_.
+  std::map<std::tuple<int32_t, uint64_t, uint32_t>, ClKernelProps> kprops_;
   std::string data_dir_name_;
 
-  // Module bookkeeping for --stall-sampling; separate from lock_, which is held during flush
+  // Module bookkeeping for --stall-sampling and --capture-assembly; separate from lock_,
+  // which is held during flush
   std::mutex module_lock_;
-  // Dumped programs; erased on release because handles are reused
-  std::map<cl_program, uint32_t> program_module_ids_;
-  // Mangled kernel name -> module id. Never evicted: .kprops is written after programs are released.
-  std::map<std::string, uint32_t> kernel_module_ids_;
+  // Examined programs -> module id per device, empty if none was dumped. Replaced at each
+  // build or link, and erased on release, because handles are reused.
+  std::map<cl_program, std::map<cl_device_id, uint32_t>> program_module_ids_;
+  // (module id, .kprops device id, mangled name) of each record RecordCreatedKernel wrote;
+  // a program's are erased with its entry (see ForgetProgramLocked)
+  std::set<std::tuple<uint32_t, int32_t, std::string>> created_kernel_records_;
 
   std::vector<ClKernelProfileRecord> profile_records_;
   std::map<cl_device_id, uint32_t> present_cl_devices_;
+  // Device id of the .kprops files, numbered as the Level Zero reader numbers devices
+  // (ZeMetricProfiler): one id per Intel root device, shared by its sub-devices. Unlike
+  // present_cl_devices_, which gives each sub-device an id of its own. Assumes the OpenCL
+  // platforms list Intel root devices in Level Zero's order. Set at construction only.
+  std::map<cl_device_id, int32_t> kprops_device_ids_;
 
   std::shared_mutex cl_ext_func_lock_;  // for cl_ext_func_
   void *cl_ext_func_[ClExtApiEnd - ClExtApiStart] = {nullptr};

@@ -64,8 +64,19 @@ enum LoggerType {
   LOGGER_TYPE_TRACE_CALL_LOGGING,
   LOGGER_TYPE_TRACE_CCL_SUMMARY_REPORT,
   LOGGER_TYPE_TRACE_DEVICE_TIMELINE,
-  LOGGER_TYPE_KMD_TRACE
+  LOGGER_TYPE_KMD_TRACE,
+  // Kernel identities of a metric report; its rows carry the key into this file.
+  LOGGER_TYPE_KERNEL_INFO
 };
+
+#ifdef _WIN32
+// The parent's view of a child's query metrics: the raw .q file and the two reports.
+struct RawMetricFiles {
+    std::string temp_;
+    std::string metrics_;
+    std::string kernel_info_;
+};
+#endif // _WIN32
 
 class LegacyLoggerFactory;
 class ResultDirLoggerFactory;
@@ -187,7 +198,7 @@ public:
     virtual std::shared_ptr<UniLogger> GetDeviceLogger(LoggerType type, int32_t device_id, bool lazy_flush = false, bool lock_free = false, bool binary = false) const  = 0;
     virtual std::string GenerateLogFileName(LoggerType type, int32_t device_id = -1) const = 0;
 #ifdef _WIN32
-    virtual std::pair<std::string, std::string> SearchRawMetricFiles(uint32_t pid) const = 0;
+    virtual RawMetricFiles SearchRawMetricFiles(uint32_t pid) const = 0;
 #endif // _WIN32
     virtual std::vector<std::string> SearchFilesByType(LoggerType type, int32_t device_id) const = 0;
 
@@ -238,13 +249,18 @@ public:
     LegacyLoggerFactory(uint32_t app_id, const std::string& log_file);
 
     std::string GetLogFileName(const std::string& logfile, uint32_t pid = (std::numeric_limits<uint32_t>::max)()) const;
-    std::string GetMetricsFileName(const std::string& log_file, uint32_t app_id) const;
+    std::string GetMetricsFileName(const std::string& log_file, uint32_t app_id, const std::string& tag = "metrics") const;
+    // The metric report file (tag "metrics" or "kernelinfo") of process app_id. When
+    // there is no -o and the default file cannot be created (e.g. a read-only working
+    // directory), warns and returns "" so the report goes to stderr instead of the
+    // logger exiting, as it did before reports always went to files.
+    std::string GetMetricsReportFileName(uint32_t app_id, const std::string& tag) const;
 
     std::string GetChromeTraceFileName() const;
     std::shared_ptr<UniLogger> GetDeviceLogger(LoggerType type, int32_t device_id, bool lazy_flush = false, bool lock_free = false, bool binary = false) const override;
     std::string GenerateLogFileName(LoggerType type, int32_t device_id = -1) const override;
 #ifdef _WIN32
-    std::pair<std::string, std::string> SearchRawMetricFiles(uint32_t pid) const override;
+    RawMetricFiles SearchRawMetricFiles(uint32_t pid) const override;
 #endif // _WIN32
     std::vector<std::string> SearchFilesByType(LoggerType type, int32_t device_id) const override;
     void AdjustLoggerTypeAndDeviceId(LoggerType& type, int32_t& device_id) const;
@@ -255,6 +271,12 @@ protected:
 
 private:
     const std::string log_file_;
+    // The launcher exported -o absolute for a followed child but the user gave a bare
+    // name: GetReportDirPath() then still treats it as bare (see VTUNE_LITE_LogFilenameBare).
+    bool log_file_bare_ = false;
+    // The -o file, or the default <app>.csv when there is none: what the metric file
+    // names are made of (GetMetricsFileName()).
+    std::string metrics_base_;
 };
 
 class ResultDirLoggerFactory : public LoggerFactory {
@@ -265,7 +287,7 @@ public:
     std::shared_ptr<UniLogger> GetDeviceLogger(LoggerType type, int32_t device_id, bool lazy_flush = false, bool lock_free = false, bool binary = false) const override;
     std::string GenerateLogFileName(LoggerType type, int32_t device_id = -1) const override;
 #ifdef _WIN32
-    std::pair<std::string, std::string> SearchRawMetricFiles(uint32_t pid) const override;
+    RawMetricFiles SearchRawMetricFiles(uint32_t pid) const override;
 #endif // _WIN32
     std::vector<std::string> SearchFilesByType(LoggerType type, int32_t device_id) const override;
     std::string GetTraceLogFileName(LoggerType type) const;

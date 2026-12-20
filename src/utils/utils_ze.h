@@ -26,6 +26,7 @@
 #include "unitimer.h"
 
 #include "utils/demangle.h"
+#include "utils/kernel_signature.h"
 #include "logger_factory.h"
 #include "utils/vtune_lite_assert.h"
 #include "utils/utils.h"
@@ -557,7 +558,8 @@ inline void GetZeDevicesStringToSet(std::set<int>& device_ids_to_sample, std::st
 // Write a module's native binary verbatim - the bytes zeModuleGetNativeBinary returns -
 // as the file module_id names in data_dir, for vtune-lite's own process to read back. The
 // collector's whole part in the module-binary half of the kernel handoff: it never reads
-// one back, so no IGA, ELF or DWARF code is linked into the traced application. See
+// one back, so no IGA or DWARF code is linked into the traced application (the OpenCL
+// collector reads only a fat binary's ELF notes, to pick the device's zebin). See
 // ZeMetricProfiler::ReadModuleAndKernelProps, which documents the handoff.
 //
 // The path is built here and not by the caller, which has only the id and the bytes. Its

@@ -94,11 +94,26 @@ macro(FindHeadersPath TARGET L0_GEN_SCRIPT GEN_FILE_NAME custom_target)
   endif()
 
   set(L0_GEN_INC_PATH "${CMAKE_BINARY_DIR}")
-  set(OCL_DIR_PATH "${CMAKE_BINARY_DIR}/CL")
+  # The OpenCL tracing headers are vendored; the Level Zero driver extension
+  # headers are the installed ones or the copies VtuneLiteGetComputeRuntimeHeaders
+  # staged in the build tree.
+  set(OCL_DIR_PATH "${VTUNE_LITE_COMPUTE_RUNTIME_VENDORED_INC}/CL")
+  get_property(_ext_l0_inc GLOBAL PROPERTY VTUNE_LITE_CR_SYSTEM_INC)
+  if (NOT _ext_l0_inc)
+    set(_ext_l0_inc "${CMAKE_BINARY_DIR}")
+  endif()
+  # Regenerate when the parsed headers change (vendored OpenCL tracing headers,
+  # installed or staged extension headers, loader headers); the staged copies
+  # do not exist yet at the first configure, so only existing files are listed.
+  file(GLOB _gen_inputs "${OCL_DIR_PATH}/*.h" "${_ext_l0_inc}/level_zero/*.h"
+       "${_ext_l0_inc}/level_zero/driver_experimental/zex_*.h"
+       "${L0_INC_PATH}/level_zero/*.h" "${L0_INC_PATH}/level_zero/layers/*.h")
   add_custom_target(${custom_target} ALL
                     DEPENDS ${L0_GEN_INC_PATH}/${GEN_FILE_NAME})
   add_custom_command(OUTPUT ${L0_GEN_INC_PATH}/${GEN_FILE_NAME}
-                     COMMAND "${Python_EXECUTABLE}" ${L0_GEN_SCRIPT} ${L0_GEN_INC_PATH} "${L0_INC_PATH}/level_zero" "${OCL_DIR_PATH}")
+                     COMMAND "${Python_EXECUTABLE}" ${L0_GEN_SCRIPT} ${L0_GEN_INC_PATH} "${L0_INC_PATH}/level_zero" "${OCL_DIR_PATH}" "${_ext_l0_inc}/level_zero"
+                     DEPENDS ${L0_GEN_SCRIPT} "${PROJECT_SOURCE_DIR}/scripts/parse_l0_headers.py" ${_gen_inputs}
+                     VERBATIM)
   target_include_directories(${TARGET}
     PUBLIC "${L0_GEN_INC_PATH}")
   add_dependencies(${TARGET}
@@ -303,10 +318,11 @@ VtuneLiteGetLevelZeroHeaders(vtune_lite_tool ${LEVEL_ZERO_COMMIT_ID})
 # Add IGA support for kernel disassembly.
 # Only the IGA C API headers are needed at build time, and only by the vtune-lite
 # executable: vtune_lite_tool - the library injected into the traced application -
-# collects the kernel records and module binaries but decodes nothing, so it needs
-# no IGA header, calls no IGA function and loads no iga64. The disassembly runs in
-# vtune-lite, which resolves iga64 dynamically via LibraryLoader on both Windows and
-# Linux.
+# collects the kernel records and module binaries and decodes no code (the OpenCL
+# collector reads only a fat binary's ar headers and ELF notes, to pick the device's
+# zebin), so it needs no IGA header, calls no IGA function and loads no iga64. The
+# disassembly runs in vtune-lite, which resolves iga64 dynamically via LibraryLoader
+# on both Windows and Linux.
 # vtune-lite owns its IGA header fetch (see cmake/HeaderFetch.cmake) so it can pin a
 # revision that defines IGA_XE3P_XPC and shield itself from a stale /usr/include/iga.
 # The pinned intel-graphics-compiler revision, IGA_COMMIT_ID, is in
@@ -324,7 +340,7 @@ FindHeadersPath(vtune_lite_tool "${PROJECT_SOURCE_DIR}/scripts/gen_l0_loader.py"
 add_dependencies(gen_l0_loader_header vtune_lite_compute_runtime_headers)
 # gen_tracing_header needs extensions from vtune_lite_compute_runtime_headers for extension API tracing
 add_dependencies(gen_tracing_header vtune_lite_compute_runtime_headers)
-# gen_common_header needs CL tracing headers from vtune_lite_compute_runtime_headers
+# gen_common_header needs the Level Zero extension headers staged by vtune_lite_compute_runtime_headers
 add_dependencies(gen_common_header vtune_lite_compute_runtime_headers)
 
 target_include_directories(vtune_lite_tool PRIVATE "${L0_INC_PATH}")
@@ -432,6 +448,8 @@ else()
 endif()
 
 VtuneLiteGetLevelZeroHeaders(vtune_lite ${LEVEL_ZERO_COMMIT_ID})
+# The launcher's metric post-processing (ze_metrics.h) uses the driver extension headers too.
+VtuneLiteGetComputeRuntimeHeaders(vtune_lite)
 GetGitCommitHash(vtune_lite "${PROJECT_SOURCE_DIR}/scripts/get_commit_hash.py" "vtune_lite_commit_hash.h" get_git_commit_hash_vtune_lite)
 GetGitCommitHash(vtune_lite_tool "${PROJECT_SOURCE_DIR}/scripts/get_commit_hash.py" "vtune_lite_tool_commit_hash.h" get_git_commit_hash_vtune_lite_tool)
 
@@ -484,7 +502,7 @@ endforeach()
 # The interpreter the installed commands run with (their #! line) and that
 # byte-compiles their modules at install time. /usr/bin/python3 is what the
 # distribution packaging guidelines prescribe; a distribution whose python3 is
-# older than the 3.10 the tools need sets it to the newer interpreter it ships
+# older than the supported runtime sets it to the newer interpreter it ships
 # (e.g. -DVTUNE_LITE_PYTHON=/usr/bin/python3.11) and depends on that package.
 set(VTUNE_LITE_PYTHON "/usr/bin/python3" CACHE FILEPATH
     "Python interpreter of the installed vtune-lite-* commands (their #! line)")
@@ -549,7 +567,7 @@ endforeach()
 # Byte-compile the installed package (what Fedora's %py_byte_compile does for a
 # private module directory): __pycache__/*.pyc for the interpreter the entry points
 # run with (VTUNE_LITE_PYTHON) when this host has it and it is new enough for the
-# tools (3.10); otherwise the build's interpreter - with paths recorded relative to
+# byte-compilation (3.10); otherwise the build's interpreter - with paths recorded relative to
 # the install prefix (-s / -p) so the tree relocates. VTUNE_LITE_BYTE_COMPILE=OFF
 # skips it: a build whose python3 is not the target's, or a Debian package built
 # with dh_python3, which byte-compiles at install time itself and must not ship
@@ -564,7 +582,7 @@ if (EXISTS "${VTUNE_LITE_PYTHON}")
     set(VTUNE_LITE_INSTALL_PYTHON "${VTUNE_LITE_PYTHON}")
   else()
     message(WARNING "${VTUNE_LITE_PYTHON} (the #! of the vtune-lite-* commands) is Python "
-                    "${_vtune_lite_python_version}; the tools need 3.10. Set VTUNE_LITE_PYTHON to a "
+                    "${_vtune_lite_python_version}; byte-compilation requires 3.10 or later. Set VTUNE_LITE_PYTHON to a "
                     "newer interpreter, or the installed commands will not run on this host. "
                     "Byte-compiling with ${Python_EXECUTABLE} instead.")
   endif()
@@ -617,7 +635,8 @@ install(FILES ${PROJECT_SOURCE_DIR}/third-party-programs.txt
         COMPONENT VtuneLite_Runtime)
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/
         DESTINATION ${VTUNE_LITE_INSTALL_DOCDIR}/third_party
-        COMPONENT VtuneLite_Runtime)
+        COMPONENT VtuneLite_Runtime
+        PATTERN "include" EXCLUDE)  # license and version records only, not the vendored headers
 # README.md, generated into the build tree so that the open-source release can
 # install it without the text marked for removal, and the images, the ITT guide
 # and the example files it refers to, under the same paths as in the

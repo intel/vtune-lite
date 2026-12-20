@@ -6,14 +6,18 @@
 //
 // Fuzz harness for the ELF64/ZeBin parser chain:
 //   elf64_reader.h  -> ReadElf64Sections, FindElf64Section
-//   kernel_extractor.h -> ReadGenArchitectureNotes, GetKernelBinary
+//   kernel_extractor.h -> IsArArchive, FindArchiveZebin, ReadGenArchitectureNotes,
+//                         GetKernelBinary
 //   source_resolver.h  -> CollectRelocations, ParseLineUnit, KernelLineTable
 //
-// Feeds arbitrary bytes as a module binary and exercises every parsing layer.
+// Feeds arbitrary bytes as a module binary, or an ocloc fat binary (ar archive) holding
+// one, and exercises every parsing layer.
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -21,19 +25,18 @@
 #include "kernel_extractor.h"
 #include "source_resolver.h"
 
-// libFuzzer entry point: one input is one module native binary from the driver.
+// Runs one module binary through every layer vtune-lite parses a module with: the
+// section table, the architecture notes, the kernel binary lookup, the relocations and
+// DWARF line units of .debug_line, and KernelLineTable::Build() for the first
+// .text.<kernel>.
 //   data, size  the binary (ELF64/ZeBin), any bytes
-// Runs it through every layer vtune-lite parses a module with: the section table, the
-// architecture notes, the kernel binary lookup, the relocations and DWARF line units
-// of .debug_line, and KernelLineTable::Build() for the first .text.<kernel>.
-// Returns 0; parse errors are expected, a crash or sanitizer report is the finding.
-extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+static void ParseModule(const uint8_t *data, size_t size) {
   // Layer 1: section table
   std::vector<Elf64Section> sections;
   Elf64Status status = ReadElf64Sections(data, size, sections);
 
   if (status != Elf64Status::kOk) {
-    return 0;
+    return;
   }
 
   // Layer 2: architecture notes
@@ -104,6 +107,36 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       break;
     }
   }
+}
 
+// libFuzzer entry point: one input is one module native binary from the driver, or an
+// OpenCL program binary (CL_PROGRAM_BINARIES), which for an AOT program built for
+// several targets is the ocloc fat binary, an ar archive of per-target zebins.
+//   data, size  the binary, any bytes
+// An archive goes through FindArchiveZebin() (the OpenCL collector's pick of the device's
+// zebin) twice: for a product config no member has (UINT32_MAX), which walks every member
+// header and reads every ELF member's notes, and for one taken from the input's last 4
+// bytes, so the fuzzer can reach a match. A matched member is parsed as a module (layers
+// 1-5); anything else is parsed as a module directly.
+// Returns 0; parse errors are expected, a crash or sanitizer report is the finding.
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  // Layer 0: fat binary
+  if (IsArArchive(data, size)) {
+    const uint8_t *member = nullptr;
+    size_t member_size = 0;
+    (void)FindArchiveZebin(data, size, std::numeric_limits<uint32_t>::max(), member,
+                           member_size);
+
+    uint32_t ip_version = 0;
+    if (size >= sizeof(ip_version)) {
+      std::memcpy(&ip_version, data + size - sizeof(ip_version), sizeof(ip_version));
+    }
+    if (FindArchiveZebin(data, size, ip_version, member, member_size)) {
+      ParseModule(member, member_size);
+    }
+    return 0;
+  }
+
+  ParseModule(data, size);
   return 0;
 }

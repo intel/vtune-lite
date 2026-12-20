@@ -48,7 +48,7 @@ def TestOneInput(data):
         try:
             apm.ScanFirstHeader(path)
             for device, header, last, kind in apm.ScanDeviceSections(path):
-                apm.ReadMetricFrame(path, header, last, kind)
+                apm.ReadMetricFrame(path, header, last, kind, device)
         except EXPECTED:
             return
 

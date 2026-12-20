@@ -99,14 +99,15 @@ static std::string pmi_hostname = GetHostName();
 
 // A kernel instance's metrics link, read by vtune-lite-perfmetrics (scripts/vtune_lite_tools). Ids only, no kernel name:
 // a name is long and several kernels can share one (Triton autotune), while
-// pid + kernel id is unique. Same local host, so plain http.
+// pid + kernel id is unique. The viewer serves these links over loopback HTTPS.
 static std::string MetricsLink(uint32_t device_id, uint32_t pid, uint64_t kernel_id, uint64_t instance_id) {
-  static const std::string prefix = "http://localhost:8000/" + EncodeURI(pmi_hostname) + "/";
+  static const std::string prefix = "https://localhost:8000/" + EncodeURI(pmi_hostname) + "/";
   return prefix + std::to_string(device_id) + "/" + std::to_string(pid) + "/" + std::to_string(kernel_id) + "/" +
          std::to_string(instance_id);
 }
 
-std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size, bool detailed);
+std::string GetZeKernelCommandName(uint64_t id, ze_group_count_t& group_count, size_t size, bool detailed, uint64_t* kernel_info_id);
+std::string GetZeKernelDisplayName(uint64_t id, ze_group_count_t& group_count, size_t size, bool detailed);
 uint64_t GetZeKernelId(uint64_t id);
 ze_pci_ext_properties_t *GetZeDevicePciPropertiesAndId(ze_device_handle_t device, int32_t *parent_device_id, int32_t *device_id, int32_t *subdevice_id);
 std::string GetClKernelCommandName(uint64_t id);
@@ -709,6 +710,19 @@ uint32_t GetDeviceEventTrack(std::vector<std::set<std::pair<uint64_t, uint64_t>,
   return track;
 }
 
+// Max length of a host thread name, in bytes
+constexpr size_t kMaxHostThreadNameLength = 255;
+
+// True once ChromeLogger::Flush() has drained buffers and written the JSON close.
+static bool flushed_ = false;
+
+// JSON "thread_name" record for a host thread. Caller holds logger_lock_.
+inline void EmitHostThreadNameJson(uint32_t pid, uint32_t tid, const std::string& label, uint64_t ts) {
+  logger_->Log(",\n{\"ph\": \"M\", \"name\": \"thread_name\", \"pid\": " + std::to_string(pid) +
+               ", \"tid\": " + std::to_string(tid) + ", \"ts\": " + std::to_string(UniTimer::GetEpochTimeInUs(ts)) +
+               ", \"args\": {\"name\": " + JsonString(label) + "}}");
+}
+
 class TraceBuffer;
 std::set<TraceBuffer *> *trace_buffers_ = nullptr;
 
@@ -729,27 +743,25 @@ inline uint64_t HostProcessTrackUuid(uint32_t pid) {
   return perfetto_emit::MakeUuid(pid, mpi_rank, kHostProcMarker);
 }
 
+// Host thread track uuid. The "HOST" marker keeps host uuids off device uuids; +mpi_rank scopes per rank.
+inline uint64_t HostThreadTrackUuid(uint32_t pid, uint32_t tid) {
+  constexpr uint64_t kHostTrackMarker = 0x484f5354;
+  return perfetto_emit::MakeUuid(pid, tid, kHostTrackMarker + mpi_rank);
+}
+
+// The host thread track header. An empty |label| leaves the track unnamed, and a later header names it.
+inline void PerfettoEmitHostThreadTrack(uint32_t pid, uint32_t tid, const std::string& label, uint64_t ts) {
+  perfetto_emit::EmitThreadTrack(HostThreadTrackUuid(pid, tid), HostProcessTrackUuid(pid), pid, tid, label,
+                                 UniTimer::GetEpochTime(ts), perfetto_emit::DescriptorSeqId());
+}
+
 // Emit a HostEventRecord as Perfetto TrackEvent(s) on its host thread track.
 // Shared by TraceBuffer and ClTraceBuffer; reproduces the JSON host output
 // (cpu_op category, "id" arg, MPI/ITT args) and frees name_/ITT data like
 // StringifyHostEvent. Flow ids accumulate in |pending| and ride on the next slice.
-// |host_track_emitted| is the buffer's once-per-thread flag: the host thread track
-// uuid is constant for a buffer (pid/tid fixed), so the descriptor is emitted on
-// the first host event only, avoiding a global-locked MarkTrackEmitted probe per
-// event.
 inline void PerfettoEmitHostEvent(HostEventRecord& rec, uint32_t pid, uint32_t tid,
-                                  uint32_t seq_id, PendingFlows& pending,
-                                  bool& host_track_emitted) {
-  // "HOST" marker keeps host uuids off device uuids; +mpi_rank scopes per rank.
-  constexpr uint64_t kHostTrackMarker = 0x484f5354;
-  uint64_t track_uuid = perfetto_emit::MakeUuid(pid, tid, kHostTrackMarker + mpi_rank);
-  if (!host_track_emitted) {
-    perfetto_emit::EmitThreadTrack(track_uuid, HostProcessTrackUuid(pid),
-                                   pid, tid, "Thread " + std::to_string(tid),
-                                   UniTimer::GetEpochTime(rec.start_time_),
-                                   perfetto_emit::DescriptorSeqId());
-    host_track_emitted = true;
-  }
+                                  uint32_t seq_id, PendingFlows& pending) {
+  uint64_t track_uuid = HostThreadTrackUuid(pid, tid);
   uint64_t ts_ns = UniTimer::GetEpochTime(rec.start_time_);
 
   // Flow records emit no slice of their own. Only H2D (submit) ids are kept; they
@@ -873,6 +885,27 @@ inline void PerfettoEmitDeviceSlice(uint32_t seq_id, uint32_t pid, uint32_t tid,
 }
 #endif /* BUILD_WITH_PERFETTO */
 
+thread_local bool host_track_emitted = false;
+
+inline void emitHostThreadTrackHeader(uint32_t pid, uint32_t tid, const char *name) {
+  if (logger_ == nullptr) {
+    return;  // on windows, a buffer can exist before the trace does
+  }
+  if (!host_track_emitted || name != nullptr) {
+      uint64_t now = UniTimer::GetHostTimestamp();
+      std::string threadName = name != nullptr ? std::string(name, strnlen(name, kMaxHostThreadNameLength)) :
+                               std::string("Thread ") + std::to_string(tid);
+      host_track_emitted = true;
+#if BUILD_WITH_PERFETTO
+      if (UseProtobufOutput()) {
+        PerfettoEmitHostThreadTrack(pid, tid, threadName, now);
+        return;
+      }
+#endif /* BUILD_WITH_PERFETTO */
+      EmitHostThreadNameJson(pid, tid, threadName, now);
+  }
+}
+
 // TODO(refactor): TraceBuffer (Level Zero) and ClTraceBuffer (OpenCL) differ only
 // in the record type and device-id resolution; a TraceBuffer templated on the
 // record + a device-id trait would fold both into one. Deferred to keep this
@@ -931,6 +964,12 @@ class TraceBuffer {
         UniMemory::ExitIfOutOfMemory((void *)(trace_buffers_));
       }
       trace_buffers_->insert(this);
+
+      // Emit the host thread track header,
+      // This constructor is called when any Log callbacks are first referenced on a thread, so we do not
+      // expect to have zero events for this thread so it is safe to prepare the host thread track header here.
+      // The thread name may be updated later if the application calls SetThreadName, so we will emit another thread name record when that happens.
+      emitHostThreadTrackHeader(pid_, tid_, nullptr);
     }
 
     ~TraceBuffer() {
@@ -1060,7 +1099,7 @@ class TraceBuffer {
       auto& rdt = GetRecentDeviceTimestamps(rec.device_, rec.engine_ordinal_, rec.engine_index_);
       uint32_t track = GetDeviceEventTrack(rdt, rec.start_time_, rec.end_time_);
       auto [pid, tid, device_id] = GetDevicePidTid(rec.device_, rec.engine_ordinal_, rec.engine_index_, pid_, rec.tid_, track);
-      std::string kname = GetZeKernelCommandName(rec.kernel_command_id_, rec.group_count_, rec.mem_size_);
+      std::string kname = GetZeKernelDisplayName(rec.kernel_command_id_, rec.group_count_, rec.mem_size_);
       std::string str = ",\n{";
 
       str += "\"ph\": \"X\"";
@@ -1237,7 +1276,7 @@ class TraceBuffer {
       auto& rdt = GetRecentDeviceTimestamps(rec.device_, rec.engine_ordinal_, rec.engine_index_);
       uint32_t track = GetDeviceEventTrack(rdt, rec.start_time_, rec.end_time_);
       auto [pid, tid, deviceid] = GetDevicePidTid(rec.device_, rec.engine_ordinal_, rec.engine_index_, pid_, rec.tid_, track);
-      std::string kname = GetZeKernelCommandName(rec.kernel_command_id_, rec.group_count_, rec.mem_size_);
+      std::string kname = GetZeKernelDisplayName(rec.kernel_command_id_, rec.group_count_, rec.mem_size_);
       // GetZeKernelCommandName may return a quoted string; unquote for the proto.
       if (!kname.empty() && kname.front() == '"' && kname.back() == '"') {
         kname = kname.substr(1, kname.size() - 2);
@@ -1277,7 +1316,7 @@ class TraceBuffer {
 
     void FlushHostEvent(HostEventRecord& rec) {
 #if BUILD_WITH_PERFETTO
-      if (UseProtobufOutput()) { PerfettoEmitHostEvent(rec, pid_, tid_, seq_id_, pending_flows_, host_track_emitted_); return; }
+      if (UseProtobufOutput()) { PerfettoEmitHostEvent(rec, pid_, tid_, seq_id_, pending_flows_); return; }
 #endif /* BUILD_WITH_PERFETTO */
       logger_->Log(StringifyHostEvent(rec));
     }
@@ -1343,7 +1382,6 @@ class TraceBuffer {
       tid_ = utils::GetTid();  // the forking thread is the child's main thread
 #if BUILD_WITH_PERFETTO
       pending_flows_ = PendingFlows();
-      host_track_emitted_ = false;
 #endif /* BUILD_WITH_PERFETTO */
     }
 #endif /* _WIN32 */
@@ -1365,9 +1403,6 @@ class TraceBuffer {
     uint32_t seq_id_;  // Perfetto packet sequence id for this writer thread
     // Flow ids from FLOW_SOURCE/SINK records awaiting the next real host slice.
     PendingFlows pending_flows_;
-    // Whether this buffer's host thread TrackDescriptor has been emitted (it is
-    // emitted once on the first host event; the uuid is constant per buffer).
-    bool host_track_emitted_ = false;
 #endif /* BUILD_WITH_PERFETTO */
     std::vector<ZeKernelCommandExecutionRecord *> device_event_buffer_;
     std::vector<HostEventRecord *> host_event_buffer_;
@@ -1437,6 +1472,12 @@ class ClTraceBuffer {
         UniMemory::ExitIfOutOfMemory((void *)(cl_trace_buffers_));
       }
       cl_trace_buffers_->insert(this);
+
+      // Emit the host thread track header,
+      // This constructor is called when any Log callbacks are first referenced on a thread, so we do not
+      // expect to have zero events for this thread so it is safe to prepare the host thread track header here.
+      // The thread name may be updated later if the application calls SetThreadName, so we will emit another thread name record when that happens.
+      emitHostThreadTrackHeader(pid_, tid_, nullptr);
     }
 
     ~ClTraceBuffer() {
@@ -1777,7 +1818,7 @@ class ClTraceBuffer {
 
     void FlushHostEvent(HostEventRecord& rec) {
 #if BUILD_WITH_PERFETTO
-      if (UseProtobufOutput()) { PerfettoEmitHostEvent(rec, pid_, tid_, seq_id_, pending_flows_, host_track_emitted_); return; }
+      if (UseProtobufOutput()) { PerfettoEmitHostEvent(rec, pid_, tid_, seq_id_, pending_flows_); return; }
 #endif /* BUILD_WITH_PERFETTO */
       logger_->Log(StringifyHostEvent(rec));
     }
@@ -1843,7 +1884,6 @@ class ClTraceBuffer {
       tid_ = utils::GetTid();  // the forking thread is the child's main thread
 #if BUILD_WITH_PERFETTO
       pending_flows_ = PendingFlows();
-      host_track_emitted_ = false;
 #endif /* BUILD_WITH_PERFETTO */
     }
 #endif /* _WIN32 */
@@ -1865,9 +1905,6 @@ class ClTraceBuffer {
     uint32_t seq_id_;  // Perfetto packet sequence id for this writer thread
     // Flow ids from FLOW_SOURCE/SINK records awaiting the next real host slice.
     PendingFlows pending_flows_;
-    // Whether this buffer's host thread TrackDescriptor has been emitted (it is
-    // emitted once on the first host event; the uuid is constant per buffer).
-    bool host_track_emitted_ = false;
 #endif /* BUILD_WITH_PERFETTO */
     std::vector<ClKernelCommandExecutionRecord *> device_event_buffer_;
     std::vector<HostEventRecord *> host_event_buffer_;
@@ -1888,13 +1925,13 @@ class ChromeLogger {
     LoggerFactory* logger_factory_;
     std::string process_name_;
     double process_start_time_;
-    bool flushed_ = false;  // true once Flush() has drained buffers and written the JSON close
     bool closed_ = false;   // true once Close() has finalized buffers and released the trace file
 
     ChromeLogger(const char* process_name)
       : logger_factory_(LoggerFactory::Create())
     {
       process_name_ = process_name;
+      flushed_ = false;  // file-scope flag, so a new logger must clear it itself
 
       std::string rank = (utils::GetEnv("PMI_RANK").empty()) ? utils::GetEnv("PMIX_RANK") : utils::GetEnv("PMI_RANK");
       mpi_rank = INIT_MPI_RANK_VAL(rank);
@@ -1953,6 +1990,7 @@ class ChromeLogger {
         perfetto_emit::EmitProcessTrack(HostProcessTrackUuid(utils::GetPid()),
                                         utils::GetPid(), host_proc_name, now_ns,
                                         perfetto_emit::DescriptorSeqId());
+        emitHostThreadTrackHeader(utils::GetPid(), utils::GetTid(), nullptr);
         // After the clock snapshot so "no events -> delete file" still holds.
         logger_->SetEmptyPosition();
         return;
@@ -1968,6 +2006,8 @@ class ChromeLogger {
       str += host_proc_name + "\"}}";
 
       logger_->Log(str);
+      logger_->Log(",\n" + UniTimer::TraceTsBaseMetadataJson(utils::GetPid()));
+      emitHostThreadTrackHeader(utils::GetPid(), utils::GetTid(), nullptr);
       logger_->SetEmptyPosition();
     }
 
@@ -2001,6 +2041,7 @@ class ChromeLogger {
       }
 #endif /* BUILD_WITH_OPENCL */
       flushed_ = false;
+      host_track_emitted = false;  // inherited from the parent, the child's file has no header yet
       WriteFileHeader();
     }
 #endif /* _WIN32 */
@@ -2157,6 +2198,26 @@ class ChromeLogger {
       thread_local_buffer_.BufferHostEvent();
     }
 #endif /* BUILD_WITH_OMP */
+
+    // Writes the calling thread's name to the trace right away, stamped with the time of the call.
+    // Perfetto shows the name with the latest timestamp, so the last call wins. Nothing is kept.
+    static void IttThreadNameCallback(const char *name) {
+      if (name == nullptr) {
+        return;
+      }
+      std::lock_guard<std::recursive_mutex> lock(logger_lock_);
+      if (logger_ == nullptr || flushed_ || thread_local_buffer_.IsFinalized()) {
+        return;  // no trace, or it is already closed
+      }
+#if BUILD_WITH_OPENCL
+      if (utils::GetEnv("VTUNE_LITE_OpenCLTracing") == "1" &&
+          cl_thread_local_buffer_.IsFinalized()) {
+        return;  // no trace, or it is already closed
+      }
+#endif /* BUILD_WITH_OPENCL */
+
+      emitHostThreadTrackHeader(utils::GetPid(), utils::GetTid(), name);
+    }
 
     static void IttLoggingCallback(const char *name, uint64_t start_ts, uint64_t end_ts, IttArgs* metadata_args) {
       if (!thread_local_buffer_.IsFinalized()) {

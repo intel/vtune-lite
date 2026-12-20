@@ -18,7 +18,7 @@ they call Level Zero.
 
 | Target | Untrusted input | Code |
 |--------|-----------------|------|
-| `fuzz_elf64` | Module native binary from the GPU driver (ELF64/ZeBin, DWARF `.debug_line`) | `elf64_reader.h`, `kernel_extractor.h`, `source_resolver.h` |
+| `fuzz_elf64` | Module native binary from the GPU driver (ELF64/ZeBin, DWARF `.debug_line`), and OpenCL program binary (`CL_PROGRAM_BINARIES`), an ocloc fat binary (ar archive) for an AOT program | `elf64_reader.h`, `kernel_extractor.h`, `source_resolver.h` |
 | `fuzz_metric_query` | `.metrics.<pid>.q` in `VTUNE_LITE_DataDir` | `ze_metrics.h` `ReadMetricQueryRecord` |
 | `fuzz_stall_sampling` | `.t` sampling segments in `VTUNE_LITE_DataDir` | `ze_metrics.h` `ReadMetricSegment` |
 | `fuzz_kernel_props` | `.kprops` / `.ktime` in `VTUNE_LITE_DataDir` | `ze_metrics.h` `ReadKernelPropsRecord`, `ReadKernelTimeRecord` |

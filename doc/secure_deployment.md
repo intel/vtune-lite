@@ -72,10 +72,77 @@ The command-line tools (`vtune-lite-perfmetrics`, `vtune-lite-view`, … - the
 * The metrics server (`vtune-lite-perfmetrics` with a web view) and the Bokeh
   dashboard bind to **`localhost`** only and never to all interfaces. To view
   from another machine, tunnel the port (e.g. `ssh -L 8000:localhost:8000`)
-  rather than changing the bind address.
-* `--https` is provided for backward compatibility only; the generated
-  certificate is self-signed for `localhost`. Do not expose either server to
-  an untrusted network.
+  rather than changing the bind address. The private start page authorizes
+  one browser profile using a one-time secret in a URL fragment. Over HTTPS
+  the browser exchanges it for a per-launch `Secure`, `HttpOnly` cookie scoped
+  to a random path. That path is kept in origin-scoped browser storage; neither
+  credential is embedded in the capture or needed in a plaintext redirect.
+  The backend requires both for reports, dashboard sessions and WebSockets,
+  even on its ephemeral port. This is proof of possession, not an OS username
+  check: protect the start page and browser profile. For a headless viewer,
+  forward the trace port (9001) as well as the metrics port (8000) and copy
+  the printed private `start.html` file securely to the browser machine.
+  Use the authorized browser profile for `localhost` metrics links; restarting
+  the server invalidates the previous credentials.
+  Only the local file URI, not the private trace URL, is passed to the browser
+  launcher. The pages live in a fresh `vtune-lite-view-*` directory directly
+  under your home so browsers with a private temporary directory can read
+  them. If the home is unsafe or unavailable on POSIX, the viewer tries the
+  system temporary directory instead; a sandboxed browser may not see that
+  location. On POSIX the directory is `0700` and the files are `0600`
+  regardless of umask; on Windows the home directory requires an ACL-capable
+  filesystem and restricts access to the owner, SYSTEM and administrators.
+  Do not share the trace startup file or its private URL. Normally the viewer removes the directory;
+  after a forced termination, remove any leftover directory once the viewer
+  and metrics service have stopped.
+* New recordings use HTTPS kernel metrics links on `localhost:8000` (WSS for
+  interactive dashboard sessions). Both the PDF server and dashboard require
+  TLS 1.3 or later. Clients limited to TLS 1.2 or earlier cannot connect.
+  Older HTTP metrics links get an empty temporary redirect to HTTPS on the same
+  `localhost:8000` path and query. The original request URL is still plaintext;
+  no report or dashboard content is served over that HTTP connection. The viewer
+  uses this compatibility mode for all recordings, forwarding TLS to a loopback-only
+  backend on an ephemeral port. Standalone `--https` is TLS-only and does not
+  accept HTTP redirects. The trace listener on 9001 is unchanged. Provision a browser-trusted localhost certificate
+  and matching key as `~/.vtune_lite/localhost.crt` and `localhost.key`, or
+  override both paths with `--certificate` and `--key`. If either default file is missing,
+  the viewer generates a self-signed localhost certificate and key at those paths.
+  On Linux, NSS `certutil` (or `libnss3` directly when the executable is missing) registers only that newly generated public leaf in
+  the current user's Chrome/Chromium NSS database with server-peer trust (`P,,`).
+  Linux startup diagnostics check certificate dates and localhost coverage. For a
+  self-signed server leaf, Chromium's explicit peer trust is checked read-only.
+  For Firefox, open the normal metrics link. If Firefox offers a site exception
+  for `localhost:8000`, verify the SHA-256 fingerprint against the viewer's output
+  before accepting. If policy or the error prevents an exception, use Chromium
+  or a certificate from an issuer Firefox trusts. The viewer does not open a
+  setup tab, inspect or edit Firefox profiles, or accept an exception for you.
+  Custom profiles, browser exceptions and enterprise trust policies can differ.
+  Windows uses the current user's Trusted Root Certification Authorities store
+  (not Local Machine); macOS uses the login Keychain with SSL trust limited to
+  `localhost`. Both import only the generated public end-entity certificate
+  (`CA:FALSE`, server authentication, no certificate-signing key usage).
+  Supplied certificates and explicit overrides are never imported. If importing
+  a generated leaf fails, the viewer serves it and retries on subsequent HTTPS
+  startups. A `pending-trust-<SHA256 of certificate file>` marker authorizes
+  retry only for that exact managed leaf. After a successful import the viewer
+  does not re-import that leaf, even if you remove it from the trust store.
+  For a browser using another trust store, trust the public certificate manually.
+  Renewal checks run on HTTPS startup, not in the background. At 30 days or less
+  before expiry, the viewer registers a replacement leaf using the existing key
+  before switching to it. If registration fails, the still-valid leaf stays in
+  use. Once expired, a managed leaf is replaced even if the trust store is
+  unavailable; the fresh leaf then has pending registration.
+  Removing the matching `renew-<SHA256 of certificate file>` marker under
+  `~/.vtune_lite/` disables renewal for that certificate. To revoke trust,
+  disable renewal and remove the exact certificate(s) from the user store.
+  The viewer does not remove old trust entries or change any system trust store.
+  On POSIX the directory is `0700` and the key is `0600`; on Windows the
+  directory uses the protected ACL described above. If a private home
+  directory cannot be created, generation fails rather than falling back.
+  The files persist across launches. Before replacing a partial default pair, the viewer
+  saves its remaining regular file as a `.bak` in the same private directory.
+  Trace delivery on port 9001
+  and its Perfetto CORS policy are unchanged. Keep both services on loopback.
 * The scripts process only files produced by vtune-lite from applications you
   profiled. They are not designed to parse untrusted input from third parties.
 

@@ -167,11 +167,13 @@ inline void EmitThreadTrack(uint64_t uuid, uint64_t parent_uuid, int32_t pid,
   auto* desc = packet->mutable_track_descriptor();
   desc->set_uuid(uuid);
   desc->set_parent_uuid(parent_uuid);
-  desc->set_name(name);
   auto* thread = desc->mutable_thread();
   thread->set_pid(pid & 0x7FFFFFFF);
   thread->set_tid(tid & 0x7FFFFFFF);
-  thread->set_thread_name(name);
+  if (!name.empty()) {
+    desc->set_name(name);
+    thread->set_thread_name(name);
+  }
   EmitTrace(trace);
 }
 

@@ -6,30 +6,30 @@
 
 import argparse
 import http.server
+from importlib import import_module
 import os
-import socketserver
+import shutil
+import signal
+import socket
+import threading
+from contextlib import contextmanager, ExitStack
 import sys
-import webbrowser
 import json
 import gc
 import re
 from pathlib import Path
 
+from vtune_lite_tools import metrics_access
 from vtune_lite_tools.mergetrace import merge_trace_files, MergePerfettoTraces
 
 
-def _perfmetrics():
-    """The metric analysis module, imported on first use: it needs pandas and
-    matplotlib, which viewing a trace without metrics does not."""
-    from vtune_lite_tools import perfmetrics
-    try:
-        perfmetrics.require_dependencies()
-    except ModuleNotFoundError as error:
-        raise ValueError(str(error)) from error
-    return perfmetrics
-
 def parse_args(argparser):
     args = argparser.parse_args()
+    if args.enable_cert_renewal:
+        if args.certificate or args.key:
+            argparser.error("--enable-cert-renewal manages only the default localhost certificate, not --certificate/--key")
+        if len(sys.argv) == 2:
+            return args
     if args.result_dir:
         if not os.path.exists(args.result_dir):
             argparser.error(f"Result directory '{args.result_dir}' does not exist")
@@ -54,6 +54,10 @@ def ParseArguments():
     argparser.add_argument('-m', '--metrics', help = "hardware performance metrics file (stall sampling, or query/time-based with -f)")
     argparser.add_argument('-n', '--numtopstalls', type = int, default = 10, help = "number of top most expensive stalls of each type to report for stall analysis(10 default, -1 unlimited)")
     argparser.add_argument('--dashboard', action = 'store_true', help = "open the interactive Bokeh dashboard instead of the default static matplotlib PDF")
+    argparser.add_argument('--certificate', help="localhost certificate for HTTPS metrics (use with --key)")
+    argparser.add_argument('--key', help="private key for the HTTPS metrics certificate")
+    argparser.add_argument('--enable-cert-renewal', action='store_true',
+                           help="enable renewal for the default localhost certificate before viewing; use alone to enroll and exit")
     argparser.add_argument('--result-dir', help = "directory that holds metrics files and trace file")
     argparser.add_argument('--ranks', type=int, nargs='+', help='list of MPI ranks to include in merge (e.g., --ranks 0 1 2)')
     
@@ -61,40 +65,116 @@ def ParseArguments():
          
     return args
 
-class TraceLoadingHttpHandler(http.server.SimpleHTTPRequestHandler):
+class TraceLoadingHttpHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 5
+
     def log_request(self, code='-', size='-'):
         if isinstance(code, int) and code >= 400:
-            super().log_request(code, size)
+            print(f"Trace request returned HTTP {int(code)}", file=sys.stderr)
+
+    def log_message(self, format, *args):
+        # Even parse errors can contain arbitrary request text (and the route).
+        pass
 
     def end_headers(self):
         self.send_header('Access-Control-Allow-Origin',  'https://ui.perfetto.dev')
-        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Cache-Control', 'no-store')
         super().end_headers()
 
-    def do_GET(self):
-      super().do_GET()
-      self.server.done = True
+    def _trace_headers(self):
+        if self.path != self.server.trace_path:
+            self.send_error(404)
+            return False
+        self.send_response(200)
+        self.send_header('Content-Type', self.server.trace_type)
+        self.send_header('Content-Length', str(os.fstat(self.server.trace.fileno()).st_size))
+        self.end_headers()
+        return True
 
-    def do_POST(self):
-        pass    # do nothing
+    def do_HEAD(self):
+        self._trace_headers()
+
+    def do_GET(self):
+        if self._trace_headers():
+            self.connection.settimeout(None)
+            self.server.trace.seek(0)
+            shutil.copyfileobj(self.server.trace, self.wfile)
+            self.server.done = True
+
+class _TraceServer(http.server.HTTPServer):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.finished = threading.Event()
+        self.active = None
+
+    def verify_request(self, request, client_address):
+        # Register before dispatch, or reject if shutdown raced with accept.
+        with self.lock:
+            if self.stopping.is_set():
+                return False
+            self.active = request
+            return True
+
+    def shutdown_request(self, request):
+        with self.lock:
+            self.active = None
+        super().shutdown_request(request)
+
+    def stop(self):
+        with self.lock:
+            self.stopping.set()
+            if self.active is not None:
+                try:
+                    self.active.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # The peer may already have disconnected.
+
+    def handle_error(self, request, client_address):
+        if not self.stopping.is_set():
+            print("Trace transfer failed", file=sys.stderr)
+
+
+@contextmanager
+def serve_trace(tracefile, *, port=9001):
+    with open(tracefile, 'rb') as trace, _TraceServer(
+        ('127.0.0.1', port), TraceLoadingHttpHandler
+    ) as httpd:
+        is_json = Path(tracefile).suffix.lower() == '.json'
+        httpd.trace = trace
+        httpd.trace_type = 'application/json' if is_json else 'application/octet-stream'
+        httpd.trace_path = f"/{metrics_access.new_key()}/trace.{'json' if is_json else 'pftrace'}"
+        httpd.done = False
+        httpd.timeout = 0.25
+
+        def deliver():
+            try:
+                while not httpd.done and not httpd.stopping.is_set():
+                    httpd.handle_request()
+            finally:
+                httpd.server_close()
+                trace.close()
+                httpd.finished.set()
+
+        worker = threading.Thread(target=deliver)
+        worker.start()
+        try:
+            yield httpd
+        finally:
+            httpd.stop()
+            worker.join()
+
+
+def _open_pending_trace(server):
+    if not server.done:
+        with metrics_access.open_trace_page(server.trace_path):
+            server.finished.wait()
+
 
 def LoadTrace(tracefile):
-    port = 9001    # perfetto likes 9001
-    path = os.path.abspath(tracefile)
-    fname = os.path.basename(path)
-    cwd = os.getcwd()     # save current working directory
-    try:
-        os.chdir(os.path.dirname(path))
-        socketserver.TCPServer.allow_reuse_address = True
-        with socketserver.TCPServer(('127.0.0.1', port), TraceLoadingHttpHandler) as httpd:
-            address = f'https://ui.perfetto.dev/#!/?url=http://127.0.0.1:{port}/{fname}'
-            webbrowser.open_new_tab(address)
-        
-            httpd.done = None
-            while httpd.done is None:
-                httpd.handle_request()
-    finally:
-        os.chdir(cwd)    # restore current working directory
+    with serve_trace(tracefile) as server:
+        _open_pending_trace(server)
 
 def get_trace_file_path(args):
     if args.result_dir:
@@ -187,8 +267,71 @@ def get_metrics_files_paths(args):
     else:
         return [Path(args.metrics)] if args.metrics else []
 
+def _run_metrics(args, apm, metrics_file, trace_file_path, trace_route, eustall):
+    apm.require_dependencies()
+    if bool(args.certificate) != bool(args.key):
+        raise ValueError("Supply both --certificate and --key for HTTPS metrics")
+    if args.dashboard:
+        from vtune_lite_tools import perfdashboard
+        with ExitStack() as servers:
+            directory = servers.enter_context(metrics_access.private_directory())
+            proc = perfdashboard.start_server_process(
+                metrics_file, trace=trace_file_path, eustall=eustall, trace_route=trace_route,
+                directory=directory, certificate=args.certificate, tls_key=args.key)
+            if proc is None:
+                return 1
+            servers.callback(perfdashboard.stop_owned_process, proc)
+            status = perfdashboard.wait_for_exit(proc)
+            return 0 if status in (-signal.SIGINT, 128 + signal.SIGINT) else status
+
+    options = ['-n', str(args.numtopstalls)] if eustall else ['-f', str(args.config)]
+    options.append('-q')  # HTTPS metrics, with same-port redirects for legacy HTTP links.
+    if args.certificate:
+        options.extend(['--certificate', args.certificate, '--key', args.key])
+    if args.result_dir:
+        options.extend(['--result-dir', str(args.result_dir)])
+    else:
+        options.append(str(metrics_file))
+    return apm.main(apm.ParseArguments(options), trace_route=trace_route)
+
+
+def _dashboard_install_hint():
+    scripts = Path(__file__).resolve().parents[1]
+    manifest = scripts.parent / "requirements.txt"
+    if scripts.name == "scripts" and manifest.is_file():
+        return f'python -m pip install -r "{manifest}"'
+    return 'python -m pip install "pandas>=2.2.1" "matplotlib>=3.8.0" "bokeh>=3.9" "cryptography>=41"'
+
+
 def main():
     args = ParseArguments();
+    if args.enable_cert_renewal:
+        from vtune_lite_tools.perfmetrics import metrics_certificate
+        try:
+            with metrics_certificate(enroll=True) as (cert, _):
+                print(f"Automatic renewal enabled for {cert}", flush=True)
+        except (ValueError, OSError, ImportError) as error:
+            print(f"Cannot enable certificate renewal: {error}", file=sys.stderr)
+            return 1
+        if not (args.result_dir or args.trace):
+            return 0
+
+    if args.dashboard or (args.metrics and not args.certificate):
+        try:
+            from vtune_lite_tools import perfmetrics
+            if args.dashboard:
+                import_module("vtune_lite_tools.perfdashboard")
+                perfmetrics.require_dependencies()
+            if not args.certificate:
+                perfmetrics.require_certificate_dependency()
+        except ImportError as error:
+            mode = "--dashboard" if args.dashboard else "HTTPS metrics"
+            print(f"Cannot start {mode} with {sys.executable}: {error}.\n"
+                  "In a Python 3.11+ virtual environment, run:\n"
+                  f"  {_dashboard_install_hint()}\n"
+                  "Then run the viewer with that environment's Python.",
+                  file=sys.stderr)
+            return 1
 
     trace_file_path = get_trace_file_path(args)
     metrics_files_paths = get_metrics_files_paths(args)
@@ -206,11 +349,13 @@ def main():
         # kernel and its instance. vtune-lite-perfmetrics tells them apart for its own
         # reading, so ask it rather than keeping a second copy of the format here.
         first_metrics_file = metrics_files_paths[0]
-        try:
-            apm = _perfmetrics()
-        except ValueError as error:
-            print(f"Error: {error}")
-            return 1
+        from vtune_lite_tools import perfmetrics as apm
+        if not (args.dashboard or args.metrics or args.certificate):
+            try:
+                apm.require_certificate_dependency()
+            except ImportError as error:
+                print(f"Cannot start HTTPS metrics with {sys.executable}: {error}", file=sys.stderr)
+                return 1
         kind = None
         with first_metrics_file.open('r') as fp:
             for line in fp:
@@ -222,7 +367,8 @@ def main():
                 break           # first non-blank, non-banner line is not a header
 
         if (kind is None):
-            print(f'Metrics file {first_metrics_file} does not have a recognizable metrics header')
+            print(apm.PreSplitFormatError(first_metrics_file)
+                  or f'Metrics file {first_metrics_file} does not have a recognizable metrics header')
             return 1
 
         eustall = (kind == 'stall')
@@ -291,65 +437,30 @@ def main():
         print("Trace file " + trace_file_path + " is empty")
         return 1
 
-    dbs = None
-    perfdashboard = None
     try:
-        if args.dashboard and metrics_files_paths:
-            if len(metrics_files_paths) > 1:
-                print("--dashboard option is not supported with multi metrics files in a result directory")
-                return 1
-            from vtune_lite_tools import perfdashboard
-            dbs = perfdashboard.start_server_process(
-                first_metrics_file, trace = trace_file_path, eustall = eustall)
-            if dbs is None:
-                return 1
-
-        LoadTrace(trace_file_path)
-
-        if dbs is not None and perfdashboard is not None:
-            return perfdashboard.wait_for_exit(dbs)
-          
-        if metrics_files_paths:
-            https = False
-            # The https-vs-local decision is driven by a metrics URL embedded in the
-            # trace. For JSON it can be found by a text scan; the binary
-            # Perfetto trace carries it in a debug annotation, so skip the scan and
-            # use the local (-q) path, matching the http://localhost URL the emitter
-            # writes for protobuf output.
-            if (is_perfetto == False):
-                with open(trace_file_path, 'r') as fp:
-                    for line in fp:
-                        if ("https://" in line):
-                            https = True
-                            break
-                        elif ("http://" in line):
-                            break
-
-            options = []
-            if (eustall is True):
-                options.extend(['-n', str(args.numtopstalls)])
-            else:
-                options.extend(['-f', str(args.config)])
-
-            if (https == True):
-                options.append('-p')
-            else:
-                options.append('-q')
-            if args.result_dir:
-                options.extend(['--result-dir', str(args.result_dir)])
-            else:
-                options.append(str(metrics_files_paths[0]))
-
-            apm.main(apm.ParseArguments(options))
+        if not metrics_files_paths:
+            LoadTrace(trace_file_path)
+            return
+        if args.dashboard and len(metrics_files_paths) > 1:
+            print("--dashboard option is not supported with multi metrics files in a result directory")
+            return 1
+        with serve_trace(trace_file_path) as server:
+            try:
+                status = _run_metrics(args, apm, first_metrics_file, trace_file_path,
+                                      server.trace_path, eustall)
+            except (OSError, ValueError, ImportError) as error:
+                print(f"Error: {error}")
+                status = 1
+            if status:
+                print("Metrics unavailable; viewing trace without metrics.")
+                _open_pending_trace(server)
+            return status
     except (OSError, ValueError) as error:
         print(f"Error: {error}")
         return 1
     except KeyboardInterrupt:
         print("\nStopping metrics server.")
         return 0
-    finally:
-        if perfdashboard is not None and dbs is not None:
-            perfdashboard.stop_owned_process(dbs)
 
 if __name__ == '__main__':
     sys.exit(main())

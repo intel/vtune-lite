@@ -357,9 +357,11 @@ def launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_
     """Runs one test: a run_test.py command natively and then once per scenario, any
     other command once ("check").
 
-    Each run's output goes to <logs>/<test>.<scenario>.log. A check, or a native run of
-    the application, exiting with SKIPPED_RETURN_CODE is reported as Skipped with the
-    last line it printed (a skipped native run also skips the scenarios). If the
+    Each run's output goes to <logs>/<test>.<scenario>.log. A check, a native run of
+    the application, or a scenario whose custom checker cannot run on this machine
+    (run_test.py passes its SKIPPED_RETURN_CODE on) exiting with SKIPPED_RETURN_CODE is
+    reported as Skipped with the last line it printed (a skipped native run also skips
+    the scenarios). If the
     native run fails, the scenarios are not run (a driver or environment problem).
 
     seq: the sequence number of the last result printed so far; every result line
@@ -404,10 +406,10 @@ def launch_test_with_scenarios(test_entry, scenarios, test_dir, bin_dir, output_
             log_file.write(result.stderr or "")
 
         not_run = len(run_list) - index - 1
-        if result.returncode == SKIPPED_RETURN_CODE and cmd in ("check", "native"):
+        if result.returncode == SKIPPED_RETURN_CODE:
             reason = (result.stdout or "").strip().splitlines()
             reason = reason[-1] if reason else "exit status 77"
-            if not_run:
+            if cmd == "native" and not_run:
                 # The application cannot run on this platform: no vtune-lite scenarios.
                 reason += f"; {not_run} vtune-lite scenario(s) not run"
             skipped += 1

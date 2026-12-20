@@ -12,9 +12,10 @@ coverage) are meant to be added as functions in CHECKS below, without restructur
 anything else.
 
 Only the metrics file is read. Of the .asm and .bin files only their directory and
-that each .asm has its .bin are checked - see CHECKS for why. The one exception is
+that each .asm has its .bin are checked - see CHECKS for why. The exceptions are
 scenario 5's shared-function-calls and shared-function-lines, which read only the
-"Calls shared functions" and "Shared function" sections.
+"Calls shared functions" and "Shared function" sections, and skip-def-analysis, which
+reads only the first line of the "Assembly" and "Defs" sections of every .asm.
 
 Scenario 5 adds checks for functions that are not inlined and so live in the
 module's Intel_Symbol_Table_Void_Program instead of in a kernel:
@@ -24,9 +25,14 @@ directly or through another one). A third, shared-function-lines, checks that th
 instructions in each kernel's "Shared function" sections map to that function's own
 source lines.
 
-The report is CSV, one block per kernel (see ComputeStallMetrics): a
-"Kernel,Pid,KernelId" line, that kernel's identity, its column header, then its
-rows. Parsed with the csv module rather than by splitting on the separator, because
+The OpenCL runs (cl_gemm, with --opencl) add opencl-coverage, which, unlike the content
+checks below, requires rows to be populated: no other test covers the OpenCL path, so
+a run where it lost every source line or every instruction must fail.
+
+The report is CSV split in two files (see MetricReporter): the metrics file is one
+table led by Pid,KernelId, and the kernel info file beside it ("<same>.kernelinfo.<pid>")
+maps each Pid,KernelId to its kernel. read_blocks joins them back into one block per
+kernel. Parsed with the csv module rather than by splitting on the separator, because
 a comma inside a quoted cell is data - instruction syntax is full of them.
 
 The source-attribution checks deliberately do not fail when the report carries no
@@ -64,6 +70,7 @@ empty result would silently pass and the test would be worthless.
 import argparse
 import collections
 import csv
+import ctypes
 import glob
 import os
 import re
@@ -125,16 +132,17 @@ INSTRUCTION_SOURCE_RE = re.compile(r"//\s*(?P<file>[^\s:]+):(?P<line>\d+)(?::\d+
 # Set by main() before any check runs.
 SCENARIO = None
 
-# The line that opens a kernel's block, and the header of the identity line under it.
-# Matched exactly, so a report that stops writing blocks fails check_header rather than
+# The kernel info file's header. Its first two columns lead every metrics row as the key,
+# matched exactly, so a report that stops writing them fails check_header rather than
 # quietly reducing every content check to "nothing to check".
-KERNEL_BLOCK_HEADER = ["Kernel", "Pid", "KernelId"]
+KERNEL_BLOCK_HEADER = ["Pid", "KernelId", "Kernel"]
+KEY_COLUMNS = KERNEL_BLOCK_HEADER[:2]
 
-# The identity line itself: the kernel, then the two values that name its .asm file
+# The identity line itself: the two values that name its .asm file, then the kernel
 # (see LoggerFactory::GetDisasmFileName), which is what a row is traced back through.
-KERNEL_FIELD = 0
-PID_FIELD = 1
-KERNEL_ID_FIELD = 2
+PID_FIELD = 0
+KERNEL_ID_FIELD = 1
+KERNEL_FIELD = 2
 IDENTITY_FIELDS = 3
 
 # Column layout of a stall-sampling row within a block (see ComputeStallMetrics):
@@ -155,6 +163,22 @@ NO_SOURCE = "NA"
 
 # What a row with no tracked producers carries in the Dependency column.
 NO_DEPENDENCIES = "NA"
+
+# A .asm file's Assembly and Defs sections (WriteOutKernelAssembly): each heading, then
+# the listing or the defs. A kernel IGA did not disassemble has SECTION_NONE in both; with
+# --skip-def-analysis a disassembled kernel's Defs section is DEFS_SKIPPED.
+ASSEMBLY_HEADING = "// Assembly"
+DEFS_HEADING = "// Defs, by offset in the kernel:"
+DEFS_SKIPPED = "// Not computed: disabled with --skip-def-analysis"
+SECTION_NONE = "// None"
+
+# What the Instruction column holds for a row whose kernel was not disassembled.
+UNKNOWN_INSTRUCTION = "unknown"
+
+# Exit status that test_vtune_lite.py reports as Skipped (as run_test.py), and the value a
+# check returns in place of True or False when this machine cannot run it.
+SKIPPED_RETURN_CODE = 77
+SKIP = None
 
 # Gen/Xe instructions are 16 bytes, or 8 when compacted, so every instruction
 # address in a kernel is a multiple of 8.
@@ -270,52 +294,74 @@ def find_metrics_files(candidates, search_dirs, pattern):
     return unique
 
 
+def kernel_info_path(path):
+    """The kernel info file beside a metrics file: ".metrics." becomes ".kernelinfo."."""
+    head, sep, tail = os.path.basename(path).rpartition(".metrics.")
+    if not sep:
+        return None
+    return os.path.join(os.path.dirname(path), head + ".kernelinfo." + tail)
+
+
+def read_kernel_info(path):
+    """Map (Pid, KernelId) text -> identity row, from the kernel info file beside path.
+
+    Returns an empty map if there is no such file, which leaves every block unnamed for
+    check_header to report.
+    """
+    identities = {}
+    info_path = kernel_info_path(path)
+    if not info_path or not os.path.isfile(info_path):
+        return identities
+    with open(info_path, "r", errors="replace", newline="") as handle:
+        for fields in csv.reader(handle, skipinitialspace=True):
+            fields = [field.strip() for field in fields]
+            if len(fields) == IDENTITY_FIELDS and fields != KERNEL_BLOCK_HEADER:
+                identities[(fields[PID_FIELD], fields[KERNEL_ID_FIELD])] = fields
+    return identities
+
+
 def read_blocks(path):
     """Parse the report into its per-kernel blocks, in file order.
 
     One place decides what a block and a data row are, so every check below agrees on
-    it. A block opens with KERNEL_BLOCK_HEADER; the next row is its identity and the
-    one after that its column header, whatever they turn out to say - a malformed one
-    is kept rather than dropped so that check_header can report what was wrong with it.
-    Anything before the first block header is skipped, which is the blank lines and the
-    "=== Device #N Metrics ===" banner.
+    it. The metrics table's header is the key columns then the block's columns, and a
+    block is a run of rows with one key, keyed off before they are kept. Its identity is
+    the kernel info row of that key; a block with none has kernel None and an empty
+    identity, kept so that check_header can report it. Anything before the header is
+    skipped, which is the blank lines and the "=== Device #N Metrics ===" banner.
 
-    Returns a list of KernelBlock. pid and kernel_id are None when the identity line
-    did not carry integers there.
+    Returns a list of KernelBlock. pid and kernel_id are None when the key did not
+    carry integers there.
     """
+    identities = read_kernel_info(path)
     blocks = []
-    opened = False
-    identity = []
     columns = None
+    key = None
     rows = []
-    # What the block just opened is still waiting for: its identity line, then its
-    # column header. None once both have been read and the rest is rows.
-    pending = None
 
     def flush():
-        if not opened:
+        if key is None:
             return
-        kernel = identity[KERNEL_FIELD] if len(identity) > KERNEL_FIELD else None
-        values = []
-        for index in (PID_FIELD, KERNEL_ID_FIELD):
-            text = identity[index] if len(identity) > index else ""
-            values.append(int(text) if text.isdigit() else None)
+        identity = identities.get(key, [])
+        kernel = identity[KERNEL_FIELD] if identity else None
+        values = [int(text) if text.isdigit() else None for text in key]
         blocks.append(KernelBlock(kernel, values[0], values[1], identity, columns, rows))
 
     with open(path, "r", errors="replace", newline="") as handle:
-        for fields in csv.reader(handle):
-            if fields == KERNEL_BLOCK_HEADER:
+        # skipinitialspace lets the ", " separator through, quoted cells included.
+        for fields in csv.reader(handle, skipinitialspace=True):
+            fields = [field.strip() for field in fields]
+            if fields[:len(KEY_COLUMNS)] == KEY_COLUMNS:
                 flush()
-                opened, identity, columns, rows, pending = True, [], None, [], "identity"
+                columns, key, rows = fields[len(KEY_COLUMNS):], None, []
                 continue
-            if pending == "identity":
-                identity, pending = fields, "columns"
+            if columns is None or len(fields) < len(KEY_COLUMNS) + MIN_COLUMNS:
                 continue
-            if pending == "columns":
-                columns, pending = fields, None
-                continue
-            if opened and len(fields) >= MIN_COLUMNS:
-                rows.append(fields)
+            row_key = tuple(fields[:len(KEY_COLUMNS)])
+            if row_key != key:
+                flush()
+                key, rows = row_key, []
+            rows.append(fields[len(KEY_COLUMNS):])
     flush()
     return blocks
 
@@ -350,9 +396,12 @@ def check_header(path):
     """
     blocks = kernel_blocks(path)
     if not blocks:
-        return False, f"no block header (no {','.join(KERNEL_BLOCK_HEADER)} line)"
+        return False, f"no {','.join(KEY_COLUMNS)} header or no rows under it"
     stall_columns = None
     for block in blocks:
+        if block.kernel is None:
+            return False, (f"no kernel info row in {kernel_info_path(path)} for "
+                           f"{','.join(KEY_COLUMNS)} {block.pid},{block.kernel_id}")
         if len(block.identity) != IDENTITY_FIELDS:
             return False, (f"identity line has {len(block.identity)} field(s), need "
                            f"{IDENTITY_FIELDS}: {block.identity}")
@@ -915,6 +964,102 @@ def check_asm_binaries(path):
     return True, f"{len(asm_files)} .asm file(s), each with its ELF .bin"
 
 
+def read_asm_notes(asm_path):
+    """The first line of a .asm file's Assembly and Defs sections, each None if absent."""
+    with open(asm_path, encoding="utf-8", errors="replace") as handle:
+        lines = handle.read().splitlines()
+    notes = {ASSEMBLY_HEADING: None, DEFS_HEADING: None}
+    for index, line in enumerate(lines):
+        if line.strip() in notes and notes[line.strip()] is None:
+            notes[line.strip()] = lines[index + 1].strip() if index + 1 < len(lines) else ""
+    return notes[ASSEMBLY_HEADING], notes[DEFS_HEADING]
+
+
+def check_skip_def_analysis(path):
+    """--skip-def-analysis skips the defs of the disassembled kernels, and only with it.
+
+    With the flag: every Dependency cell is NA; every .asm of a disassembled kernel (its
+    Assembly section is not SECTION_NONE) reads DEFS_SKIPPED in its Defs section; and the
+    run must show that kernels were disassembled at all - at least one such .asm and at
+    least one row with a known Instruction. Without that evidence (no libiga64, or IGA
+    refused every kernel) the check cannot tell a skipped analysis from no disassembly, so
+    it reports SKIP rather than pass. Without the flag, no .asm reads DEFS_SKIPPED.
+
+    Reads only the first line of the Assembly and Defs sections of each .asm.
+
+    Returns (passed, message), passed being SKIP when this machine cannot run the check.
+    """
+    skipped = bool(_CMD) and "--skip-def-analysis" in _CMD
+    known_rows = 0
+    for block in kernel_blocks(path):
+        for fields in block.rows:
+            if fields[INSTRUCTION_COLUMN] != UNKNOWN_INSTRUCTION:
+                known_rows += 1
+            if skipped and fields[DEPENDS_ON_COLUMN] != NO_DEPENDENCIES:
+                return False, (f"{block_label(block)} offset {fields[OFFSET_COLUMN]} has "
+                               f"Dependency '{fields[DEPENDS_ON_COLUMN]}' although the "
+                               f"analysis was skipped")
+
+    directory, _ = find_asm_dir(path)
+    asm_files = sorted(glob.glob(os.path.join(directory, "*.asm"))) if directory else []
+    disassembled = 0
+    for asm in asm_files:
+        assembly, defs = read_asm_notes(asm)
+        if assembly is None or defs is None:
+            return False, f"{os.path.basename(asm)} has no Assembly or no Defs section"
+        if assembly == SECTION_NONE:
+            continue  # IGA did not disassemble it; its Defs section is SECTION_NONE.
+        disassembled += 1
+        if skipped and defs != DEFS_SKIPPED:
+            return False, (f"{os.path.basename(asm)} Defs section reads '{defs}', "
+                           f"not '{DEFS_SKIPPED}'")
+        if not skipped and defs == DEFS_SKIPPED:
+            return False, f"{os.path.basename(asm)} says the analysis was skipped, without the flag"
+
+    counts = (f"{disassembled} disassembled .asm file(s) of {len(asm_files)}, "
+              f"{known_rows} row(s) with a known Instruction")
+    if skipped and (disassembled == 0 or known_rows == 0):
+        return SKIP, f"nothing was disassembled ({counts}); is libiga64 available?"
+    mode = "skipped" if skipped else "not skipped"
+    return True, f"analysis {mode}; {counts}, all consistent"
+
+
+def iga_loadable():
+    """Whether libiga64 loads, by the name vtune-lite loads it by (kernel_disassembler.h),
+    from the default library search path, with the entry points vtune-lite needs.
+    As cl_gemm/check_asm.py does."""
+    try:
+        iga = ctypes.CDLL("iga64.dll" if os.name == "nt" else "libiga64.so")
+    except OSError:
+        return False
+    return all(hasattr(iga, name) for name in
+               ("iga_context_create", "iga_context_release", "iga_context_disassemble"))
+
+
+def check_opencl_coverage(path):
+    """An OpenCL run (--opencl) must report source lines and disassembled instructions.
+
+    cl_gemm's GEMM has line info: it is built with -gline-tables-only. So at least one row
+    must have a source location, which needs no IGA, and at least one a known Instruction,
+    unless libiga64 cannot be loaded (SKIP).
+
+    Returns (passed, message), passed being SKIP when this machine cannot run the check.
+    """
+    if not (_CMD and "--opencl" in _CMD):
+        return True, "not an OpenCL run"
+    rows = [fields for block in kernel_blocks(path) for fields in block.rows]
+    if not rows:
+        return False, "no kernel rows"
+    if not any(lines for lines in kernel_sources(path).values()):
+        return False, f"none of the {len(rows)} row(s) has a source location"
+    known_rows = sum(1 for fields in rows if fields[INSTRUCTION_COLUMN] != UNKNOWN_INSTRUCTION)
+    if known_rows == 0:
+        if not iga_loadable():
+            return SKIP, "nothing was disassembled: libiga64 cannot be loaded"
+        return False, f"none of the {len(rows)} row(s) has a known Instruction"
+    return True, f"{known_rows} of {len(rows)} row(s) with a known Instruction, with source lines"
+
+
 # Checks run against every metrics file found. Each entry is (name, function),
 # where the function takes a path and returns (passed, message). Add new checks
 # here.
@@ -924,7 +1069,10 @@ def check_asm_binaries(path):
 # (asm-binary) are checked: their layout is not settled yet, and a test pinning it
 # would have to be rewritten with every change. The exceptions are
 # shared-function-calls and shared-function-lines, which read only the sections they
-# need.
+# need, and skip-def-analysis, which reads the first line of the Assembly and Defs sections.
+#
+# A check returns SKIP instead of True when this machine cannot run it; the script then
+# exits SKIPPED_RETURN_CODE (reported as Skipped) unless another check failed.
 #
 # header and has-data-rows come first: they are the two that cannot pass when the
 # report is unreadable, so they diagnose it before the rest report "nothing to check".
@@ -941,6 +1089,8 @@ CHECKS = [
     ("shared-function-calls", check_shared_function_calls),
     ("shared-function-lines", check_shared_function_lines),
     ("asm-binary", check_asm_binaries),
+    ("skip-def-analysis", check_skip_def_analysis),
+    ("opencl-coverage", check_opencl_coverage),
 ]
 
 
@@ -1002,6 +1152,7 @@ def main():
         return 1
 
     failed = False
+    skipped = False
     for path in metrics_files:
         print(f"[INFO] Checking {path}")
         for name, check in CHECKS:
@@ -1009,7 +1160,10 @@ def main():
                 passed, message = check(path)
             except OSError as e:
                 passed, message = False, f"could not read file: {e}"
-            if passed:
+            if passed is SKIP:
+                print(f"[INFO]   {name}: SKIPPED ({message})")
+                skipped = True
+            elif passed:
                 print(f"[INFO]   {name}: OK ({message})")
             else:
                 print(f"[ERROR]  {name}: FAILED ({message})", file=sys.stderr)
@@ -1017,6 +1171,9 @@ def main():
 
     if failed:
         return 1
+    if skipped:
+        print("[INFO] A check cannot run on this machine; the test is skipped.")
+        return SKIPPED_RETURN_CODE
     print(f"[INFO] All checks passed on {len(metrics_files)} metrics file(s).")
     return 0
 

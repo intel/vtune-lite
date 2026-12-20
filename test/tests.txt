@@ -130,6 +130,12 @@ scenario = --chrome-call-logging --chrome-kernel-logging --result-dir
 scenario = --chrome-device-logging --result-dir
 scenario = -q --result-dir
 
+[unitimer]
+command           = cpp_test/host_timestamp/check_host_timestamp.py {bin}
+platform          = Linux
+requires          = none
+defaults-scenario = False
+
 [cl_gemm]
 command  = run_test.py cl_gemm GPU
 requires = OPENCL
@@ -146,6 +152,25 @@ requires = OPENCL
 options  = --opencl
 scenario = -k
 scenario = --result-dir -k
+
+# The OpenCL stall-sampling test is skipped on PVC. Its CI host has 5-level paging,
+# where vtune-lite's own Level Zero instance gets the first GPU address range, and the
+# OpenCL instance's instruction base then has nonzero low 32 bits, so OpenCL stall
+# samples match no kernel.
+[cl_gemm_stall_sampling]
+platform = Linux
+command  = CL_GEMM_SKIP_ON_PVC=1 run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t cl_gemm_stall_sampling cl_gemm GPU 1024 4
+requires = OPENCL L0
+options  = --opencl
+scenario = --stall-sampling
+
+# The kernels are created with clCreateKernelsInProgram, one of them never launched
+[cl_gemm_capture_assembly]
+platform = Linux
+command  = CL_GEMM_CREATE_ALL_KERNELS=1 run_test.py -e cpp_test/cl_gemm/check_asm.py -t cl_gemm_capture_assembly cl_gemm GPU 1024 4
+requires = OPENCL L0
+options  = --opencl --capture-assembly
+scenario = -k
 
 [conditional_trace]
 platform = Linux
@@ -185,6 +210,27 @@ command           = cpp_test/print_options_schema/check_options_schema.py {vtune
 requires          = none
 defaults-scenario = False
 
+[kernel_signature]
+command           = cpp_test/kernel_signature/check_kernel_signature.py {bin} {vtune_lite}
+requires          = none
+defaults-scenario = False
+
+# --no-kernel-signature and VTUNE_LITE_NoKernelSignature=1 on a GPU: dpc_gemm is profiled
+# with -d -v without them, with the option and with the variable, and the reports are
+# compared: kernel names end in "()" and their shape; the shape, the memory copies, the
+# kernel count and its calls are unchanged (merging of same-name kernels is
+# covered by the checker's --self-test: dpc_gemm has one compute kernel). Skipped (77) on a host without an Intel GPU.
+[kernel_signature_gpu]
+platform          = Linux
+command           = cpp_test/kernel_signature_gpu/check_kernel_signature_gpu.py {bin} {vtune_lite}
+defaults-scenario = False
+
+# The checks of kernel_signature_gpu on made-up reports; needs no GPU.
+[kernel_signature_gpu_checker]
+command           = cpp_test/kernel_signature_gpu/check_kernel_signature_gpu.py --self-test
+requires          = none
+defaults-scenario = False
+
 [metric_config_parser]
 command           = cpp_test/metric_config/check_config_node.py {bin}
 requires          = none
@@ -201,6 +247,13 @@ defaults-scenario = False
 # (-DVTUNE_LITE_INSTALL_MAN_PAGE=ON, the packaging builds): present, for this
 # version, documenting every option of -h. Skipped (77) from a build tree and
 # for an install without the page; --expect-man-page makes both a failure.
+# --skip-def-analysis is rejected without stall sampling or --capture-assembly. GPU-free:
+# the command line is rejected before the application starts. The option is L0-only.
+[skip_def_analysis_cli]
+command           = skip_def_analysis_cli_test.py {vtune_lite}
+requires          = L0
+defaults-scenario = False
+
 [installed_man_page]
 command           = installed_man_page_test.py --vtune-lite {vtune_lite}
 requires          = none
@@ -225,6 +278,12 @@ defaults-scenario = False
 [shared_memory]
 platform          = Linux
 command           = cpp_test/shared_memory/check_shared_memory.py {bin}
+requires          = none
+defaults-scenario = False
+
+[child_follow]
+platform          = Linux Windows
+command           = cpp_test/child_follow/check_child_follow.py {bin}
 requires          = none
 defaults-scenario = False
 
@@ -283,6 +342,11 @@ platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario4 gemm_stall_sampling --scenario 4 --size 256 --iterations 2
 scenario = --stall-sampling
 
+[gemm_stall_sampling_skip_def_analysis]
+platform = Linux
+command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_skip_def_analysis gemm_stall_sampling --scenario 1 --size 256 --iterations 2
+scenario = --stall-sampling --skip-def-analysis
+
 [gemm_stall_sampling_scenario5]
 platform = Linux
 command  = run_test.py -e cpp_test/gemm_stall_sampling/check_outfiles.py -t gemm_stall_sampling_scenario5 gemm_stall_sampling --scenario 5 --size 512 --iterations 4
@@ -312,6 +376,13 @@ options           = --start-paused
 defaults-scenario = True
 scenario          = -k
 skip-scenario     = --result-dir
+
+# __itt_thread_set_name labels the host rows (doc/itt.md). The checker runs the
+# workload under vtune-lite itself, in JSON and .pftrace, and reads the names back.
+[itt_thread_name]
+command           = cpp_test/itt_thread_name/check_thread_names.py {vtune_lite} {bin}
+requires          = L0 ITT PERFETTO
+defaults-scenario = False
 
 [omp_gemm]
 command  = run_test.py omp_gemm GPU
@@ -346,6 +417,13 @@ scenario = -t
 
 [ze_gemm_metric]
 command  = run_test.py ze_gemm 4096
+scenario = -k
+scenario = -q
+
+# Without -o the metric report still goes to files, named after the application:
+# ze_gemm.metrics.<pid>.csv and ze_gemm.kernelinfo.<pid>.csv.
+[ze_gemm_metric_default_names]
+command  = run_test.py --default-metric-names ze_gemm 4096
 scenario = -k
 scenario = -q
 
@@ -432,6 +510,19 @@ requires = L0 PERFETTO
 command  = VTUNE_LITE_CounterBasedEvents=0 run_test.py -e cpp_test/ze_graph_api/check_graph_replays.py ze_graph_api 20 --in-order --sync-each --rounds 3
 scenario = --chrome-kernel-logging --output-format json
 
+# Mutable command list: the shadow command list must follow the mutations (group count,
+# kernel switch) applied between executions. The sample exits 77 (Skipped) where the
+# driver lacks the extension.
+[ze_mutable_cmdlist]
+platform = Linux
+requires = L0
+command  = run_test.py -e cpp_test/ze_mutable_cmdlist/check_mutations.py ze_mutable_cmdlist
+scenario = --chrome-kernel-logging --output-format json
+# With -q no metric query is recorded for a kernel with a pending mutable command id (it would
+# take the id), but the kernel is still timed: the same seven launches must be reported. The
+# chrome trace is kept for the checker.
+scenario = -q --chrome-kernel-logging --output-format json
+
 [ze_counterbased_events]
 platform = Linux
 command  = run_test.py -e cpp_test/ze_counterbased_events/check_outfiles.py ze_counterbased_events
@@ -453,16 +544,6 @@ command  = run_test.py -e cpp_test/ze_timestamp_sync/check_timestamps.py ze_time
 # --chrome-kernel-logging --chrome-call-logging and --output-format json are mandatory.
 # add also --chrome-itt-logging to check timestamp values against system time (currently disabled since we use CLOCK_MONOTONIC_RAW which skews from system time)
 scenario = --chrome-kernel-logging --chrome-call-logging --output-format json
-
-#
-# Check that the epoch host timestamp is correlated with host system time.
-# Accumulated drifts are treated as warning and not failure for now since it is expected on Linux
-# using CLOCK_MONOTONIC_RAW which is not synchronized with the system time.
-# moving to use CLOCK_MONOTONIC will fix this.
-[host_timestamp]
-command           = cpp_test/host_timestamp/check_host_timestamp.py {bin}
-requires          = none
-defaults-scenario = False
 
 # ----------------------------------------------------------------------------
 # Fuzz tests (part of cpp-test, test/fuzz/README.md): replay each target's seed

@@ -16,7 +16,7 @@ other users. Its inputs are:
 | 2 | Environment variables `VTUNE_LITE_*` | set by the launcher for the collector; the profiled application can read and alter them | collector (`tracer.cc`, `ze_collector.h`, `cl_collector.h`, `utils_host.h`, `utils_ze.h`) |
 | 3 | Metric configuration files (`--metric-config`, `--kernel-metrics-config`) | the invoking user | `config_node.h` parser, `metric_config_validator.h` |
 | 4 | Kernel filter lists (`--include-kernels`, `--exclude-kernels`, `--*-kernels-file`) | the invoking user | `vtune_lite.cc`, kernel filter in the collector |
-| 5 | The profiled application's binary and modules | the target | `elf64_reader.h` (symbol and line tables for kernel source correlation) |
+| 5 | The profiled application's binary and modules | the target | `elf64_reader.h` (symbol and line tables for kernel source correlation); in the OpenCL collector, `kernel_extractor.h` (the member of an ocloc fat binary built for the device) |
 | 6 | Process identity used in output names: `/proc/self/comm`, `PMI_RANK` / `PMIX_RANK` | the target and the MPI launcher | `logger_factory.cc` |
 | 7 | Session control block (`--session`, `--pause/--resume/--stop`) | the same user, via owner-only shared memory | `unicontrol.h`, `shared_memory.h` |
 | 8 | The tool's own intermediate files (`.kprops`, `.ktime`, `.metrics`) | written by the collector, read back by the launcher | `ze_metrics.h`, `logger_factory.cc` |
@@ -76,9 +76,19 @@ other users. Its inputs are:
    unusable) rather than failing the whole read, and overlapping in-bounds
    payloads are accepted. A module whose header or tables are malformed
    loses source correlation for that module only. Covered by `fuzz_elf64`.
+   Inside the profiled process, the only target binary the OpenCL
+   collector parses is an ocloc fat binary (an ar archive of per-target
+   zebins, which `CL_PROGRAM_BINARIES` returns as given).
+   `FindArchiveZebin()` (`kernel_extractor.h`) walks the members, checking
+   each 60-byte header and the member size it declares against the bytes
+   left before using them, and of an ELF member reads only the section
+   table and the notes, through `elf64_reader.h`, to keep the zebin built
+   for the device's IP version. A malformed archive gives that device no
+   module. Covered by `fuzz_elf64`.
    A sampled kernel's module binary is also kept beside its `.asm` as a
-   `.bin` file, written as the driver returned it, without being parsed,
-   and the same way as the `.asm`. Its name is built from numbers only
+   `.bin` file, written as the driver returned it (for an OpenCL fat
+   binary, the member picked), without being parsed, and the same way as
+   the `.asm`. Its name is built from numbers only
    (`<device>.<pid>.<kernel id>.bin`), so the target cannot steer it. A
    file already at that name is removed first, so a hard link is never
    written through.
@@ -101,11 +111,17 @@ other users. Its inputs are:
    `resume_epoch_` is atomic. Unknown state values are ignored.
 8. **Intermediate files.** Written and read by the same user in the private
    data directory, so they are trusted input; the readers are robust rather
-   than strict. The `.kprops`/`.ktime` readers check the record shape (four
-   lines, field count) and drop incomplete records, but parse numbers with
-   `strtoull`/`strtol` without end-pointer checks, so a malformed number
-   yields 0 or an accepted prefix. The KMD trace and JSON readers validate
-   their fields. Covered by `fuzz_kernel_props`, `fuzz_kmd_trace`,
+   than strict. The `.kprops`/`.ktime` readers check the record shape (a
+   `.kprops` record is four lines: name, base address, kernel id, module id;
+   a `.ktime` record is six: sub-device, global instance id, kernel info id,
+   metric start, metric end, then the kernel name) and drop incomplete
+   records, but parse numbers with `strtoull`/`strtol` without end-pointer
+   checks, so a malformed number yields 0 or an accepted prefix. A `.q`
+   record (Windows metric query) is the device id, the kernel name size and
+   name, the instance id, the kernel info id, then the metric data size and
+   data; the reader bounds the name and data sizes and stops at a truncated
+   record. The KMD trace and JSON readers validate their fields. Covered by
+   `fuzz_kernel_props`, `fuzz_metric_query`, `fuzz_kmd_trace`,
    `fuzz_trace_json` (crash/hang coverage, not value validation).
 9. **Analysis scripts.** Operate on the tool's own output. CSV is read with
    the standard library parser; JSON is loaded with the standard library

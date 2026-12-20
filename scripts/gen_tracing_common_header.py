@@ -187,7 +187,7 @@ def gen_symbol_func(file_handle):
 
 def main():
   if len(sys.argv) < 4:
-    print("Usage: python gen_tracing_common_header.py <output_include_path> <include_path> <ocl_path>")
+    print("Usage: python gen_tracing_common_header.py <output_include_path> <include_path> <ocl_path> [<l0_extension_include_path>]")
     sys.exit(1) # Non-zero indicates error
 
   dst_path = sys.argv[1]
@@ -201,11 +201,16 @@ def main():
   dst_file = open(dst_file_path, "wt")
 
   l0_path = sys.argv[2]
+
+  # The Level Zero driver extension headers (driver_experimental/zex_*.h): the
+  # installed driver package or the copies staged in the build tree. They take
+  # precedence over any in l0_path (see find_extension_headers).
+  ext_l0_path = sys.argv[4] if len(sys.argv) > 4 else os.path.join(dst_path, "level_zero")
   if not os.path.exists(l0_path):
     print(f"Error: Level Zero include path does not exist: {l0_path}")
     sys.exit(1)
   l0_api_list, rt_l0_api_list = get_l0_api_list(l0_path)
-  ext_api_list = get_extension_api_list(l0_path, os.path.join(dst_path, "level_zero"))
+  ext_api_list = get_extension_api_list(l0_path, ext_l0_path)
 
   ocl_path = sys.argv[3]
   if ocl_path and not os.path.exists(ocl_path):

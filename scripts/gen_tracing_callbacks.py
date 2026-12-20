@@ -726,6 +726,11 @@ def gen_exit_callback(f, func, return_type, submission_func_list, synchronize_fu
       f.write("    " + cb + "(params, result, global_user_data, instance_user_data);\n")
     f.write("  }\n")
 
+  # An append consumes the mutable command id requested for it, recorded or not
+  if func.startswith("zeCommandListAppend") and any(n == "hCommandList" for n, t in params):
+    f.write("\n")
+    f.write("  collector->DropPendingMutableCommandId(*(params->phCommandList));\n")
+
   # Intercept extension API function pointers regardless of collection state,
   # so that extension functions are always intercepted even if collection is
   # enabled later.
@@ -1066,7 +1071,7 @@ def gen_extension_api_tracing(f, types_f, ext_funcs: List[FunctionDecl], submiss
 
 def main():
   if len(sys.argv) < 3:
-    print("Usage: python gen_tracing_header.py <output_include_path> <l0_include_path>")
+    print("Usage: python gen_tracing_header.py <output_include_path> <l0_include_path> [<ocl_include_path> [<l0_extension_include_path>]]")
     return
 
   dst_path = sys.argv[1]
@@ -1081,6 +1086,11 @@ def main():
   gen_to_hex_string_functions(dst_file)
 
   l0_path = sys.argv[2]
+
+  # The Level Zero driver extension headers (driver_experimental/zex_*.h): the
+  # installed driver package or the copies staged in the build tree. They take
+  # precedence over any in l0_path (see find_extension_headers).
+  ext_l0_path = sys.argv[4] if len(sys.argv) > 4 else os.path.join(dst_path, "level_zero")
   l0_file_path = os.path.join(l0_path, "ze_api.h")
 
   func_list = []
@@ -1151,6 +1161,18 @@ def main():
       "zeCommandListImmediateAppendCommandListsExp",
       "zeDriverGetExtensionFunctionAddress"]
 
+  # Mutable command list: mutations must reach the shadow command list.
+  kfunc_list += [
+      "zeCommandListGetNextCommandIdExp",
+      "zeCommandListGetNextCommandIdWithKernelsExp",
+      "zeCommandListUpdateMutableCommandsExp",
+      "zeCommandListUpdateMutableCommandKernelsExp",
+      "zeCommandListUpdateMutableCommandSignalEventExp"]
+  # Every append consumes a pending mutable command id in its generated exit callback, so
+  # kernel tracing registers all of them, not only those the collector handles.
+  kfunc_list += [func for func in func_list
+                 if func.startswith("zeCommandListAppend") and func not in kfunc_list]
+
   # Stable graph APIs. The Exp ones are traced by wrapping the pointers returned
   # from zeDriverGetExtensionFunctionAddress; these are core, so they need callbacks.
   kfunc_list += [
@@ -1161,6 +1183,8 @@ def main():
       "zeCommandListAppendGraphExt",
       "zeGraphDestroyExt",
       "zeExecutableGraphDestroyExt"]
+  # zeCommandListAppendGraphExt is in the append expansion above too: register once
+  kfunc_list = list(dict.fromkeys(kfunc_list))
 
   command_list_func_list = [
       "zeCommandListAppendEventReset",
@@ -1212,7 +1236,7 @@ def main():
 
   # Parse and generate extension API tracing
   ext_funcs = []
-  for header_path in find_extension_headers(l0_path, os.path.join(dst_path, "level_zero")):
+  for header_path in find_extension_headers(l0_path, ext_l0_path):
     ext_funcs.extend(get_extension_functions(header_path))
 
   types_file_path = os.path.join(dst_path, "tracing.gen.types")
